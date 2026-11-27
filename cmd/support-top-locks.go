@@ -137,10 +137,7 @@ func checkSupportTopLocksSyntax(ctx *cli.Context) {
 func mainSupportTopLocks(ctx *cli.Context) error {
 	checkSupportTopLocksSyntax(ctx)
 	// Get the alias parameter from cli
-	args := ctx.Args()
-	aliasedURL := args.Get(0)
-	alias, _ := url2Alias(aliasedURL)
-	validateClusterRegistered(alias, false)
+	aliasedURL := ctx.Args().Get(0)
 
 	console.SetColor("StaleLock", color.New(color.FgRed, color.Bold))
 	console.SetColor("Lock", color.New(color.FgBlue, color.Bold))

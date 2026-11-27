@@ -29,10 +29,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/console"
 )
 
-const (
-	supportSuccessMsgTag = "SupportSuccessMessage"
-	supportErrorMsgTag   = "SupportErrorMessage"
-)
+const supportSuccessMsgTag = "SupportSuccessMessage"
 
 var supportGlobalFlags = append(globalFlags,
 	cli.BoolFlag{
@@ -98,37 +95,11 @@ func setSuccessMessageColor() {
 	console.SetColor(supportSuccessMsgTag, color.New(color.FgGreen, color.Bold))
 }
 
-func setErrorMessageColor() {
-	console.SetColor(supportErrorMsgTag, color.New(color.FgYellow, color.Italic))
-}
-
 func featureStatusStr(enabled bool) string {
 	if enabled {
 		return "enabled"
 	}
 	return "disabled"
-}
-
-func validateClusterRegistered(alias string, cmdTalksToSubnet bool) string {
-	// Non-registered execution allowed only in following scenarios
-	// command doesn't talk to subnet: dev mode (`--dev` passed)
-	// command talks to subnet: dev+airgapped mode (both `--dev` and `--airgap` passed)
-	requireRegistration := !GlobalDevMode
-	if cmdTalksToSubnet {
-		requireRegistration = !GlobalDevMode || !globalAirgapped
-	}
-	if !subnetServicesEnabled() {
-		// SUBNET registration cannot be a prerequisite when SUBNET support
-		// is disabled; commands proceed with local-only behavior.
-		requireRegistration = false
-	}
-
-	apiKey, e := getSubnetAPIKey(alias)
-	if requireRegistration {
-		fatalIf(probe.NewError(e), "")
-	}
-
-	return apiKey
 }
 
 // isFeatureEnabled - checks if a feature is enabled in Silo/MinIO config

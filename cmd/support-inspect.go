@@ -75,28 +75,23 @@ EXAMPLES:
 }
 
 type inspectMessage struct {
-	Status     string `json:"status"`
-	AliasedURL string `json:"aliasedURL,omitempty"`
-	File       string `json:"file,omitempty"`
-	Key        string `json:"key,omitempty"`
+	Status string `json:"status"`
+	File   string `json:"file,omitempty"`
+	Key    string `json:"key,omitempty"`
 }
 
 // Colorized message for console printing.
 func (t inspectMessage) String() string {
 	var msg string
-	if globalAirgapped || t.File != "" {
-		if t.Key == "" {
-			msg = fmt.Sprintf("File data successfully downloaded as %s", console.Colorize("File", t.File))
-		} else {
-			msg = fmt.Sprintf("Encrypted file data successfully downloaded as %s\n", console.Colorize("File", t.File))
-			msg += fmt.Sprintf("Decryption key: %s\n\n", console.Colorize("Key", t.Key))
-
-			msg += "The decryption key will ONLY be shown here. It cannot be recovered.\n"
-			msg += "The encrypted file can safely be shared without the decryption key.\n"
-			msg += "Even with the decryption key, data stored with encryption cannot be accessed."
-		}
+	if t.Key == "" {
+		msg = fmt.Sprintf("File data successfully downloaded as %s", console.Colorize("File", t.File))
 	} else {
-		msg = fmt.Sprintf("Object inspection data for '%s' uploaded to SUBNET successfully", t.AliasedURL)
+		msg = fmt.Sprintf("Encrypted file data successfully downloaded as %s\n", console.Colorize("File", t.File))
+		msg += fmt.Sprintf("Decryption key: %s\n\n", console.Colorize("Key", t.Key))
+
+		msg += "The decryption key will ONLY be shown here. It cannot be recovered.\n"
+		msg += "The encrypted file can safely be shared without the decryption key.\n"
+		msg += "Even with the decryption key, data stored with encryption cannot be accessed."
 	}
 	return console.Colorize(supportSuccessMsgTag, msg)
 }
@@ -116,25 +111,13 @@ func checkSupportInspectSyntax(ctx *cli.Context) {
 
 // mainSupportInspect - the entry function of inspect command
 func mainSupportInspect(ctx *cli.Context) error {
-	if !subnetServicesEnabled() {
-		// SUBNET uploads are disabled in this build; always operate in
-		// local (airgap) mode so inspect data is saved to disk.
-		globalAirgapped = true
-	}
 	// Check for command syntax
 	checkSupportInspectSyntax(ctx)
 
 	setSuccessMessageColor()
 
 	// Get the alias parameter from cli
-	args := ctx.Args()
-	aliasedURL := args.Get(0)
-
-	alias, apiKey := initSubnetConnectivity(ctx, aliasedURL, true)
-	if len(apiKey) == 0 {
-		// api key not passed as flag. Check that the cluster is registered.
-		apiKey = validateClusterRegistered(alias, true)
-	}
+	aliasedURL := ctx.Args().Get(0)
 
 	console.SetColor("File", color.New(color.FgWhite, color.Bold))
 	console.SetColor("Key", color.New(color.FgHiRed, color.Bold))
@@ -238,30 +221,7 @@ func mainSupportInspect(ctx *cli.Context) error {
 	r.Close()
 	tmpFile.Close()
 	wantFileName := "inspect-" + conservativeFileName(strings.Join(splits, "_")) + ".enc"
-	if globalAirgapped {
-		saveInspectDataFile(wantFileName, key, tmpFile)
-		return nil
-	}
-
-	uploadURL := SubnetUploadURL("inspect")
-	reqURL, headers := prepareSubnetUploadURL(uploadURL, alias, apiKey)
-
-	tmpFileName := tmpFile.Name()
-	_, e = (&SubnetFileUploader{
-		alias:             alias,
-		FilePath:          tmpFileName,
-		filename:          wantFileName,
-		ReqURL:            reqURL,
-		Headers:           headers,
-		DeleteAfterUpload: true,
-	}).UploadFileToSubnet()
-	if e != nil {
-		console.Errorln("Unable to upload inspect data to SUBNET portal: " + e.Error())
-		saveInspectDataFile(wantFileName, key, tmpFile)
-		return nil
-	}
-
-	printMsg(inspectMessage{AliasedURL: aliasedURL})
+	saveInspectDataFile(wantFileName, key, tmpFile)
 	return nil
 }
 

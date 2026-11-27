@@ -62,12 +62,4 @@ func TestSelfUpdateDisabled(t *testing.T) {
 	if msg.Status != "error" || msg.Message != selfUpdateDisabledMessage {
 		t.Fatalf("disabled update JSON = %#v", msg)
 	}
-
-	data, downloadErr := DownloadReleaseData("https://updates.example.invalid/", 0)
-	if downloadErr == nil || data != "" {
-		t.Fatalf("DownloadReleaseData returned data %q and error %v", data, downloadErr)
-	}
-	if got := downloadErr.ToGoError().Error(); got != selfUpdateDisabledMessage {
-		t.Fatalf("DownloadReleaseData error = %q, want %q", got, selfUpdateDisabledMessage)
-	}
 }

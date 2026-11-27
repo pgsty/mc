@@ -19,9 +19,12 @@
 package cmd
 
 import (
-	"io"
+	"encoding/json"
+	"flag"
 	"strings"
 	"testing"
+
+	"github.com/minio/cli"
 )
 
 // The Silo fork ships permanently offline: no code path may contact MinIO
@@ -34,19 +37,49 @@ func TestSubnetServicesDisabled(t *testing.T) {
 	}
 }
 
-func TestSubnetRequestsReturnDisabledError(t *testing.T) {
-	// The URL must never be contacted; using an unroutable address makes an
-	// accidental regression fail loudly instead of silently succeeding.
-	const unroutable = "http://192.0.2.1/api/test"
+func TestSubnetDisabledCommandsReturnExitError(t *testing.T) {
+	tests := []struct {
+		name   string
+		action func(*cli.Context) error
+		args   []string
+	}{
+		{name: "license register", action: mainLicenseRegister, args: []string{"mysilo"}},
+		{name: "license update renew", action: mainLicenseUpdate, args: []string{"mysilo"}},
+		{name: "support upload", action: mainSupportUpload, args: []string{"mysilo", "diag.gz"}},
+		{name: "support proxy set", action: mainSupportProxySet, args: []string{"mysilo", "http://127.0.0.1:8080"}},
+		{name: "support callhome enable", action: mainCallhome, args: []string{"enable", "mysilo"}},
+	}
 
-	if _, e := subnetGetReq(unroutable, nil); e == nil || e.Error() != subnetDisabledMessage {
-		t.Fatalf("subnetGetReq error = %v, want %q", e, subnetDisabledMessage)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			set := flag.NewFlagSet(tc.name, flag.ContinueOnError)
+			if err := set.Parse(tc.args); err != nil {
+				t.Fatalf("parse args: %v", err)
+			}
+			ctx := cli.NewContext(cli.NewApp(), set, nil)
+			err := tc.action(ctx)
+			if err == nil {
+				t.Fatalf("%s unexpectedly succeeded", tc.name)
+			}
+			exitErr, ok := err.(cli.ExitCoder)
+			if !ok {
+				t.Fatalf("%s returned %T, want cli.ExitCoder", tc.name, err)
+			}
+			if exitErr.ExitCode() != globalErrorExitStatus {
+				t.Fatalf("%s exit code = %d, want %d", tc.name, exitErr.ExitCode(), globalErrorExitStatus)
+			}
+		})
 	}
-	if _, e := subnetHeadReq(unroutable, nil); e == nil || e.Error() != subnetDisabledMessage {
-		t.Fatalf("subnetHeadReq error = %v, want %q", e, subnetDisabledMessage)
+
+	var msg disabledUpdateMessage
+	if err := json.Unmarshal([]byte((disabledUpdateMessage{
+		Status:  "error",
+		Message: subnetDisabledMessage,
+	}).JSON()), &msg); err != nil {
+		t.Fatalf("disabled SUBNET JSON is invalid: %v", err)
 	}
-	if _, e := SubnetPostReq(unroutable, nil, nil); e == nil || e.Error() != subnetDisabledMessage {
-		t.Fatalf("SubnetPostReq error = %v, want %q", e, subnetDisabledMessage)
+	if msg.Status != "error" || msg.Message != subnetDisabledMessage {
+		t.Fatalf("disabled SUBNET JSON = %#v", msg)
 	}
 }
 
@@ -65,20 +98,6 @@ func TestFreshConfigHasNoThirdPartyDemoAlias(t *testing.T) {
 		if strings.Contains(cfgV10.URL, "min.io") {
 			t.Fatalf("fresh config alias %q points at %s; MinIO-operated endpoints are not allowed in new configs", alias, cfgV10.URL)
 		}
-	}
-}
-
-func TestEncryptedUploadRequiresAnExplicitKey(t *testing.T) {
-	// Encryption must never fall back to a vendor key: data the operator
-	// cannot decrypt is not a local artifact. With no PubKey configured the
-	// encrypted path has no recipient and must fail closed.
-	up := &SubnetFileUploader{AutoEncrypt: true, FilePath: "testdata/undelivered.txt"}
-	req, e := up.subnetUploadReq()
-	if e != nil {
-		t.Fatalf("subnetUploadReq() = %v, want a request whose body fails closed", e)
-	}
-	if _, e = io.ReadAll(req.Body); e == nil {
-		t.Fatal("encrypted upload body succeeded without a public key; it must fail closed")
 	}
 }
 

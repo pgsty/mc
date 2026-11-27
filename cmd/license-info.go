@@ -174,18 +174,13 @@ func mainLicenseInfo(ctx *cli.Context) error {
 	if len(ctx.Args()) != 1 {
 		showCommandHelpAndExit(ctx, 1) // last argument is exit code
 	}
-	if !subnetServicesEnabled() {
-		// Display only locally stored license information; never consult SUBNET.
-		globalAirgapped = true
-	}
 
 	initLicInfoColors()
 
-	aliasedURL := ctx.Args().Get(0)
-	alias, _ := initSubnetConnectivity(ctx, aliasedURL, true)
-
-	apiKey, lic, e := getSubnetCreds(alias)
-	fatalIf(probe.NewError(e), "Error in checking cluster registration status")
+	// Display only locally stored license information; never consult SUBNET.
+	alias, _ := url2Alias(ctx.Args().Get(0))
+	apiKey := getSubnetAPIKeyFromConfig(alias)
+	lic := getSubnetLicenseFromConfig(alias)
 
 	var lim licInfoMessage
 	if len(lic) > 0 {

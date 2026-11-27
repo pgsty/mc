@@ -92,21 +92,6 @@ EXAMPLES:
 `,
 }
 
-type supportDiagMessage struct {
-	Status string `json:"status"`
-}
-
-// String colorized status message
-func (s supportDiagMessage) String() string {
-	return console.Colorize(supportSuccessMsgTag, "MinIO diagnostics report was successfully uploaded to SUBNET.")
-}
-
-// JSON jsonified status message
-func (s supportDiagMessage) JSON() string {
-	s.Status = "success"
-	return toJSON(s)
-}
-
 // checkSupportDiagSyntax - validate arguments passed by a user
 func checkSupportDiagSyntax(ctx *cli.Context) {
 	if len(ctx.Args()) == 0 || len(ctx.Args()) > 1 {
@@ -139,18 +124,6 @@ func tarGZ(healthInfo any, version, filename string) error {
 	}
 	if e = out.Close(); e != nil {
 		return e
-	}
-
-	if globalAirgapped {
-		warningMsgBoundary := "*********************************************************************************"
-		warning := warnText("                                   WARNING!!")
-		warningContents := infoText(`     ** THIS FILE MAY CONTAIN SENSITIVE INFORMATION ABOUT YOUR ENVIRONMENT **
-     ** PLEASE INSPECT CONTENTS BEFORE SHARING IT ON ANY PUBLIC FORUM **`)
-
-		warningMsgHeader := infoText(warningMsgBoundary)
-		warningMsgTrailer := infoText(warningMsgBoundary)
-		console.Printf("%s\n%s\n%s\n%s\n", warningMsgHeader, warning, warningContents, warningMsgTrailer)
-		console.Infoln("Diagnostics report saved at ", filename)
 	}
 
 	return nil
@@ -198,47 +171,26 @@ func warnText(s string) string {
 }
 
 func mainSupportDiag(ctx *cli.Context) error {
-	if !subnetServicesEnabled() {
-		// SUBNET uploads are disabled in this build; always operate in
-		// local (airgap) mode so the report is saved to disk.
-		globalAirgapped = true
-	}
 	checkSupportDiagSyntax(ctx)
 
 	// Get the alias parameter from cli
 	aliasedURL := ctx.Args().Get(0)
-	alias, apiKey := initSubnetConnectivity(ctx, aliasedURL, true)
-	if len(apiKey) == 0 {
-		// api key not passed as flag. Check that the cluster is registered.
-		apiKey = validateClusterRegistered(alias, true)
-	}
+	alias, _ := url2Alias(aliasedURL)
 
 	// Create a new MinIO Admin Client
 	client := getClient(aliasedURL)
 
 	// Main execution
-	execSupportDiag(ctx, client, alias, apiKey)
+	execSupportDiag(ctx, client, alias)
 
 	return nil
 }
 
-func execSupportDiag(ctx *cli.Context, client *madmin.AdminClient, alias, apiKey string) {
-	var reqURL string
-	var headers map[string]string
-	setSuccessMessageColor()
-
-	filename := fmt.Sprintf("%s-health_%s.json.gz", filepath.Clean(alias), UTCNow().Format("20060102150405"))
-	if !globalAirgapped {
-		// Retrieve subnet credentials (login/license) beforehand as
-		// it can take a long time to fetch the health information
-		uploadURL := SubnetUploadURL("health")
-		reqURL, headers = prepareSubnetUploadURL(uploadURL, alias, apiKey)
-	}
-
+func execSupportDiag(ctx *cli.Context, client *madmin.AdminClient, alias string) {
 	healthInfo, version, e := fetchServerDiagInfo(ctx, client)
 	fatalIf(probe.NewError(e), "Unable to fetch health information.")
 
-	if globalJSON && globalAirgapped {
+	if globalJSON {
 		switch version {
 		case madmin.HealthInfoVersion0:
 			printMsg(healthInfo.(madmin.HealthInfoV0))
@@ -250,21 +202,18 @@ func execSupportDiag(ctx *cli.Context, client *madmin.AdminClient, alias, apiKey
 		return
 	}
 
+	filename := fmt.Sprintf("%s-health_%s.json.gz", filepath.Clean(alias), UTCNow().Format("20060102150405"))
 	e = tarGZ(healthInfo, version, filename)
 	fatalIf(probe.NewError(e), "Unable to save diagnostics report")
 
-	if !globalAirgapped {
-		_, e = (&SubnetFileUploader{
-			alias:             alias,
-			FilePath:          filename,
-			ReqURL:            reqURL,
-			Headers:           headers,
-			DeleteAfterUpload: true,
-		}).UploadFileToSubnet()
-		fatalIf(probe.NewError(e), "Unable to upload MinIO diagnostics report to SUBNET portal")
-
-		printMsg(supportDiagMessage{})
-	}
+	warningMsgBoundary := "*********************************************************************************"
+	warning := warnText("                                   WARNING!!")
+	warningContents := infoText(`     ** THIS FILE MAY CONTAIN SENSITIVE INFORMATION ABOUT YOUR ENVIRONMENT **
+     ** PLEASE INSPECT CONTENTS BEFORE SHARING IT ON ANY PUBLIC FORUM **`)
+	warningMsgHeader := infoText(warningMsgBoundary)
+	warningMsgTrailer := infoText(warningMsgBoundary)
+	console.Printf("%s\n%s\n%s\n%s\n", warningMsgHeader, warning, warningContents, warningMsgTrailer)
+	console.Infoln("Diagnostics report saved at ", filename)
 }
 
 func fetchServerDiagInfo(ctx *cli.Context, client *madmin.AdminClient) (any, string, error) {

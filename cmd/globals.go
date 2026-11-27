@@ -25,7 +25,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -77,7 +76,6 @@ var (
 	globalNoColor      = false               // No Color flag set via command line
 	globalInsecure     = false               // Insecure flag set via command line
 	globalResolvers    map[string]netip.Addr // Custom mappings from HOST[:PORT] to IP
-	globalAirgapped    = false               // Airgapped flag set via command line
 	globalSubnetConfig []madmin.SubsysConfig // Subnet config
 
 	// GlobalDevMode is set to true if the program is running in development mode
@@ -85,9 +83,6 @@ var (
 
 	// GlobalTrapSignals is set to true if need to trap the registered signals and cancel the global context.
 	GlobalTrapSignals = true
-
-	// GlobalSubnetProxyURL is the proxy to be used for communication with subnet
-	GlobalSubnetProxyURL *url.URL
 
 	globalConnReadDeadline  time.Duration
 	globalConnWriteDeadline time.Duration
@@ -153,7 +148,6 @@ func applyGlobalsFromContext(ctx *cli.Context) error {
 	noColor := cliBoolFlag(ctx, "no-color")
 	insecure := cliBoolFlag(ctx, "insecure")
 	devMode := cliBoolFlag(ctx, "dev")
-	airgapped := cliBoolFlag(ctx, "airgap")
 
 	globalQuiet = globalQuiet || quiet
 	globalDebug = globalDebug || debug
@@ -162,7 +156,6 @@ func applyGlobalsFromContext(ctx *cli.Context) error {
 	globalNoColor = globalNoColor || noColor || globalJSONLine
 	globalInsecure = globalInsecure || insecure
 	GlobalDevMode = GlobalDevMode || devMode
-	globalAirgapped = globalAirgapped || airgapped
 
 	// Disable colorified messages if requested.
 	if globalNoColor || globalQuiet {

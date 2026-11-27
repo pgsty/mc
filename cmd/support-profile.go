@@ -52,26 +52,11 @@ const profileFile = "profile.zip"
 type supportProfileMessage struct {
 	Status string `json:"status"`
 	File   string `json:"file,omitempty"`
-	Error  string `json:"error,omitempty"`
 }
 
 // Colorized message for console printing.
 func (s supportProfileMessage) String() string {
-	var msg string
-	if s.Error != "" {
-		errMsg := fmt.Sprintln("Unable to upload profile file to SUBNET: ", s.Error)
-		msg := console.Colorize(supportErrorMsgTag, errMsg)
-		infoMsg := fmt.Sprintf("Profiling data saved locally at '%s'", profileFile)
-		msg += console.Colorize(supportSuccessMsgTag, infoMsg)
-		return msg
-	}
-
-	if globalAirgapped {
-		msg = fmt.Sprintf("Profiling data saved successfully at %s", s.File)
-	} else {
-		msg = "Profiling data uploaded to SUBNET successfully"
-	}
-	return console.Colorize(supportSuccessMsgTag, msg)
+	return console.Colorize(supportSuccessMsgTag, fmt.Sprintf("Profiling data saved successfully at %s", s.File))
 }
 
 // JSON jsonified proxy remove message
@@ -224,45 +209,26 @@ func saveProfileFile(data io.ReadCloser) {
 
 // mainSupportProfile is the handle for "mc support profile" command.
 func mainSupportProfile(ctx *cli.Context) error {
-	if !subnetServicesEnabled() {
-		// SUBNET uploads are disabled in this build; always operate in
-		// local (airgap) mode so profile data is saved to disk.
-		globalAirgapped = true
-	}
 	// Check for command syntax
 	checkAdminProfileSyntax(ctx)
 
 	setSuccessMessageColor()
-	setErrorMessageColor()
 
 	// Get the alias parameter from cli
 	aliasedURL := ctx.Args().Get(0)
-	alias, apiKey := initSubnetConnectivity(ctx, aliasedURL, true)
-	if len(apiKey) == 0 {
-		// api key not passed as flag. Check that the cluster is registered.
-		apiKey = validateClusterRegistered(alias, true)
-	}
+	alias, _ := url2Alias(aliasedURL)
 
 	// Create a new MinIO Admin Client
 	client := getClient(aliasedURL)
 
 	// Main execution
-	execSupportProfile(ctx, client, alias, apiKey)
+	execSupportProfile(ctx, client, alias)
 	return nil
 }
 
-func execSupportProfile(ctx *cli.Context, client *madmin.AdminClient, alias, apiKey string) {
-	var reqURL string
-	var headers map[string]string
+func execSupportProfile(ctx *cli.Context, client *madmin.AdminClient, alias string) {
 	profilers := ctx.String("type")
 	duration := ctx.Int("duration")
-
-	if !globalAirgapped {
-		// Retrieve subnet credentials (login/license) beforehand as
-		// it can take a long time to fetch the profile data
-		uploadURL := SubnetUploadURL("profile")
-		reqURL, headers = prepareSubnetUploadURL(uploadURL, alias, apiKey)
-	}
 
 	if !globalJSON {
 		console.Infof("Profiling '%s' for %d seconds... \n", alias, duration)
@@ -271,30 +237,8 @@ func execSupportProfile(ctx *cli.Context, client *madmin.AdminClient, alias, api
 	fatalIf(probe.NewError(e), "Unable to save profile data")
 
 	saveProfileFile(data)
-
-	if !globalAirgapped {
-		_, e = (&SubnetFileUploader{
-			alias:             alias,
-			FilePath:          profileFile,
-			ReqURL:            reqURL,
-			Headers:           headers,
-			DeleteAfterUpload: true,
-		}).UploadFileToSubnet()
-		if e != nil {
-			printMsg(supportProfileMessage{
-				Status: "error",
-				Error:  e.Error(),
-				File:   profileFile,
-			})
-			return
-		}
-		printMsg(supportProfileMessage{
-			Status: "success",
-		})
-	} else {
-		printMsg(supportProfileMessage{
-			Status: "success",
-			File:   profileFile,
-		})
-	}
+	printMsg(supportProfileMessage{
+		Status: "success",
+		File:   profileFile,
+	})
 }

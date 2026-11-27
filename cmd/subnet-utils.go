@@ -18,19 +18,8 @@
 package cmd
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
-	"net/http/httputil"
-	"net/url"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,20 +28,12 @@ import (
 	"github.com/minio/mc/pkg/probe"
 	"github.com/pgsty/silo-pkg/v3/licverifier"
 	"github.com/pgsty/silo-pkg/v3/subnet"
-	"github.com/tidwall/gjson"
-	"golang.org/x/term"
 )
 
-const (
-	subnetRespBodyLimit     = 1 << 20 // 1 MiB
-	subnetPublicKeyPath     = "/downloads/license-pubkey.pem"
-	minioDeploymentIDHeader = "x-minio-deployment-id"
-
-	// subnetDisabledMessage is the stable error returned by every code path
-	// that would otherwise contact MinIO SUBNET. Command names and flags are
-	// retained for CLI compatibility; only the connectivity is removed.
-	subnetDisabledMessage = "MinIO SUBNET services (registration, licensing, uploads) are disabled in this Silo build of mc; diagnostics remain available locally. See https://github.com/pgsty/mc"
-)
+// subnetDisabledMessage is the stable error returned by every code path
+// that would otherwise contact MinIO SUBNET. Command names and flags are
+// retained for CLI compatibility; only the connectivity is removed.
+const subnetDisabledMessage = "MinIO SUBNET services (registration, licensing, uploads) are disabled in this Silo build of mc; diagnostics remain available locally. See https://github.com/pgsty/mc"
 
 const subnetRegistrationHelpTemplate = `NAME:
   {{.HelpName}} - {{.Usage}}
@@ -89,246 +70,77 @@ var subnetCommonFlags = append(supportGlobalFlags, cli.StringFlag{
 	EnvVar: "_MC_SUBNET_API_KEY",
 })
 
-// SubnetBaseURL - returns the base URL of SUBNET
-func SubnetBaseURL() string {
-	return subnet.BaseURL(GlobalDevMode)
+// ClusterRegistrationInfo - cluster metadata embedded in local perf archives.
+type ClusterRegistrationInfo struct {
+	DeploymentID string      `json:"deployment_id"`
+	ClusterName  string      `json:"cluster_name"`
+	UsedCapacity uint64      `json:"used_capacity"`
+	Info         ClusterInfo `json:"info"`
 }
 
-func subnetIssueURL(issueNum int) string {
-	return fmt.Sprintf("%s/issues/%d", SubnetBaseURL(), issueNum)
+// ClusterInfo - summary fields under ClusterRegistrationInfo.
+type ClusterInfo struct {
+	MinioVersion    string `json:"minio_version"`
+	NoOfServerPools int    `json:"no_of_server_pools"`
+	NoOfServers     int    `json:"no_of_servers"`
+	NoOfDrives      int    `json:"no_of_drives"`
+	NoOfBuckets     uint64 `json:"no_of_buckets"`
+	NoOfObjects     uint64 `json:"no_of_objects"`
+	TotalDriveSpace uint64 `json:"total_drive_space"`
+	UsedDriveSpace  uint64 `json:"used_drive_space"`
 }
 
-// SubnetUploadURL - returns the upload URL for the given upload type
-func SubnetUploadURL(uploadType string) string {
-	return fmt.Sprintf("%s/api/%s/upload", SubnetBaseURL(), uploadType)
+func getAdminInfo(aliasedURL string) madmin.InfoMessage {
+	client := getClient(aliasedURL)
+	admInfo, e := client.ServerInfo(globalContext)
+	fatalIf(probe.NewError(e), "Unable to fetch cluster info")
+	return admInfo
 }
 
-// SubnetRegisterURL - returns the cluster registration URL
-func SubnetRegisterURL() string {
-	return SubnetBaseURL() + "/api/cluster/register"
-}
-
-func subnetUnregisterURL(depID string) string {
-	return SubnetBaseURL() + "/api/cluster/unregister?deploymentId=" + depID
-}
-
-func subnetLicenseRenewURL() string {
-	return SubnetBaseURL() + "/api/cluster/renew-license"
-}
-
-func subnetOfflineRegisterURL(regToken string) string {
-	return SubnetBaseURL() + "/cluster/register?token=" + regToken
-}
-
-func subnetLoginURL() string {
-	return SubnetBaseURL() + "/api/auth/login"
-}
-
-func subnetAPIKeyURL() string {
-	return SubnetBaseURL() + "/api/auth/api-key"
-}
-
-func subnetMFAURL() string {
-	return SubnetBaseURL() + "/api/auth/mfa-login"
-}
-
-func checkURLReachable(url string) *probe.Error {
-	_, e := subnetHeadReq(url, nil)
-	if e != nil {
-		return probe.NewError(e).Trace(url)
-	}
-	return nil
-}
-
-func subnetURLWithAuth(reqURL, apiKey string) (string, map[string]string, error) {
-	if len(apiKey) == 0 {
-		// API key not available in minio/mc config.
-		// Ask the user to log in to get auth token
-		token, e := subnetLogin()
-		if e != nil {
-			return "", nil, e
-		}
-		apiKey, e = getSubnetAPIKeyUsingAuthToken(token)
-		if e != nil {
-			return "", nil, e
-		}
-	}
-	return reqURL, SubnetAPIKeyAuthHeaders(apiKey), nil
-}
-
-// SubnetHeaders - type for SUBNET request headers
-type SubnetHeaders map[string]string
-
-func (h SubnetHeaders) addDeploymentIDHeader(alias string) {
-	h[minioDeploymentIDHeader] = getAdminInfo(alias).DeploymentID
-}
-
-func subnetTokenAuthHeaders(authToken string) map[string]string {
-	return map[string]string{"Authorization": "Bearer " + authToken}
-}
-
-// SubnetLicenseAuthHeaders - returns the headers for SUBNET license authentication
-func SubnetLicenseAuthHeaders(lic string) map[string]string {
-	return map[string]string{"x-subnet-license": lic}
-}
-
-// SubnetAPIKeyAuthHeaders - returns the headers for SUBNET API key authentication
-func SubnetAPIKeyAuthHeaders(apiKey string) SubnetHeaders {
-	return map[string]string{"x-subnet-api-key": apiKey}
-}
-
-func getSubnetClient() *http.Client {
-	client := httpClient(0)
-	if GlobalSubnetProxyURL != nil {
-		client.Transport.(*http.Transport).Proxy = http.ProxyURL(GlobalSubnetProxyURL)
-	}
-	return client
-}
-
-func subnetHTTPDo(req *http.Request) (resp *http.Response, err error) {
-	resp, err = getSubnetClient().Do(req)
-	if err == nil && globalDebug {
-		dumpHTTPReq(req, resp)
-	}
-	return
-}
-
-// dumpHTTP - dump HTTP request and response.
-func dumpHTTPReq(req *http.Request, resp *http.Response) error {
-	return dumpHTTPReqTo(os.Stderr, req, resp)
-}
-
-func dumpHTTPReqTo(out io.Writer, req *http.Request, resp *http.Response) error {
-	// Starts http dump.
-	_, err := fmt.Fprintln(out, "---------START-HTTP---------")
-	if err != nil {
-		return err
-	}
-
-	// Redact a copy so debug tracing never changes a request the caller may
-	// inspect or reuse.
-	safeReq := req.Clone(req.Context())
-	hdrs := safeReq.Header
-	for _, hdr := range []string{"Authorization", "x-subnet-license", "x-subnet-api-key"} {
-		if val := hdrs.Get(hdr); val != "" {
-			safeReq.Header.Set(hdr, strings.Repeat("*", len(val)))
-		}
-	}
-
-	query := safeReq.URL.Query()
-	for _, q := range []string{"api-key", "api_key"} {
-		if values, ok := query[q]; ok {
-			maskLen := 0
-			for _, val := range values {
-				maskLen = max(maskLen, len(val))
+// GetClusterRegInfo - returns cluster metadata summary from admin info.
+func GetClusterRegInfo(admInfo madmin.InfoMessage, clusterName string) ClusterRegistrationInfo {
+	noOfPools := 1
+	noOfDrives := 0
+	for _, srvr := range admInfo.Servers {
+		for _, poolNumber := range srvr.PoolNumbers {
+			if poolNumber > noOfPools {
+				noOfPools = poolNumber
 			}
-			query.Set(q, strings.Repeat("*", maskLen))
+		}
+		if len(srvr.PoolNumbers) == 0 && srvr.PoolNumber != math.MaxInt && srvr.PoolNumber > noOfPools {
+			noOfPools = srvr.PoolNumber
+		}
+		noOfDrives += len(srvr.Disks)
+	}
+
+	totalSpace, usedSpace := getDriveSpaceInfo(admInfo)
+
+	return ClusterRegistrationInfo{
+		DeploymentID: admInfo.DeploymentID,
+		ClusterName:  clusterName,
+		UsedCapacity: admInfo.Usage.Size,
+		Info: ClusterInfo{
+			MinioVersion:    admInfo.Servers[0].Version,
+			NoOfServerPools: noOfPools,
+			NoOfServers:     len(admInfo.Servers),
+			NoOfDrives:      noOfDrives,
+			TotalDriveSpace: totalSpace,
+			UsedDriveSpace:  usedSpace,
+			NoOfBuckets:     admInfo.Buckets.Count,
+			NoOfObjects:     admInfo.Objects.Count,
+		},
+	}
+}
+
+func getDriveSpaceInfo(admInfo madmin.InfoMessage) (uint64, uint64) {
+	var total, used uint64
+	for _, srvr := range admInfo.Servers {
+		for _, d := range srvr.Disks {
+			total += d.TotalSpace
+			used += d.UsedSpace
 		}
 	}
-	safeReq.URL.RawQuery = query.Encode()
-
-	// Only display request header.
-	reqTrace, err := httputil.DumpRequestOut(safeReq, false)
-	if err != nil {
-		return err
-	}
-
-	// Write request to trace output.
-	_, err = fmt.Fprint(out, string(reqTrace))
-	if err != nil {
-		return err
-	}
-
-	// SUBNET responses may contain API keys or licenses. Redact a response copy
-	// and omit its body so tracing never exposes credentials or mutates caller
-	// state.
-	safeResp := *resp
-	safeResp.Header = resp.Header.Clone()
-	for _, hdr := range []string{"Authorization", "x-subnet-license", "x-subnet-api-key", "Set-Cookie"} {
-		values := safeResp.Header.Values(hdr)
-		if len(values) == 0 {
-			continue
-		}
-		maskLen := 0
-		for _, val := range values {
-			maskLen = max(maskLen, len(val))
-		}
-		safeResp.Header.Set(hdr, strings.Repeat("*", maskLen))
-	}
-	respTrace, err := httputil.DumpResponse(&safeResp, false)
-	if err != nil {
-		return err
-	}
-
-	// Write response to trace output.
-	_, err = fmt.Fprint(out, strings.TrimSuffix(string(respTrace), "\r\n"))
-	if err != nil {
-		return err
-	}
-
-	// Ends the http dump.
-	_, err = fmt.Fprintln(out, "---------END-HTTP---------")
-	return err
-}
-
-func subnetReqDo(r *http.Request, headers map[string]string) (string, error) {
-	if !subnetServicesEnabled() {
-		return "", errors.New(subnetDisabledMessage)
-	}
-	for k, v := range headers {
-		r.Header.Add(k, v)
-	}
-
-	ct := r.Header.Get("Content-Type")
-	if len(ct) == 0 {
-		r.Header.Add("Content-Type", "application/json")
-	}
-
-	resp, e := subnetHTTPDo(r)
-	if e != nil {
-		return "", e
-	}
-
-	defer resp.Body.Close()
-	respBytes, e := io.ReadAll(io.LimitReader(resp.Body, subnetRespBodyLimit))
-	if e != nil {
-		return "", e
-	}
-	respStr := string(respBytes)
-
-	if resp.StatusCode == http.StatusOK {
-		return respStr, nil
-	}
-	return respStr, fmt.Errorf("Request failed with code %d with error: %s", resp.StatusCode, respStr)
-}
-
-func subnetHeadReq(reqURL string, headers map[string]string) (string, error) {
-	r, e := http.NewRequest(http.MethodHead, reqURL, nil)
-	if e != nil {
-		return "", e
-	}
-	return subnetReqDo(r, headers)
-}
-
-func subnetGetReq(reqURL string, headers map[string]string) (string, error) {
-	r, e := http.NewRequest(http.MethodGet, reqURL, nil)
-	if e != nil {
-		return "", e
-	}
-	return subnetReqDo(r, headers)
-}
-
-// SubnetPostReq - makes a POST request to SUBNET
-func SubnetPostReq(reqURL string, payload any, headers map[string]string) (string, error) {
-	body, e := json.Marshal(payload)
-	if e != nil {
-		return "", e
-	}
-	r, e := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(body))
-	if e != nil {
-		return "", e
-	}
-	return subnetReqDo(r, headers)
+	return total, used
 }
 
 func getMinIOSubSysConfig(client *madmin.AdminClient, subSys string) ([]madmin.SubsysConfig, error) {
@@ -359,9 +171,6 @@ func getMinIOSubnetConfig(alias string) []madmin.SubsysConfig {
 
 func getKeyFromSubnetConfig(alias, key string) (string, bool) {
 	scfg := getMinIOSubnetConfig(alias)
-
-	// This function only works for fetch config from single target sub-systems
-	// in the server config and is enough for now.
 	if len(scfg) == 0 {
 		return "", false
 	}
@@ -370,53 +179,16 @@ func getKeyFromSubnetConfig(alias, key string) (string, bool) {
 }
 
 func getSubnetAPIKeyFromConfig(alias string) string {
-	// get the subnet api_key config from MinIO if available
-	apiKey, supported := getKeyFromSubnetConfig(alias, "api_key")
-	if supported {
+	if apiKey, supported := getKeyFromSubnetConfig(alias, "api_key"); supported {
 		return apiKey
 	}
-
-	// otherwise get it from mc config
 	return mcConfig().Aliases[alias].APIKey
 }
 
-func setGlobalSubnetProxyFromConfig(alias string) error {
-	if GlobalSubnetProxyURL != nil {
-		// proxy already set
-		return nil
-	}
-
-	var (
-		proxy     string
-		supported bool
-	)
-
-	if env, ok := os.LookupEnv("_MC_SUBNET_PROXY_URL"); ok {
-		proxy = env
-		supported = env != ""
-	} else {
-		proxy, supported = getKeyFromSubnetConfig(alias, "proxy")
-	}
-
-	// get the subnet proxy config from MinIO if available
-	if supported && len(proxy) > 0 {
-		proxyURL, e := url.Parse(proxy)
-		if e != nil {
-			return e
-		}
-		GlobalSubnetProxyURL = proxyURL
-	}
-	return nil
-}
-
 func getSubnetLicenseFromConfig(alias string) string {
-	// get the subnet license config from MinIO if available
-	lic, supported := getKeyFromSubnetConfig(alias, "license")
-	if supported {
+	if lic, supported := getKeyFromSubnetConfig(alias, "license"); supported {
 		return lic
 	}
-
-	// otherwise get it from mc config
 	return mcConfig().Aliases[alias].License
 }
 
@@ -445,7 +217,6 @@ func setSubnetAPIKeyInMcConfig(alias, apiKey string) {
 	if len(apiKey) > 0 {
 		aliasCfg.APIKey = apiKey
 	}
-
 	setAlias(alias, aliasCfg)
 }
 
@@ -471,8 +242,7 @@ func setSubnetAPIKey(alias, apiKey string) {
 		fatal(errDummy().Trace(), "API Key must not be empty.")
 	}
 
-	_, apiKeySupported := getKeyFromSubnetConfig(alias, "api_key")
-	if !apiKeySupported {
+	if _, supported := getKeyFromSubnetConfig(alias, "api_key"); !supported {
 		setSubnetAPIKeyInMcConfig(alias, apiKey)
 		return
 	}
@@ -485,8 +255,7 @@ func setSubnetLicense(alias, lic string) {
 		fatal(errDummy().Trace(), "License must not be empty.")
 	}
 
-	_, licSupported := getKeyFromSubnetConfig(alias, "license")
-	if !licSupported {
+	if _, supported := getKeyFromSubnetConfig(alias, "license"); !supported {
 		setSubnetLicenseInMcConfig(alias, lic)
 		return
 	}
@@ -494,221 +263,14 @@ func setSubnetLicense(alias, lic string) {
 	setSubnetConfig(alias, "license", lic)
 }
 
-// GetClusterRegInfo - returns the cluster registration info
-func GetClusterRegInfo(admInfo madmin.InfoMessage, clusterName string) ClusterRegistrationInfo {
-	noOfPools := 1
-	noOfDrives := 0
-	for _, srvr := range admInfo.Servers {
-		for _, poolNumber := range srvr.PoolNumbers {
-			if poolNumber > noOfPools {
-				noOfPools = poolNumber
-			}
-		}
-		if len(srvr.PoolNumbers) == 0 {
-			if srvr.PoolNumber != math.MaxInt && srvr.PoolNumber > noOfPools {
-				noOfPools = srvr.PoolNumber
-			}
-		}
-		noOfDrives += len(srvr.Disks)
-	}
-
-	totalSpace, usedSpace := getDriveSpaceInfo(admInfo)
-
-	return ClusterRegistrationInfo{
-		DeploymentID: admInfo.DeploymentID,
-		ClusterName:  clusterName,
-		UsedCapacity: admInfo.Usage.Size,
-		Info: ClusterInfo{
-			MinioVersion:    admInfo.Servers[0].Version,
-			NoOfServerPools: noOfPools,
-			NoOfServers:     len(admInfo.Servers),
-			NoOfDrives:      noOfDrives,
-			TotalDriveSpace: totalSpace,
-			UsedDriveSpace:  usedSpace,
-			NoOfBuckets:     admInfo.Buckets.Count,
-			NoOfObjects:     admInfo.Objects.Count,
-		},
-	}
-}
-
-func getDriveSpaceInfo(admInfo madmin.InfoMessage) (uint64, uint64) {
-	total := uint64(0)
-	used := uint64(0)
-	for _, srvr := range admInfo.Servers {
-		for _, d := range srvr.Disks {
-			total += d.TotalSpace
-			used += d.UsedSpace
-		}
-	}
-	return total, used
-}
-
-func generateRegToken(clusterRegInfo ClusterRegistrationInfo) (string, error) {
-	token, e := json.Marshal(clusterRegInfo)
-	if e != nil {
-		return "", e
-	}
-
-	return base64.StdEncoding.EncodeToString(token), nil
-}
-
-func subnetLogin() (string, error) {
-	reader := bufio.NewReader(os.Stdin)
-	fmt.Print("SUBNET username: ")
-	username, _ := reader.ReadString('\n')
-	username = strings.TrimSpace(username)
-
-	if len(username) == 0 {
-		return "", errors.New("Username cannot be empty")
-	}
-
-	fmt.Print("Password: ")
-	bytepw, _ := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Println()
-
-	registerSecret(string(bytepw))
-	loginReq := map[string]string{
-		"username": username,
-		"password": string(bytepw),
-	}
-	respStr, e := SubnetPostReq(subnetLoginURL(), loginReq, nil)
-	if e != nil {
-		return "", e
-	}
-
-	mfaRequired := gjson.Get(respStr, "mfa_required").Bool()
-	if mfaRequired {
-		mfaToken := gjson.Get(respStr, "mfa_token").String()
-		fmt.Print("OTP received in email: ")
-		byteotp, _ := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
-
-		registerSecret(string(byteotp), mfaToken)
-		mfaLoginReq := SubnetMFAReq{Username: username, OTP: string(byteotp), Token: mfaToken}
-		respStr, e = SubnetPostReq(subnetMFAURL(), mfaLoginReq, nil)
-		if e != nil {
-			return "", e
-		}
-	}
-
-	token := gjson.Get(respStr, "token_info.access_token")
-	if token.Exists() {
-		registerSecret(token.String())
-		return token.String(), nil
-	}
-	return "", fmt.Errorf("access token not found in response")
-}
-
-// getSubnetCreds - returns the API key and license.
-// If only one of them is available, and if `--airgap` is not
-// passed, it will attempt to fetch the other from SUBNET
-// and save to config
-func getSubnetCreds(alias string) (string, string, error) {
-	apiKey := getSubnetAPIKeyFromConfig(alias)
-	lic := getSubnetLicenseFromConfig(alias)
-
-	if (len(apiKey) > 0 && len(lic) > 0) ||
-		(len(apiKey) == 0 && len(lic) == 0) ||
-		globalAirgapped {
-		return apiKey, lic, nil
-	}
-
-	var e error
-	// Not airgapped, and only one of api-key or license is available
-	// Try to fetch and save the other.
-	if len(apiKey) > 0 {
-		lic, e = getSubnetLicenseUsingAPIKey(alias, apiKey)
-	} else {
-		apiKey, e = getSubnetAPIKeyUsingLicense(lic)
-		if e == nil {
-			setSubnetAPIKey(alias, apiKey)
-		}
-	}
-
-	if e != nil {
-		return "", "", e
-	}
-
-	return apiKey, lic, nil
-}
-
-// getSubnetAPIKey - returns the SUBNET API key.
-// Returns error if the cluster is not registered with SUBNET.
-func getSubnetAPIKey(alias string) (string, error) {
-	apiKey, lic, e := getSubnetCreds(alias)
-	if e != nil {
-		return "", e
-	}
-	if len(apiKey) == 0 && len(lic) == 0 {
-		e = fmt.Errorf("Please register the cluster first by running 'mcli license register %s'", alias)
-		return "", e
-	}
-	return apiKey, nil
-}
-
-func getSubnetAPIKeyUsingLicense(lic string) (string, error) {
-	return getSubnetAPIKeyUsingAuthHeaders(SubnetLicenseAuthHeaders(lic))
-}
-
-func getSubnetAPIKeyUsingAuthToken(authToken string) (string, error) {
-	return getSubnetAPIKeyUsingAuthHeaders(subnetTokenAuthHeaders(authToken))
-}
-
-func getSubnetAPIKeyUsingAuthHeaders(authHeaders map[string]string) (string, error) {
-	resp, e := subnetGetReq(subnetAPIKeyURL(), authHeaders)
-	if e != nil {
-		return "", e
-	}
-	return extractSubnetCred("api_key", gjson.Parse(resp))
-}
-
-func getSubnetLicenseUsingAPIKey(alias, apiKey string) (string, error) {
-	regInfo := GetClusterRegInfo(getAdminInfo(alias), alias)
-	_, lic, e := registerClusterOnSubnet(regInfo, alias, apiKey)
-	return lic, e
-}
-
-// registerClusterOnSubnet - Registers the given cluster on SUBNET using given API key for auth
-// If the API key is empty, user will be asked to log in using SUBNET credentials.
-func registerClusterOnSubnet(clusterRegInfo ClusterRegistrationInfo, alias, apiKey string) (string, string, error) {
-	regURL, headers, e := subnetURLWithAuth(SubnetRegisterURL(), apiKey)
-	if e != nil {
-		return "", "", e
-	}
-
-	regToken, e := generateRegToken(clusterRegInfo)
-	if e != nil {
-		return "", "", e
-	}
-
-	reqPayload := ClusterRegistrationReq{Token: regToken}
-	resp, e := SubnetPostReq(regURL, reqPayload, headers)
-	if e != nil {
-		return "", "", e
-	}
-
-	return extractAndSaveSubnetCreds(alias, resp)
-}
-
 func removeSubnetAuthConfig(alias string) {
 	setSubnetConfig(alias, "api_key", "")
 	setSubnetConfig(alias, "license", "")
 }
 
-// unregisterClusterFromSubnet - Unregisters the given cluster from SUBNET using given API key for auth
-func unregisterClusterFromSubnet(depID, apiKey string) error {
-	regURL, headers, e := subnetURLWithAuth(subnetUnregisterURL(depID), apiKey)
-	if e != nil {
-		return e
-	}
-
-	_, e = SubnetPostReq(regURL, nil, headers)
-	return e
-}
-
-// validateAndSaveLic - validates the given license in minio config
-// If the license contains api key and the saveApiKey arg is true,
-// api key is also saved in the minio config
+// validateAndSaveLic - validates the given license offline and stores it in
+// server/local config. If saveAPIKey is true and the license contains an API
+// key, it is saved as well.
 func validateAndSaveLic(lic, alias string, saveAPIKey bool) string {
 	li, e := parseLicense(lic)
 	fatalIf(probe.NewError(e), "Error parsing license")
@@ -729,102 +291,9 @@ func validateAndSaveLic(lic, alias string, saveAPIKey bool) string {
 	return li.APIKey
 }
 
-// extractAndSaveSubnetCreds - extract license from response and set it in minio config
-func extractAndSaveSubnetCreds(alias, resp string) (string, string, error) {
-	parsedResp := gjson.Parse(resp)
-
-	lic, e := extractSubnetCred("license_v2", parsedResp)
-	if e != nil {
-		return "", "", e
-	}
-	if len(lic) > 0 {
-		apiKey := validateAndSaveLic(lic, alias, true)
-		if len(apiKey) > 0 {
-			return apiKey, lic, nil
-		}
-	}
-
-	apiKey, e := extractSubnetCred("api_key", parsedResp)
-	if e != nil {
-		return "", "", e
-	}
-	if len(apiKey) > 0 {
-		setSubnetAPIKey(alias, apiKey)
-	}
-
-	return apiKey, lic, nil
-}
-
-func extractSubnetCred(key string, resp gjson.Result) (string, error) {
-	result := resp.Get(key)
-	if result.Index == 0 {
-		return "", fmt.Errorf("Couldn't extract %s from SUBNET response: %s", key, resp)
-	}
-	return result.String(), nil
-}
-
-// parseLicense parses the license with the bundle public key and return it's information
+// parseLicense verifies the license offline against the bundled public key.
 func parseLicense(license string) (*licverifier.LicenseInfo, error) {
-	client := getSubnetClient()
-	lv := subnet.LicenseValidator{
-		Client:            *client,
-		ExpiryGracePeriod: 0,
-	}
+	var lv subnet.LicenseValidator
 	lv.Init(GlobalDevMode)
 	return lv.ParseLicense(license)
-}
-
-func prepareSubnetUploadURL(uploadURL, alias, apiKey string) (string, map[string]string) {
-	var e error
-	if len(apiKey) == 0 {
-		// api key not passed as flag. check if it's available in the config
-		apiKey, e = getSubnetAPIKey(alias)
-		fatalIf(probe.NewError(e), "Unable to retrieve SUBNET API key")
-	}
-
-	reqURL, headers, e := subnetURLWithAuth(uploadURL, apiKey)
-	fatalIf(probe.NewError(e).Trace(uploadURL), "Unable to fetch SUBNET authentication")
-
-	return reqURL, headers
-}
-
-func getAPIKeyFlag(ctx *cli.Context) (string, error) {
-	apiKey := ctx.String("api-key")
-	registerSecret(apiKey)
-
-	if len(apiKey) == 0 {
-		return "", nil
-	}
-
-	_, e := uuid.Parse(apiKey)
-	if e != nil {
-		return "", e
-	}
-
-	return apiKey, nil
-}
-
-func initSubnetConnectivity(ctx *cli.Context, aliasedURL string, failOnConnErr bool) (string, string) {
-	if ctx.Bool("airgap") && len(ctx.String("api-key")) > 0 {
-		fatal(errDummy().Trace(), "--api-key is not applicable in airgap mode")
-	}
-
-	alias, _ := url2Alias(aliasedURL)
-
-	apiKey, e := getAPIKeyFlag(ctx)
-	fatalIf(probe.NewError(e), "Error in reading --api-key flag:")
-
-	// if `--airgap` is provided no need to test SUBNET connectivity.
-	if !globalAirgapped {
-		e = setGlobalSubnetProxyFromConfig(alias)
-		fatalIf(probe.NewError(e), "Error in setting SUBNET proxy:")
-
-		sbu := SubnetBaseURL()
-		err := checkURLReachable(sbu)
-		if err != nil && failOnConnErr {
-			fatal(err.Trace(aliasedURL), "Unable to reach %s, please use --airgap if there is no connectivity to SUBNET", sbu)
-		}
-	}
-
-	return alias, apiKey
 }

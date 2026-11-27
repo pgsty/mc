@@ -268,11 +268,6 @@ func (p PerfTestOutput) JSON() string {
 var globalPerfTestVerbose bool
 
 func mainSupportPerf(ctx *cli.Context) error {
-	if !subnetServicesEnabled() {
-		// SUBNET uploads are disabled in this build; always operate in
-		// local (airgap) mode so results are saved to disk.
-		globalAirgapped = true
-	}
 	args := ctx.Args()
 
 	// the alias parameter from cli
@@ -463,53 +458,27 @@ func convertPerfResults(results []PerfTestResult) PerfTestOutput {
 }
 
 func execSupportPerf(ctx *cli.Context, aliasedURL, perfType string) {
-	alias, apiKey := initSubnetConnectivity(ctx, aliasedURL, true)
-	if len(apiKey) == 0 {
-		// api key not passed as flag. Check that the cluster is registered.
-		apiKey = validateClusterRegistered(alias, true)
-	}
+	alias, _ := url2Alias(aliasedURL)
 
 	results := runPerfTests(ctx, aliasedURL, perfType)
 	if globalJSON {
-		// No file to be saved or uploaded to SUBNET in case of `--json`
 		return
 	}
 
 	// If results still not available, don't write anything
 	if len(results) == 0 {
 		console.Fatalln("No performance reports were captured, please report this issue")
-	} else {
-		resultFileNamePfx := fmt.Sprintf("%s-perf_%s", filepath.Clean(alias), UTCNow().Format("20060102150405"))
-		resultFileName := resultFileNamePfx + ".json"
-
-		regInfo := GetClusterRegInfo(getAdminInfo(aliasedURL), alias)
-		tmpFileName, e := zipPerfResult(convertPerfResults(results), resultFileName, regInfo)
-		fatalIf(probe.NewError(e), "Unable to generate zip file from performance results")
-
-		if globalAirgapped {
-			console.Infoln()
-			savePerfResultFile(tmpFileName, resultFileNamePfx)
-			return
-		}
-
-		uploadURL := SubnetUploadURL("perf")
-		reqURL, headers := prepareSubnetUploadURL(uploadURL, alias, apiKey)
-
-		_, e = (&SubnetFileUploader{
-			alias:             alias,
-			FilePath:          tmpFileName,
-			ReqURL:            reqURL,
-			Headers:           headers,
-			DeleteAfterUpload: true,
-		}).UploadFileToSubnet()
-		if e != nil {
-			errorIf(probe.NewError(e), "Unable to upload performance results to SUBNET portal")
-			savePerfResultFile(tmpFileName, resultFileNamePfx)
-			return
-		}
-
-		console.Infoln("Uploaded performance report to SUBNET successfully")
 	}
+
+	resultFileNamePfx := fmt.Sprintf("%s-perf_%s", filepath.Clean(alias), UTCNow().Format("20060102150405"))
+	resultFileName := resultFileNamePfx + ".json"
+
+	regInfo := GetClusterRegInfo(getAdminInfo(aliasedURL), alias)
+	tmpFileName, e := zipPerfResult(convertPerfResults(results), resultFileName, regInfo)
+	fatalIf(probe.NewError(e), "Unable to generate zip file from performance results")
+
+	console.Infoln()
+	savePerfResultFile(tmpFileName, resultFileNamePfx)
 }
 
 func savePerfResultFile(tmpFileName, resultFileNamePfx string) {

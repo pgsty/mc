@@ -83,27 +83,12 @@ func checkLicenseUnregisterSyntax(ctx *cli.Context) {
 }
 
 func mainLicenseUnregister(ctx *cli.Context) error {
-	if !subnetServicesEnabled() {
-		// Offline behavior: scrub SUBNET credentials from the cluster
-		// configuration without contacting SUBNET.
-		globalAirgapped = true
-	}
 	console.SetColor(licUnregisterMsgTag, color.New(color.FgGreen, color.Bold))
 	checkLicenseUnregisterSyntax(ctx)
 
-	aliasedURL := ctx.Args().Get(0)
-	alias, apiKey := initSubnetConnectivity(ctx, aliasedURL, true)
-	if len(apiKey) == 0 {
-		// api key not passed as flag. Check that the cluster is registered.
-		apiKey = validateClusterRegistered(alias, true)
-	}
-
-	if !globalAirgapped {
-		info := getAdminInfo(aliasedURL)
-		e := unregisterClusterFromSubnet(info.DeploymentID, apiKey)
-		fatalIf(probe.NewError(e), "Could not unregister cluster from SUBNET:")
-	}
-
+	// Offline behavior: scrub SUBNET credentials from the cluster
+	// configuration without contacting SUBNET.
+	alias, _ := url2Alias(ctx.Args().Get(0))
 	removeSubnetAuthConfig(alias)
 
 	printMsg(licUnregisterMessage{Status: "success", Alias: alias})

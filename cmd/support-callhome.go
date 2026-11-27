@@ -77,13 +77,9 @@ func isDiagCallhomeEnabled(alias string) bool {
 }
 
 func mainCallhome(ctx *cli.Context) error {
-	initLicInfoColors()
-
 	setSuccessMessageColor()
 	alias, arg := checkToggleCmdSyntax(ctx)
-	if subnetServicesEnabled() {
-		validateClusterRegistered(alias, false)
-	} else if arg == "enable" {
+	if arg == "enable" {
 		// Call-home reports to MinIO SUBNET; enabling it is not supported
 		// in this build. Status display and disabling remain available.
 		return subnetDisabledExit()
@@ -94,8 +90,7 @@ func mainCallhome(ctx *cli.Context) error {
 		return nil
 	}
 
-	toggleCallhome(alias, arg)
-
+	disableCallhome(alias)
 	return nil
 }
 
@@ -104,15 +99,7 @@ func printCallhomeStatus(alias string) {
 	printMsg(resultMsg)
 }
 
-func toggleCallhome(alias, arg string) {
-	enable := arg == "enable"
-	setCallhomeConfig(alias, enable)
-	resultMsg := supportCallhomeMessage{Status: featureStatusStr(enable)}
-	printMsg(resultMsg)
-}
-
-func setCallhomeConfig(alias string, enableCallhome bool) {
-	// Create a new MinIO Admin Client
+func disableCallhome(alias string) {
 	client, err := newAdminClient(alias)
 	fatalIf(err, "Unable to initialize admin connection.")
 
@@ -120,11 +107,7 @@ func setCallhomeConfig(alias string, enableCallhome bool) {
 		fatal(errDummy().Trace(), "Your version of the Silo/MinIO server doesn't support this configuration")
 	}
 
-	enableStr := "off"
-	if enableCallhome {
-		enableStr = "on"
-	}
-	configStr := "callhome enable=" + enableStr
-	_, e := client.SetConfigKV(globalContext, configStr)
+	_, e := client.SetConfigKV(globalContext, "callhome enable=off")
 	fatalIf(probe.NewError(e), "Unable to set callhome config on the server")
+	printMsg(supportCallhomeMessage{Status: featureStatusStr(false)})
 }
