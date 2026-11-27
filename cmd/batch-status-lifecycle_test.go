@@ -778,7 +778,7 @@ func TestBatchStatusUIMissingDetails(t *testing.T) {
 		if view := model.View(); !strings.Contains(view, "pending") || !strings.Contains(view, "queued") {
 			t.Errorf("missing pending explanation: %q", view)
 		}
-		_, quit := model.Update(batchStatusMessage(madmin.JobMetric{JobID: "job", JobType: jobType, Failed: true}))
+		_, quit := model.Update(newBatchStatusMessage(madmin.JobMetric{JobID: "job", JobType: jobType, Failed: true}, nil))
 		if view := model.View(); !strings.Contains(view, "failed") || quit == nil {
 			t.Errorf("missing failed state or quit command: %q", view)
 		}

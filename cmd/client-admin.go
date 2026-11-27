@@ -18,8 +18,12 @@
 package cmd
 
 import (
+	"context"
 	"crypto/tls"
+	stdjson "encoding/json"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -155,3 +159,51 @@ func newAnonymousClient(aliasedURL string) (*madmin.AnonymousClient, *probe.Erro
 // s3AdminNew returns an initialized minioAdmin structure. If debug is enabled,
 // it also enables an internal trace transport.
 var s3AdminNew = NewAdminFactory()
+
+// executeAdminRequest invokes client.ExecuteMethod and verifies a non-empty
+// HTTP 200 response, decoding non-200 JSON/XML error payloads into
+// madmin.ErrorResponse when a server error code is present. Callers must close
+// the returned response body on success.
+func executeAdminRequest(ctx context.Context, client *madmin.AdminClient, method string, req madmin.RequestData, op string) (*http.Response, error) {
+	resp, err := client.ExecuteMethod(ctx, method, req)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		return nil, err
+	}
+	if resp == nil || resp.Body == nil {
+		return nil, fmt.Errorf("empty %s response", op)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		var apiErr madmin.ErrorResponse
+		if err := stdjson.Unmarshal(body, &apiErr); err != nil {
+			_ = xml.Unmarshal(body, &apiErr)
+		}
+		if apiErr.Code != "" {
+			if apiErr.Message == "" {
+				apiErr.Message = apiErr.Code
+			}
+			return nil, apiErr
+		}
+		if len(body) > 0 {
+			return nil, fmt.Errorf("%s returned HTTP %d: %s", op, resp.StatusCode, body)
+		}
+		return nil, fmt.Errorf("%s returned HTTP %s", op, resp.Status)
+	}
+	return resp, nil
+}
+
+// readBoundedBody reads r up to limit bytes, returning an error if more data follows.
+func readBoundedBody(r io.Reader, limit int64, op string) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("%s response exceeds %d bytes", op, limit)
+	}
+	return body, nil
+}

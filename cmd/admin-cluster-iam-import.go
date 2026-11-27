@@ -20,7 +20,6 @@ package cmd
 import (
 	"context"
 	stdjson "encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -90,37 +89,16 @@ func importIAMV2(ctx context.Context, client *madmin.AdminClient, source io.Read
 	if err != nil {
 		return result, err
 	}
-	response, err := client.ExecuteMethod(ctx, http.MethodPut, madmin.RequestData{
+	response, err := executeAdminRequest(ctx, client, http.MethodPut, madmin.RequestData{
 		RelPath: "/v3/import-iam-v2", Content: content,
-	})
-	if response != nil && response.Body != nil {
-		defer response.Body.Close()
-	}
+	}, "IAM import")
 	if err != nil {
 		return result, err
 	}
-	if response == nil || response.Body == nil {
-		return result, errors.New("empty IAM import response")
-	}
+	defer response.Body.Close()
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
 		return result, err
-	}
-	// ExecuteMethod also returns non-200 responses with a nil error.
-	if response.StatusCode != http.StatusOK {
-		var apiErr madmin.ErrorResponse
-		if err := stdjson.Unmarshal(body, &apiErr); err != nil {
-			if err := xml.Unmarshal(body, &apiErr); err != nil {
-				return result, fmt.Errorf("IAM import returned HTTP %d: %s", response.StatusCode, body)
-			}
-		}
-		if apiErr.Code == "" {
-			return result, fmt.Errorf("IAM import returned HTTP %d: %s", response.StatusCode, body)
-		}
-		if apiErr.Message == "" {
-			apiErr.Message = apiErr.Code
-		}
-		return result, apiErr
 	}
 	err = stdjson.Unmarshal(body, &result)
 	return result, err

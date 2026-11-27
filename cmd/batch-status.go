@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"context"
 	stdjson "encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -90,6 +90,35 @@ type batchStatusMetric struct {
 	detailsPresent bool
 }
 
+type batchRealtimeMetrics struct {
+	madmin.RealtimeMetrics
+	Aggregated struct {
+		BatchJobs *batchLiveJobs `json:"batchJobs,omitempty"`
+	} `json:"aggregated"`
+}
+
+type batchLiveJobs struct {
+	Jobs map[string]batchStatusMetric
+}
+
+func (metric *batchStatusMetric) UnmarshalJSON(data []byte) error {
+	type plainMetric batchStatusMetric
+	var decoded plainMetric
+	wire := struct {
+		*plainMetric
+		VersionsSkippedLocked *int64 `json:"versionsSkippedLocked"`
+	}{plainMetric: &decoded}
+	if err := stdjson.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*metric = batchStatusMetric(decoded)
+	if wire.VersionsSkippedLocked != nil {
+		metric.VersionsSkippedLocked = *wire.VersionsSkippedLocked
+	}
+	metric.detailsPresent = wire.VersionsSkippedLocked != nil || !metric.empty()
+	return nil
+}
+
 // JSON jsonified batchJobStatusMessage message
 func (c batchJobStatusMessage) JSON() string {
 	batchJobStatusMessageBytes, e := json.MarshalIndent(c, "", " ")
@@ -159,24 +188,10 @@ func mainBatchStatus(ctx *cli.Context) error {
 }
 
 const (
-	batchStatusRequestTimeout = 10 * time.Second
-	batchStatusIdleTimeout    = 30 * time.Second
+	batchStatusRequestTimeout      = 10 * time.Second
+	batchStatusIdleTimeout         = 30 * time.Second
+	batchStatusDetailsPollInterval = 5 * time.Second
 )
-
-type batchStatusClient interface {
-	DescribeBatchJob(context.Context, string) (string, error)
-	BatchJobStatus(context.Context, string) (madmin.BatchJobStatus, error)
-	Metrics(context.Context, madmin.MetricsOptions, func(madmin.RealtimeMetrics)) error
-}
-
-// batchStatusDetailsClient is implemented by madmin.AdminClient through its
-// exported custom-request method. Keeping this optional lets tests and older
-// client implementations use the original BatchJobStatus interface.
-type batchStatusDetailsClient interface {
-	ExecuteMethod(context.Context, string, madmin.RequestData) (*http.Response, error)
-}
-
-const batchStatusDetailsPollInterval = 5 * time.Second
 
 func batchStatusLabel(job madmin.JobMetric, details *batchStatusDetails) string {
 	if job.Failed {
@@ -194,86 +209,84 @@ func batchStatusLabel(job madmin.JobMetric, details *batchStatusDetails) string 
 	return "in-progress"
 }
 
-func batchStatusMessage(job madmin.JobMetric) batchJobStatusMessage {
-	return batchJobStatusMessage{Status: batchStatusLabel(job, nil), Metric: job}
-}
-
-func batchStatusMessageWithDetails(job madmin.JobMetric, details batchStatusDetails) batchJobStatusMessage {
-	var ptr *batchStatusDetails
-	if !details.empty() {
-		ptr = &details
+func newBatchStatusMessage(job madmin.JobMetric, details *batchStatusDetails) batchJobStatusMessage {
+	if details != nil && details.empty() {
+		details = nil
 	}
 	return batchJobStatusMessage{
-		Status:  batchStatusLabel(job, ptr),
+		Status:  batchStatusLabel(job, details),
 		Metric:  job,
-		Details: ptr,
+		Details: details,
 	}
 }
 
-func describeBatchStatus(ctx context.Context, client batchStatusClient, jobID string) error {
+func describeBatchStatus(ctx context.Context, client *madmin.AdminClient, jobID string) error {
 	ctx, cancel := context.WithTimeout(ctx, batchStatusRequestTimeout)
 	defer cancel()
 	_, err := client.DescribeBatchJob(ctx, jobID)
 	return err
 }
 
-// loadBatchStatus reads the additive SILO response when the concrete admin
-// client supports custom requests. For other clients it uses the standard
-// madmin response, which simply has no details.
-func loadBatchStatus(ctx context.Context, client batchStatusClient, jobID string) (madmin.JobMetric, *batchStatusDetails, error) {
-	if detailsClient, ok := client.(batchStatusDetailsClient); ok {
-		values := make(url.Values)
-		values.Set("jobId", jobID)
-		resp, err := detailsClient.ExecuteMethod(ctx, http.MethodGet, madmin.RequestData{
-			QueryValues: values,
-			RelPath:     "/v3/status-job",
-		})
-		if err != nil {
-			return madmin.JobMetric{}, nil, err
-		}
-		if resp == nil || resp.Body == nil {
-			return madmin.JobMetric{}, nil, errors.New("empty batch status response")
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
-		if err != nil {
-			return madmin.JobMetric{}, nil, err
-		}
-		if len(body) > 1<<20 {
-			return madmin.JobMetric{}, nil, errors.New("batch status response exceeds 1 MiB")
-		}
-		if resp.StatusCode != http.StatusOK {
-			var apiErr madmin.ErrorResponse
-			if err := stdjson.Unmarshal(body, &apiErr); err != nil {
-				_ = xml.Unmarshal(body, &apiErr)
-			}
-			if apiErr.Code == "" {
-				apiErr.Code = resp.Status
-			}
-			if apiErr.Message == "" {
-				apiErr.Message = resp.Status
-			}
-			return madmin.JobMetric{}, nil, apiErr
-		}
-		var status struct {
-			LastMetric batchStatusMetric `json:"LastMetric"`
-		}
-		decoder := stdjson.NewDecoder(bytes.NewReader(body))
-		if err := decoder.Decode(&status); err != nil {
-			return madmin.JobMetric{}, nil, err
-		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			return madmin.JobMetric{}, nil, errors.New("unexpected data after batch status response")
-		}
-		details := status.LastMetric.batchStatusDetails
-		if details.empty() {
-			return status.LastMetric.JobMetric, nil, nil
-		}
-		return status.LastMetric.JobMetric, &details, nil
+func loadBatchStatus(ctx context.Context, client *madmin.AdminClient, jobID string) (madmin.JobMetric, *batchStatusDetails, error) {
+	resp, err := executeAdminRequest(ctx, client, http.MethodGet, madmin.RequestData{
+		QueryValues: url.Values{"jobId": {jobID}},
+		RelPath:     "/v3/status-job",
+	}, "batch status")
+	if err != nil {
+		return madmin.JobMetric{}, nil, err
 	}
+	defer resp.Body.Close()
 
-	res, err := client.BatchJobStatus(ctx, jobID)
-	return res.LastMetric, nil, err
+	body, err := readBoundedBody(resp.Body, 1<<20, "batch status")
+	if err != nil {
+		return madmin.JobMetric{}, nil, err
+	}
+	var status struct {
+		LastMetric batchStatusMetric `json:"LastMetric"`
+	}
+	decoder := stdjson.NewDecoder(bytes.NewReader(body))
+	if err := decoder.Decode(&status); err != nil {
+		return madmin.JobMetric{}, nil, err
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return madmin.JobMetric{}, nil, errors.New("unexpected data after batch status response")
+	}
+	details := status.LastMetric.batchStatusDetails
+	if details.empty() {
+		return status.LastMetric.JobMetric, nil, nil
+	}
+	return status.LastMetric.JobMetric, &details, nil
+}
+
+func readBatchLiveMetrics(ctx context.Context, client *madmin.AdminClient, jobID string, emit func(batchRealtimeMetrics)) error {
+	resp, err := executeAdminRequest(ctx, client, http.MethodGet, madmin.RequestData{
+		RelPath: "/v3/metrics",
+		QueryValues: url.Values{
+			"types":    {strconv.FormatUint(uint64(madmin.MetricsBatchJobs), 10)},
+			"n":        {"0"},
+			"interval": {time.Second.String()},
+			"by-jobID": {jobID},
+		},
+	}, "batch metrics")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	decoder := stdjson.NewDecoder(resp.Body)
+	for {
+		var sample batchRealtimeMetrics
+		if err := decoder.Decode(&sample); err != nil {
+			if errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		emit(sample)
+		if sample.Final {
+			return nil
+		}
+	}
 }
 
 // A metric and its extra fields form one snapshot. Never attach an earlier
@@ -289,16 +302,16 @@ func loadBatchStatus(ctx context.Context, client batchStatusClient, jobID string
 // saved, with its details.
 func batchStatusSnapshotMessage(live, persisted madmin.JobMetric, details *batchStatusDetails) (batchJobStatusMessage, bool) {
 	if persisted.JobID == "" || live.JobID != "" && persisted.JobID != live.JobID || persisted.LastUpdate.Before(live.LastUpdate) || persisted.Complete && persisted.Failed {
-		return batchStatusMessage(live), false
+		return newBatchStatusMessage(live, nil), false
 	}
 	if (live.Complete || live.Failed) && (persisted.Complete != live.Complete || persisted.Failed != live.Failed) {
-		return batchStatusMessage(live), false
+		return newBatchStatusMessage(live, nil), false
 	}
 	metric := persisted
 	if live.JobID != "" && !persisted.Complete && !persisted.Failed {
 		metric = live
 	}
-	return batchStatusMessageWithDetails(metric, detailsValue(details)), true
+	return newBatchStatusMessage(metric, details), true
 }
 
 // newestBatchMetric returns the metric with the later timestamp, or a when
@@ -310,13 +323,13 @@ func newestBatchMetric(a, b madmin.JobMetric) madmin.JobMetric {
 	return a
 }
 
-func terminalBatchStatusMessage(ctx context.Context, client batchStatusClient, jobID string, live madmin.JobMetric) batchJobStatusMessage {
+func terminalBatchStatusMessage(ctx context.Context, client *madmin.AdminClient, jobID string, live madmin.JobMetric) batchJobStatusMessage {
 	requestCtx, cancel := context.WithTimeout(ctx, batchStatusRequestTimeout)
 	persisted, details, err := loadBatchStatus(requestCtx, client, jobID)
 	cancel()
 	msg, valid := batchStatusSnapshotMessage(live, persisted, details)
 	if err != nil || !valid {
-		msg = batchStatusMessage(live)
+		msg = newBatchStatusMessage(live, nil)
 		msg.DetailsUnavailable = "saved details unavailable; skip counts and reasons could not be confirmed"
 	}
 	return msg
@@ -331,10 +344,7 @@ type batchStatusDetailsResult struct {
 // pollBatchStatusDetails refreshes fields that are intentionally absent from
 // madmin's realtime metric type. It is best effort: a live stream remains the
 // source of truth when a compatible status endpoint is unavailable.
-func pollBatchStatusDetails(ctx context.Context, client batchStatusClient, jobID string) (<-chan batchStatusDetailsResult, <-chan struct{}) {
-	if _, ok := client.(batchStatusDetailsClient); !ok {
-		return nil, nil
-	}
+func pollBatchStatusDetails(ctx context.Context, client *madmin.AdminClient, jobID string) (<-chan batchStatusDetailsResult, <-chan struct{}) {
 	results := make(chan batchStatusDetailsResult, 1)
 	done := make(chan struct{})
 	go func() {
@@ -363,7 +373,7 @@ func pollBatchStatusDetails(ctx context.Context, client batchStatusClient, jobID
 
 // watchBatchJobStatus observes only existing jobs. Missing telemetry is not a
 // terminal job state; a bounded gap is resolved against the persisted status.
-func watchBatchJobStatus(ctx context.Context, client batchStatusClient, jobID string, idleTimeout time.Duration, emit func(batchJobStatusMessage)) error {
+func watchBatchJobStatus(ctx context.Context, client *madmin.AdminClient, jobID string, idleTimeout time.Duration, emit func(batchJobStatusMessage)) error {
 	err := describeBatchStatus(ctx, client, jobID)
 	if madmin.ToErrorResponse(err).Code == "XMinioAdminNoSuchJob" {
 		return batchStatusFallback(ctx, client, jobID, madmin.JobMetric{}, true, errors.New("no active job definition"), emit)
@@ -385,19 +395,14 @@ func watchBatchJobStatus(ctx context.Context, client batchStatusClient, jobID st
 			}
 		})
 	}()
+	detailCtx, cancelDetails := context.WithCancel(streamCtx)
+	detailResults, detailDone := pollBatchStatusDetails(detailCtx, client, jobID)
 	defer func() {
 		cancel()
+		cancelDetails()
 		<-stopped
+		<-detailDone
 	}()
-	detailCtx, cancelDetails := context.WithCancel(streamCtx)
-	defer cancelDetails()
-	detailResults, detailDone := pollBatchStatusDetails(detailCtx, client, jobID)
-	if detailDone != nil {
-		defer func() {
-			cancel()
-			<-detailDone
-		}()
-	}
 
 	timer := time.NewTimer(idleTimeout)
 	defer timer.Stop()
@@ -473,7 +478,8 @@ observe:
 				liveDetails = metric.detailsPresent
 				msg, _ := batchStatusSnapshotMessage(job, saved.metric, saved.details)
 				if liveDetails {
-					msg = batchStatusMessageWithDetails(job, metric.batchStatusDetails)
+					details := metric.batchStatusDetails
+					msg = newBatchStatusMessage(job, &details)
 					cancelDetails()
 				} else if job.Complete || job.Failed {
 					msg = terminalBatchStatusMessage(streamCtx, client, jobID, job)
@@ -510,7 +516,7 @@ observe:
 	return batchStatusFallback(ctx, client, jobID, newestBatchMetric(liveMetric, saved.metric), false, cause, emit)
 }
 
-func batchStatusFallback(ctx context.Context, client batchStatusClient, jobID string, observed madmin.JobMetric, missingDefinition bool, cause error, emit func(batchJobStatusMessage)) error {
+func batchStatusFallback(ctx context.Context, client *madmin.AdminClient, jobID string, observed madmin.JobMetric, missingDefinition bool, cause error, emit func(batchJobStatusMessage)) error {
 	statusCtx, cancel := context.WithTimeout(ctx, batchStatusRequestTimeout)
 	job, details, err := loadBatchStatus(statusCtx, client, jobID)
 	cancel()
@@ -527,7 +533,7 @@ func batchStatusFallback(ctx context.Context, client batchStatusClient, jobID st
 		if job.Complete && job.Failed {
 			return fmt.Errorf("job %q status unavailable: %w; persisted status reports both complete and failed", jobID, cause)
 		}
-		emit(batchStatusMessageWithDetails(job, detailsValue(details)))
+		emit(newBatchStatusMessage(job, details))
 		if job.Complete || job.Failed {
 			return nil
 		}
@@ -547,13 +553,6 @@ func batchStatusFallback(ctx context.Context, client batchStatusClient, jobID st
 		return fmt.Errorf("job %q exists but its status is unavailable (it may be queued): %w; retry batch status", jobID, cause)
 	}
 	return fmt.Errorf("job %q persisted status unavailable: %w", jobID, errors.Join(cause, err))
-}
-
-func detailsValue(details *batchStatusDetails) batchStatusDetails {
-	if details == nil {
-		return batchStatusDetails{}
-	}
-	return *details
 }
 
 type batchJobStatusDoneMsg struct{}
@@ -611,16 +610,6 @@ func (m *batchJobMetricsUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case batchJobStatusDoneMsg:
 		m.quitting = true
 		return m, tea.Quit
-	case madmin.JobMetric:
-		m.metric = msg
-		m.details = nil
-		m.detailsUnavailable = ""
-		m.status = batchStatusMessage(msg).Status
-		if msg.Complete || msg.Failed {
-			m.quitting = true
-			return m, tea.Quit
-		}
-		return m, nil
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
