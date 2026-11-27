@@ -40,11 +40,11 @@ func TestServiceRestartWithoutControllingTTY(t *testing.T) {
 				if dryRun {
 					args = append(args, "--dry-run")
 				}
-				command := checksumVerifyCLICommand(t, server.URL, nil, append(args, "b4")...)
+				command := cliCommand(t, server.URL, nil, append(args, "b4")...)
 				command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 				var stdout, stderr bytes.Buffer
 				command.Stdout, command.Stderr = &stdout, &stderr
-				if code := checksumVerifyCLIExitCode(t, command); code != 0 {
+				if code := cliExitCode(t, command); code != 0 {
 					t.Fatalf("exit=%d stdout=%s stderr=%s", code, &stdout, &stderr)
 				}
 				text := stdout.String()

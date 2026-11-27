@@ -58,7 +58,7 @@ func TestServiceRestartDryRunNeverFallsBack(t *testing.T) {
 			if dryRun {
 				args = append(args, "--dry-run")
 			}
-			result := runChecksumVerifyCLI(t, server.URL, nil, append(args, "b4")...)
+			result := runCLI(t, server.URL, nil, append(args, "b4")...)
 			wantExit, wantLegacy := 0, int32(1)
 			if dryRun {
 				wantExit, wantLegacy = 1, 0
@@ -110,7 +110,7 @@ func TestServiceRestartJSONCompletion(t *testing.T) {
 				if wait {
 					args = append(args, "--wait")
 				}
-				result := runChecksumVerifyCLI(t, server.URL, nil, append(args, "b4")...)
+				result := runCLI(t, server.URL, nil, append(args, "b4")...)
 				if result.exitCode != 0 || len(result.stderr) != 0 {
 					t.Fatalf("exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 				}

@@ -42,7 +42,7 @@ func TestRmPurgeDryRunDoesNotDeleteLocalFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result := runChecksumVerifyCLI(t, "http://127.0.0.1:1", nil,
+	result := runCLI(t, "http://127.0.0.1:1", nil,
 		"--json", "rm", "--force", "--purge", "--dry-run", file)
 	if result.exitCode != 0 {
 		t.Fatalf("exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
@@ -79,11 +79,11 @@ func TestRmNamespaceGuardChecksEveryTarget(t *testing.T) {
 				args = append(args, "--stdin")
 			}
 			args = append(args, tc.args...)
-			command := checksumVerifyCLICommand(t, server.URL, nil, args...)
+			command := cliCommand(t, server.URL, nil, args...)
 			command.Stdin = strings.NewReader(tc.stdin)
 			var output bytes.Buffer
 			command.Stdout, command.Stderr = &output, &output
-			if code := checksumVerifyCLIExitCode(t, command); code != 1 || !strings.Contains(output.String(), "site-wide") {
+			if code := cliExitCode(t, command); code != 1 || !strings.Contains(output.String(), "site-wide") {
 				t.Fatalf("exit=%d output=%s", code, &output)
 			}
 			if requests.Load() != 0 {
@@ -100,7 +100,7 @@ func TestRmPurgeDryRunDoesNotDeleteRemotePrefix(t *testing.T) {
 		http.Error(w, "dry-run must not delete", http.StatusForbidden)
 	}))
 	defer server.Close()
-	result := runChecksumVerifyCLI(t, server.URL, nil, "--json", "rm", "--force", "--purge", "--dry-run", "b4/bucket/prefix/")
+	result := runCLI(t, server.URL, nil, "--json", "rm", "--force", "--purge", "--dry-run", "b4/bucket/prefix/")
 	if result.exitCode != 0 || requests.Load() != 0 {
 		t.Fatalf("exit=%d requests=%d stdout=%s stderr=%s", result.exitCode, requests.Load(), result.stdout, result.stderr)
 	}
@@ -119,11 +119,11 @@ func TestRmStdinHonorsDangerous(t *testing.T) {
 		_, _ = io.WriteString(w, `<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>`)
 	}))
 	defer server.Close()
-	command := checksumVerifyCLICommand(t, server.URL, nil, "--json", "rm", "--recursive", "--force", "--dangerous", "--stdin")
+	command := cliCommand(t, server.URL, nil, "--json", "rm", "--recursive", "--force", "--dangerous", "--stdin")
 	command.Stdin = strings.NewReader("b4/\n")
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, &output
-	if code := checksumVerifyCLIExitCode(t, command); code != 0 {
+	if code := cliExitCode(t, command); code != 0 {
 		t.Fatalf("exit=%d output=%s", code, &output)
 	}
 }
@@ -166,7 +166,7 @@ func TestRmPermissionFailuresCLI(t *testing.T) {
 				} else {
 					args = append(args, "--recursive", "--force", root+string(os.PathSeparator))
 				}
-				result := runChecksumVerifyCLI(t, "http://127.0.0.1:1", nil, args...)
+				result := runCLI(t, "http://127.0.0.1:1", nil, args...)
 				if result.exitCode != 1 {
 					t.Errorf("exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 				}
@@ -221,7 +221,7 @@ func TestRmForceKeepsListingPermissionError(t *testing.T) {
 			if mode == "json" {
 				args = append([]string{"--json"}, args...)
 			}
-			result := runChecksumVerifyCLI(t, "http://127.0.0.1:1", nil, args...)
+			result := runCLI(t, "http://127.0.0.1:1", nil, args...)
 			if result.exitCode != 1 {
 				t.Fatalf("exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 			}
@@ -247,7 +247,7 @@ func TestRmForceMissingPrefixStillSucceeds(t *testing.T) {
 		if mode == "json" {
 			args = append([]string{"--json"}, args...)
 		}
-		result := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
+		result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
 		if result.exitCode != 0 {
 			t.Fatalf("%s exit=%d stdout=%s stderr=%s", mode, result.exitCode, result.stdout, result.stderr)
 		}
@@ -308,7 +308,7 @@ func TestRmWORMFailureCLI(t *testing.T) {
 			if mode == "json" {
 				args = append([]string{"--json"}, args...)
 			}
-			result := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
+			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
 			if result.exitCode != 1 {
 				t.Errorf("exit=%d, want 1; stderr=%s", result.exitCode, result.stderr)
 			}

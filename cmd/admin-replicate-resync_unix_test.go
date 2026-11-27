@@ -90,7 +90,7 @@ func runResyncTTYCLI(t *testing.T, endpoint, action string) (string, int) {
 	if err != nil {
 		t.Skip("real PTY regression requires python3")
 	}
-	command := checksumVerifyCLICommand(t, endpoint, []string{
+	command := cliCommand(t, endpoint, []string{
 		"MC_HOST_peer2=http://access:secret@" + strings.TrimPrefix(endpoint, "http://"),
 		"TERM=xterm",
 	}, "admin", "replicate", "resync", "status", "b4", "peer2")
@@ -237,7 +237,7 @@ func TestAdminReplicateResyncStatusJSONInterrupt(t *testing.T) {
 		case <-t.Context().Done():
 		}
 	})
-	command := checksumVerifyCLICommand(t, server.URL, []string{
+	command := cliCommand(t, server.URL, []string{
 		"MC_HOST_peer2=http://access:secret@" + strings.TrimPrefix(server.URL, "http://"),
 	}, "--json", "admin", "replicate", "resync", "status", "b4", "peer2")
 	var stdout, stderr bytes.Buffer

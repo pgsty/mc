@@ -117,7 +117,7 @@ func TestBucketMetadataImportCLI(t *testing.T) {
 				if mode == "json" {
 					args = append([]string{"--json"}, args...)
 				}
-				result := runChecksumVerifyCLI(t, server.URL, nil, args...)
+				result := runCLI(t, server.URL, nil, args...)
 				if result.exitCode != tc.exit || requests.Load() != 1 {
 					t.Errorf("exit=%d requests=%d want exit=%d; stdout=%s stderr=%s", result.exitCode, requests.Load(), tc.exit, result.stdout, result.stderr)
 				}

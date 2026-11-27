@@ -46,7 +46,7 @@ type lsTestRow struct {
 
 func lsTestRows(t *testing.T, endpoint string, args ...string) []lsTestRow {
 	t.Helper()
-	result := runChecksumVerifyCLI(t, endpoint, []string{"MC_REGION=us-east-1"}, append([]string{"--json", "ls"}, args...)...)
+	result := runCLI(t, endpoint, []string{"MC_REGION=us-east-1"}, append([]string{"--json", "ls"}, args...)...)
 	if result.exitCode != 0 {
 		t.Fatalf("ls %v exited %d: %s%s", args, result.exitCode, result.stdout, result.stderr)
 	}
@@ -153,7 +153,7 @@ func TestLSSortBySizeVersions(t *testing.T) {
 
 	args := []string{"ls", "--versions", "--sort=size", "--summarize", "b4/partial/"}
 	env := []string{"MC_REGION=us-east-1"}
-	result := runChecksumVerifyCLI(t, server.URL, env, append([]string{"--json"}, args...)...)
+	result := runCLI(t, server.URL, env, append([]string{"--json"}, args...)...)
 	if result.exitCode != 1 || !bytes.Contains(result.stdout, []byte("second page denied")) {
 		t.Fatalf("partial JSON listing exited %d: %s%s", result.exitCode, result.stdout, result.stderr)
 	}
@@ -163,7 +163,7 @@ func TestLSSortBySizeVersions(t *testing.T) {
 		t.Fatalf("partial JSON rows = %+v, want %+v", got, partial)
 	}
 
-	result = runChecksumVerifyCLI(t, server.URL, env, args...)
+	result = runCLI(t, server.URL, env, args...)
 	if result.exitCode != 1 || !bytes.Contains(result.stderr, []byte("second page denied")) {
 		t.Fatalf("partial text listing exited %d: %s%s", result.exitCode, result.stdout, result.stderr)
 	}
@@ -180,7 +180,7 @@ func TestLSSortBySizeVersions(t *testing.T) {
 }
 
 func TestLSInvalidSort(t *testing.T) {
-	result := runChecksumVerifyCLI(t, "http://127.0.0.1:1", nil, "--json", "ls", "--sort=bogus", "b4/bucket/")
+	result := runCLI(t, "http://127.0.0.1:1", nil, "--json", "ls", "--sort=bogus", "b4/bucket/")
 	if result.exitCode == 0 || !bytes.Contains(result.stdout, []byte("Use --sort=size")) {
 		t.Fatalf("ls --sort=bogus exited %d: %s%s", result.exitCode, result.stdout, result.stderr)
 	}
@@ -222,7 +222,7 @@ func TestLSStreamsUnlessSorted(t *testing.T) {
 			defer server.Close()
 
 			args := append([]string{"--json"}, tc.args...)
-			command := checksumVerifyCLICommand(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/")...)
+			command := cliCommand(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/")...)
 			var stderr bytes.Buffer
 			command.Stderr = &stderr
 			stdout, err := command.StdoutPipe()

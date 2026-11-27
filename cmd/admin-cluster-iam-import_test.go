@@ -119,7 +119,7 @@ func TestIAMImportCLI(t *testing.T) {
 				if mode == "json" {
 					args = append([]string{"--json"}, args...)
 				}
-				result := runChecksumVerifyCLI(t, server.URL, nil, args...)
+				result := runCLI(t, server.URL, nil, args...)
 				output := string(result.stdout) + string(result.stderr)
 				if result.exitCode != tc.exit || modern.Load() != 1 || legacy.Load() != int32(tc.legacy) {
 					t.Fatalf("exit=%d modern=%d legacy=%d; output=%s", result.exitCode, modern.Load(), legacy.Load(), output)
@@ -176,7 +176,7 @@ func TestIAMImportTransportFailureCLI(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	result := runChecksumVerifyCLI(t, server.URL, nil, "--json", "admin", "cluster", "iam", "import", "b4", archive)
+	result := runCLI(t, server.URL, nil, "--json", "admin", "cluster", "iam", "import", "b4", archive)
 	if result.exitCode != 1 || modern.Load() != 1 || legacy.Load() != 0 || !bytes.Contains(result.stdout, []byte("Unable to import IAM info")) {
 		t.Fatalf("exit=%d modern=%d legacy=%d stdout=%s stderr=%s", result.exitCode, modern.Load(), legacy.Load(), result.stdout, result.stderr)
 	}

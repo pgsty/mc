@@ -31,7 +31,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -43,7 +42,6 @@ import (
 	minio "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
-	"github.com/pgsty/silo-pkg/v3/console"
 )
 
 type checksumVerifyFakeBackend struct {
@@ -906,38 +904,9 @@ func TestS3ChecksumVerifyHelpersAreReadOnly(t *testing.T) {
 	}
 }
 
-const checksumVerifyCLIHelperEnv = "MC_CHECKSUM_VERIFY_CLI_HELPER"
-
-type checksumVerifyCLIResult struct {
-	stdout   []byte
-	stderr   []byte
-	exitCode int
-}
-
 type checksumVerifyCLIRecord struct {
 	Type   string `json:"type"`
 	Result string `json:"result"`
-}
-
-func TestChecksumVerifyCLIHelper(_ *testing.T) {
-	if os.Getenv(checksumVerifyCLIHelperEnv) != "1" {
-		return
-	}
-	separator := -1
-	for i, arg := range os.Args {
-		if arg == "--" {
-			separator = i
-			break
-		}
-	}
-	if separator < 0 {
-		console.Fatalln("checksum verify CLI helper is missing --")
-	}
-	args := append([]string{"mcli"}, os.Args[separator+1:]...)
-	if err := Main(args); err != nil {
-		console.Fatalln(err)
-	}
-	os.Exit(0)
 }
 
 func newChecksumVerifyCLIServer(t *testing.T) *httptest.Server {
@@ -995,76 +964,6 @@ func newChecksumVerifyCLIServer(t *testing.T) *httptest.Server {
 	}))
 }
 
-func checksumVerifyCLIEnv(configDir, endpoint string, extra ...string) []string {
-	env := make([]string, 0, len(os.Environ())+5+len(extra))
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		upperKey := strings.ToUpper(key)
-		if strings.HasPrefix(upperKey, "MC_") || upperKey == "NO_PROXY" {
-			continue
-		}
-		env = append(env, entry)
-	}
-	host := strings.TrimPrefix(endpoint, "http://")
-	env = append(env,
-		checksumVerifyCLIHelperEnv+"=1",
-		"MC_CONFIG_DIR="+configDir,
-		"MC_HOST_b4=http://access:secret@"+host,
-		"NO_PROXY=127.0.0.1,localhost",
-	)
-	return append(env, extra...)
-}
-
-func checksumVerifyCLICommand(t *testing.T, endpoint string, extraEnv []string, args ...string) *exec.Cmd {
-	t.Helper()
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	configDir := t.TempDir()
-	if err = os.WriteFile(filepath.Join(configDir, globalMCConfigFile), []byte("{\"version\":\"10\",\"aliases\":{}}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err = os.MkdirAll(filepath.Join(configDir, globalSharedURLsDataDir), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	helperArgs := append([]string{"-test.run=^TestChecksumVerifyCLIHelper$", "--"}, args...)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	t.Cleanup(cancel)
-	command := exec.CommandContext(ctx, executable, helperArgs...)
-	// Keep config migration and User-Agent behavior identical on every platform.
-	command.Args[0] = "mcli"
-	command.Env = checksumVerifyCLIEnv(configDir, endpoint, extraEnv...)
-	return command
-}
-
-func checksumVerifyCLIExitCode(t *testing.T, command *exec.Cmd) int {
-	t.Helper()
-	err := command.Run()
-	if err == nil {
-		return 0
-	}
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
-		t.Fatalf("running checksum verify CLI helper: %v", err)
-	}
-	return exitErr.ExitCode()
-}
-
-func runChecksumVerifyCLI(t *testing.T, endpoint string, extraEnv []string, args ...string) checksumVerifyCLIResult {
-	t.Helper()
-	command := checksumVerifyCLICommand(t, endpoint, extraEnv, args...)
-	var stdout, stderr bytes.Buffer
-	command.Stdout = &stdout
-	command.Stderr = &stderr
-	exitCode := checksumVerifyCLIExitCode(t, command)
-	return checksumVerifyCLIResult{
-		stdout:   stdout.Bytes(),
-		stderr:   stderr.Bytes(),
-		exitCode: exitCode,
-	}
-}
-
 func decodeChecksumVerifyJSONLines(t *testing.T, data []byte) []checksumVerifyCLIRecord {
 	t.Helper()
 	var records []checksumVerifyCLIRecord
@@ -1082,7 +981,7 @@ func decodeChecksumVerifyJSONLines(t *testing.T, data []byte) []checksumVerifyCL
 	return records
 }
 
-func assertChecksumVerifyHumanOutput(t *testing.T, result checksumVerifyCLIResult, status string) {
+func assertChecksumVerifyHumanOutput(t *testing.T, result cliResult, status string) {
 	t.Helper()
 	if result.exitCode != 0 {
 		t.Fatalf("exit code %d, want 0; stderr=%s", result.exitCode, result.stderr)
@@ -1103,7 +1002,7 @@ func TestChecksumVerifyCLIOutputContract(t *testing.T) {
 	base := []string{"checksum", "verify", "--max-workers", "1", "--fail-on", "none", "b4/archive/match"}
 
 	t.Run("non-TTY human pipe", func(t *testing.T) {
-		assertChecksumVerifyHumanOutput(t, runChecksumVerifyCLI(t, server.URL, nil, base...), checksumResultMatch)
+		assertChecksumVerifyHumanOutput(t, runCLI(t, server.URL, nil, base...), checksumResultMatch)
 	})
 
 	for _, tc := range []struct {
@@ -1115,7 +1014,7 @@ func TestChecksumVerifyCLIOutputContract(t *testing.T) {
 		{name: "JSON at leaf", args: []string{"checksum", "verify", "--json", "--max-workers", "1", "--fail-on", "none", "b4/archive/match"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runChecksumVerifyCLI(t, server.URL, nil, tc.args...)
+			result := runCLI(t, server.URL, nil, tc.args...)
 			if result.exitCode != 0 || len(result.stderr) != 0 {
 				t.Fatalf("exit code %d, stderr=%q", result.exitCode, result.stderr)
 			}
@@ -1138,7 +1037,7 @@ func TestChecksumVerifyCLIOutputContract(t *testing.T) {
 		{name: "quiet from environment", args: base, extraEnv: []string{"MC_QUIET=true"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runChecksumVerifyCLI(t, server.URL, tc.extraEnv, tc.args...)
+			result := runCLI(t, server.URL, tc.extraEnv, tc.args...)
 			if result.exitCode != 0 || len(result.stdout) != 0 || len(result.stderr) != 0 {
 				t.Fatalf("exit=%d stdout=%q stderr=%q, want silent success", result.exitCode, result.stdout, result.stderr)
 			}
@@ -1147,7 +1046,7 @@ func TestChecksumVerifyCLIOutputContract(t *testing.T) {
 
 	t.Run("quiet false", func(t *testing.T) {
 		args := append([]string{"--quiet=false"}, base...)
-		assertChecksumVerifyHumanOutput(t, runChecksumVerifyCLI(t, server.URL, nil, args...), checksumResultMatch)
+		assertChecksumVerifyHumanOutput(t, runCLI(t, server.URL, nil, args...), checksumResultMatch)
 	})
 }
 
@@ -1162,11 +1061,11 @@ func TestChecksumVerifyCLIRedirectAndReport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		command := checksumVerifyCLICommand(t, server.URL, nil, base...)
+		command := cliCommand(t, server.URL, nil, base...)
 		var stderr bytes.Buffer
 		command.Stdout = file
 		command.Stderr = &stderr
-		exitCode := checksumVerifyCLIExitCode(t, command)
+		exitCode := cliExitCode(t, command)
 		if err = file.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -1174,7 +1073,7 @@ func TestChecksumVerifyCLIRedirectAndReport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertChecksumVerifyHumanOutput(t, checksumVerifyCLIResult{stdout: stdout, stderr: stderr.Bytes(), exitCode: exitCode}, checksumResultMatch)
+		assertChecksumVerifyHumanOutput(t, cliResult{stdout: stdout, stderr: stderr.Bytes(), exitCode: exitCode}, checksumResultMatch)
 	})
 
 	for _, quiet := range []bool{false, true} {
@@ -1189,7 +1088,7 @@ func TestChecksumVerifyCLIRedirectAndReport(t *testing.T) {
 			if quiet {
 				args = append([]string{"--quiet"}, args...)
 			}
-			result := runChecksumVerifyCLI(t, server.URL, nil, args...)
+			result := runCLI(t, server.URL, nil, args...)
 			if result.exitCode != 0 || len(result.stderr) != 0 {
 				t.Fatalf("exit=%d stderr=%q", result.exitCode, result.stderr)
 			}
@@ -1227,7 +1126,7 @@ func TestChecksumVerifyCLIFailOnExitStatus(t *testing.T) {
 		{name: "unknown ignored", object: "unknown", failOn: "mismatch", wantStatus: checksumResultUnknownComposite},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runChecksumVerifyCLI(t, server.URL, nil,
+			result := runCLI(t, server.URL, nil,
 				"checksum", "verify", "--max-workers", "1", "--fail-on", tc.failOn, "b4/archive/"+tc.object,
 			)
 			if result.exitCode != tc.wantExit {

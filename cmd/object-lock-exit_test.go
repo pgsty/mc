@@ -105,7 +105,7 @@ func TestObjectLockFailureExitStatus(t *testing.T) {
 				if tc.versions {
 					args = append(args, "--versions")
 				}
-				result := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, target)...)
+				result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, target)...)
 				wantExit := 0
 				if tc.name != "single allowed" && (len(tc.keys) != 0 || operation[0] == "retention") {
 					wantExit = 1
@@ -172,7 +172,7 @@ func TestObjectLockClientCreationFailure(t *testing.T) {
 }
 
 func TestRetentionEmptyValidity(t *testing.T) {
-	result := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "retention", "set", "governance", "", "b4/bucket/object")
+	result := runCLI(t, "http://localhost", nil, "--json", "retention", "set", "governance", "", "b4/bucket/object")
 	if result.exitCode != 1 || !bytes.Contains(result.stdout, []byte("invalid validity argument")) || bytes.Contains(result.stderr, []byte("panic")) {
 		t.Fatalf("exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 	}
