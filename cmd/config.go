@@ -216,30 +216,6 @@ var (
 	hostKeyTokens = regexp.MustCompile("^(https?://)(.*?):(.*?):(.*)@(.*?)$")
 )
 
-// redactCredentialURL removes the userinfo of a URL so it can appear in an
-// error message or a probe trace. Remote replication targets and MC_HOST_*
-// values are written as scheme://ACCESSKEY:SECRETKEY[:TOKEN]@host, and a
-// username alone may still be an access key, so the whole userinfo goes.
-//
-// This works on the text rather than on a parsed URL. The three-part
-// key:secret:token form is not something url.Parse understands, a secret key
-// may legitimately contain "/" (hostKeys accepts it, so this must too), and a
-// value that does not parse at all is exactly the one an error is about to
-// print. Everything between the scheme and the LAST "@" is treated as
-// userinfo. That over-redacts a URL whose path or query carries an "@", which
-// is the right side to err on.
-func redactCredentialURL(rawURL string) string {
-	prefix, rest := "", rawURL
-	if i := strings.Index(rawURL, "://"); i >= 0 {
-		prefix, rest = rawURL[:i+3], rawURL[i+3:]
-	}
-	at := strings.LastIndex(rest, "@")
-	if at < 0 {
-		return rawURL
-	}
-	return prefix + redactedMarker + "@" + rest[at+1:]
-}
-
 // parse url usually obtained from env.
 func parseEnvURLStr(envURL string) (*url.URL, string, string, string, *probe.Error) {
 	var accessKey, secretKey, sessionToken string

@@ -697,40 +697,33 @@ type verboseTrace struct {
 
 // return a struct with minimal trace info.
 func shortTrace(ti madmin.ServiceTraceInfo) shortTraceMsg {
-	s := shortTraceMsg{}
-	t := ti.Trace
-
-	// The server supplies every text field verbatim for other clients'
-	// requests; the short rendering must withhold credentials exactly like
-	// the verbose one. Work on redacted copies - the event is shared.
-	var eventSecrets []string
-	if t.HTTP != nil {
-		eventSecrets = traceEventSecrets(t.HTTP.ReqInfo.Headers, t.HTTP.RespInfo.Headers)
+	t := redactServiceTrace(ti.Trace)
+	s := shortTraceMsg{
+		trcType:   t.TraceType,
+		Type:      t.TraceType.String(),
+		FuncName:  t.FuncName,
+		Time:      t.Time,
+		Path:      t.Path,
+		Error:     t.Error,
+		Host:      t.NodeName,
+		Duration:  t.Duration,
+		StatusMsg: t.Message,
+		Extra:     t.Custom,
+		Size:      t.Bytes,
 	}
-
-	s.trcType = t.TraceType
-	s.Type = t.TraceType.String()
-	s.FuncName = t.FuncName
-	s.Time = t.Time
-	s.Path = t.Path
-	s.Error = redactTraceText(t.Error, eventSecrets)
-	s.Host = t.NodeName
-	s.Duration = t.Duration
-	s.StatusMsg = redactTraceText(t.Message, eventSecrets)
-	s.Extra = redactTraceCustom(t.Custom, eventSecrets)
-	s.Size = t.Bytes
 
 	switch t.TraceType {
 	case madmin.TraceS3, madmin.TraceInternal:
-		s.Query = redactTraceQuery(t.HTTP.ReqInfo.RawQuery, eventSecrets)
+		s.Query = t.HTTP.ReqInfo.RawQuery
 		s.StatusCode = t.HTTP.RespInfo.StatusCode
 		s.StatusMsg = http.StatusText(t.HTTP.RespInfo.StatusCode)
 		s.Client = t.HTTP.ReqInfo.Client
-		s.CallStats = &callStats{}
-		s.CallStats.Duration = t.Duration
-		s.CallStats.Rx = t.HTTP.CallStats.InputBytes
-		s.CallStats.Tx = t.HTTP.CallStats.OutputBytes
-		s.CallStats.TTFB = t.HTTP.CallStats.TimeToFirstByte
+		s.CallStats = &callStats{
+			Duration: t.Duration,
+			Rx:       t.HTTP.CallStats.InputBytes,
+			Tx:       t.HTTP.CallStats.OutputBytes,
+			TTFB:     t.HTTP.CallStats.TimeToFirstByte,
+		}
 	}
 	return s
 }
@@ -827,39 +820,31 @@ func colorizedNodeName(nodeName string) string {
 }
 
 func (t traceMessage) JSON() string {
-	var eventSecrets []string
-	if t.Trace.HTTP != nil {
-		eventSecrets = traceEventSecrets(t.Trace.HTTP.ReqInfo.Headers, t.Trace.HTTP.RespInfo.Headers)
-	}
+	redacted := redactServiceTrace(t.Trace)
 	trc := verboseTrace{
-		trcType:    t.Trace.TraceType,
-		Type:       t.Trace.TraceType.String(),
-		NodeName:   t.Trace.NodeName,
-		FuncName:   t.Trace.FuncName,
-		Time:       t.Trace.Time,
-		Duration:   t.Trace.Duration,
-		Path:       t.Trace.Path,
-		Error:      redactTraceText(t.Trace.Error, eventSecrets),
-		HealResult: t.Trace.HealResult,
-		Message:    redactTraceText(t.Trace.Message, eventSecrets),
-		Extra:      redactTraceCustom(t.Trace.Custom, eventSecrets),
+		trcType:    redacted.TraceType,
+		Type:       redacted.TraceType.String(),
+		NodeName:   redacted.NodeName,
+		FuncName:   redacted.FuncName,
+		Time:       redacted.Time,
+		Duration:   redacted.Duration,
+		Path:       redacted.Path,
+		Error:      redacted.Error,
+		HealResult: redacted.HealResult,
+		Message:    redacted.Message,
+		Extra:      redacted.Custom,
 	}
 
-	if t.Trace.HTTP != nil {
-		rq := t.Trace.HTTP.ReqInfo
-		rs := t.Trace.HTTP.RespInfo
+	if redacted.HTTP != nil {
+		rq := redacted.HTTP.ReqInfo
+		rs := redacted.HTTP.RespInfo
 
-		// The server supplies these maps and bodies verbatim, including
-		// other clients' Authorization headers, tokens and SSE-C keys.
-		// Redact copies; the event itself is left untouched.
-		var (
-			rqHdrs  = make(map[string]string)
-			rspHdrs = make(map[string]string)
-		)
-		for k, v := range redactHeaderMap(rq.Headers) {
+		rqHdrs := make(map[string]string, len(rq.Headers))
+		for k, v := range rq.Headers {
 			rqHdrs[k] = strings.Join(v, " ")
 		}
-		for k, v := range redactHeaderMap(rs.Headers) {
+		rspHdrs := make(map[string]string, len(rs.Headers))
+		for k, v := range rs.Headers {
 			rspHdrs[k] = strings.Join(v, " ")
 		}
 
@@ -868,21 +853,21 @@ func (t traceMessage) JSON() string {
 			Proto:    rq.Proto,
 			Method:   rq.Method,
 			Path:     rq.Path,
-			RawQuery: redactTraceQuery(rq.RawQuery, eventSecrets),
-			Body:     redactTraceText(string(rq.Body), eventSecrets),
+			RawQuery: rq.RawQuery,
+			Body:     string(rq.Body),
 			Headers:  rqHdrs,
 		}
 		trc.ResponseInfo = &responseInfo{
 			Time:       rs.Time,
-			Body:       redactTraceText(string(rs.Body), eventSecrets),
+			Body:       string(rs.Body),
 			Headers:    rspHdrs,
 			StatusCode: rs.StatusCode,
 		}
 		trc.CallStats = &callStats{
-			Duration: t.Trace.Duration,
-			Rx:       t.Trace.HTTP.CallStats.InputBytes,
-			Tx:       t.Trace.HTTP.CallStats.OutputBytes,
-			TTFB:     t.Trace.HTTP.CallStats.TimeToFirstByte,
+			Duration: redacted.Duration,
+			Rx:       redacted.HTTP.CallStats.InputBytes,
+			Tx:       redacted.HTTP.CallStats.OutputBytes,
+			TTFB:     redacted.HTTP.CallStats.TimeToFirstByte,
 		}
 	}
 	buf := &bytes.Buffer{}
@@ -900,17 +885,7 @@ func (t traceMessage) String() string {
 	var nodeNameStr string
 	b := &strings.Builder{}
 
-	// Render a redacted copy: the server supplies the error, message and
-	// annotations verbatim for other clients' requests, and the event is
-	// shared with the JSON path.
-	trc := t.Trace
-	var eventSecrets []string
-	if trc.HTTP != nil {
-		eventSecrets = traceEventSecrets(trc.HTTP.ReqInfo.Headers, trc.HTTP.RespInfo.Headers)
-	}
-	trc.Error = redactTraceText(trc.Error, eventSecrets)
-	trc.Message = redactTraceText(trc.Message, eventSecrets)
-	trc.Custom = redactTraceCustom(trc.Custom, eventSecrets)
+	trc := redactServiceTrace(t.Trace)
 	if trc.NodeName != "" {
 		nodeNameStr = fmt.Sprintf("%s ", colorizedNodeName(trc.NodeName))
 	}
@@ -944,15 +919,13 @@ func (t traceMessage) String() string {
 
 	ri := trc.HTTP.ReqInfo
 	rs := trc.HTTP.RespInfo
-	// Work on redacted copies of the server-supplied header maps; the event
-	// is shared with the JSON path and must not be mutated.
-	reqHeaders := redactHeaderMap(ri.Headers)
-	respHeaders := redactHeaderMap(rs.Headers)
+	reqHeaders := ri.Headers
+	respHeaders := rs.Headers
 	fmt.Fprintf(b, "%s%s", nodeNameStr, console.Colorize("Request", fmt.Sprintf("[REQUEST %s] ", trc.FuncName)))
 	fmt.Fprintf(b, "[%s] %s\n", ri.Time.Local().Format(traceTimeFormat), console.Colorize("Host", fmt.Sprintf("[Client IP: %s]", ri.Client)))
 	fmt.Fprintf(b, "%s%s", nodeNameStr, console.Colorize("Method", fmt.Sprintf("%s %s", ri.Method, ri.Path)))
 	if ri.RawQuery != "" {
-		fmt.Fprintf(b, "?%s", redactTraceQuery(ri.RawQuery, eventSecrets))
+		fmt.Fprintf(b, "?%s", ri.RawQuery)
 	}
 	fmt.Fprint(b, "\n")
 	fmt.Fprintf(b, "%s%s", nodeNameStr, console.Colorize("Method", fmt.Sprintf("Proto: %s\n", ri.Proto)))
@@ -967,7 +940,7 @@ func (t traceMessage) String() string {
 			fmt.Sprintf("%s: ", k))+console.Colorize("HeaderValue", fmt.Sprintf("%s\n", strings.Join(v, ""))))
 	}
 
-	fmt.Fprintf(b, "%s%s", nodeNameStr, console.Colorize("Body", fmt.Sprintf("%s\n", redactTraceText(string(ri.Body), eventSecrets))))
+	fmt.Fprintf(b, "%s%s", nodeNameStr, console.Colorize("Body", fmt.Sprintf("%s\n", string(ri.Body))))
 	fmt.Fprintf(b, "%s%s", nodeNameStr, console.Colorize("Response", "[RESPONSE] "))
 	fmt.Fprintf(b, "[%s] ", rs.Time.Local().Format(traceTimeFormat))
 	fmt.Fprint(b, console.Colorize("Stat", fmt.Sprintf("[ Duration %2s TTFB %2s ↑ %s  ↓ %s ]\n", trc.Duration.Round(time.Microsecond), trc.HTTP.CallStats.TimeToFirstByte.Round(time.Nanosecond),
@@ -986,7 +959,7 @@ func (t traceMessage) String() string {
 	if len(extra) > 0 {
 		fmt.Fprintf(b, "%s%s\n", nodeNameStr, extra)
 	}
-	fmt.Fprintf(b, "%s%s\n", nodeNameStr, console.Colorize("Body", redactTraceText(string(rs.Body), eventSecrets)))
+	fmt.Fprintf(b, "%s%s\n", nodeNameStr, console.Colorize("Body", string(rs.Body)))
 	fmt.Fprint(b, nodeNameStr)
 	return b.String()
 }
@@ -1075,47 +1048,40 @@ func (s *statTrace) add(t madmin.ServiceTraceInfo) {
 	s.Calls[id] = got
 }
 
-// traceEventSecrets collects the literal credential values a trace event's
-// own headers carry, so a body that echoes one of them can be scrubbed even
-// though the client never held that credential itself.
-func traceEventSecrets(headers ...map[string][]string) []string {
-	var secrets []string
-	for _, header := range headers {
-		secrets = append(secrets, headerSecretValues(http.Header(header))...)
+// redactServiceTrace returns a redacted copy of an admin trace event so short,
+// verbose, and JSON renderings share one sanitization path without mutating the
+// server-supplied event.
+func redactServiceTrace(t madmin.TraceInfo) madmin.TraceInfo {
+	var eventSecrets []string
+	if t.HTTP != nil {
+		eventSecrets = append(headerSecretValues(http.Header(t.HTTP.ReqInfo.Headers)), headerSecretValues(http.Header(t.HTTP.RespInfo.Headers))...)
 	}
-	return secrets
+	t.Error = scrubText(t.Error, eventSecrets...)
+	t.Message = scrubText(t.Message, eventSecrets...)
+	if len(t.Custom) > 0 {
+		redacted := make(map[string]string, len(t.Custom))
+		for key, value := range t.Custom {
+			redacted[key] = scrubText(value, eventSecrets...)
+		}
+		t.Custom = redacted
+	}
+	if t.HTTP != nil {
+		httpCopy := *t.HTTP
+		httpCopy.ReqInfo.Headers = redactHeaderMap(httpCopy.ReqInfo.Headers)
+		httpCopy.ReqInfo.RawQuery = redactTraceQuery(httpCopy.ReqInfo.RawQuery, eventSecrets)
+		httpCopy.ReqInfo.Body = []byte(scrubText(string(httpCopy.ReqInfo.Body), eventSecrets...))
+		httpCopy.RespInfo.Headers = redactHeaderMap(httpCopy.RespInfo.Headers)
+		httpCopy.RespInfo.Body = []byte(scrubText(string(httpCopy.RespInfo.Body), eventSecrets...))
+		t.HTTP = &httpCopy
+	}
+	return t
 }
 
-// redactTraceText scrubs server-supplied trace text: credential shapes, the
-// event's own header values, and everything this process knows to be secret.
-func redactTraceText(text string, eventSecrets []string) string {
-	text = redactSecretValues(text, eventSecrets)
-	text = scrubKnownSecrets(text)
-	text = scrubCredentialText(text)
-	text = redactSecretValues(text, eventSecrets)
-	return scrubKnownSecrets(text)
-}
-
-// redactTraceQuery redacts a raw query string. The query shape keys on the
-// "?" or "&" in front of a parameter name, so the "?" the trace strips is put
-// back for the scan; a credential in the first parameter is then caught too.
+// redactTraceQuery redacts a raw query string, temporarily restoring the leading
+// "?" so parameter-prefix matching catches credentials in the first parameter too.
 func redactTraceQuery(rawQuery string, eventSecrets []string) string {
 	if rawQuery == "" {
 		return ""
 	}
-	redacted := redactTraceText("?"+rawQuery, eventSecrets)
-	return strings.TrimPrefix(redacted, "?")
-}
-
-// redactTraceCustom returns a redacted copy of an event's custom annotations;
-// the event is shared with the other rendering and is left untouched.
-func redactTraceCustom(custom map[string]string, eventSecrets []string) map[string]string {
-	if len(custom) == 0 {
-		return custom
-	}
-	redacted := make(map[string]string, len(custom))
-	for key, value := range custom {
-		redacted[key] = redactTraceText(value, eventSecrets)
-	}
-	return redacted
+	return strings.TrimPrefix(scrubText("?"+rawQuery, eventSecrets...), "?")
 }

@@ -19,7 +19,6 @@ package cmd
 
 import (
 	"context"
-	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -200,15 +199,11 @@ func scrubbedErrorMessage(msg, kind string, err *probe.Error) errorMessage {
 // scrubbedErrorValue renders an error value the way encoding/json would, then
 // scrubs its string leaves. A value that cannot be round-tripped is withheld.
 func scrubbedErrorValue(e error) any {
-	encoded, marshalErr := stdjson.Marshal(e)
-	if marshalErr != nil {
+	scrubbed, err := scrubJSONStruct(e)
+	if err != nil {
 		return redactedMarker
 	}
-	var decoded any
-	if stdjson.Unmarshal(encoded, &decoded) != nil {
-		return redactedMarker
-	}
-	return scrubJSONValue(decoded)
+	return scrubbed
 }
 
 func scrubbedCallTrace(trace []probe.TracePoint) []probe.TracePoint {
