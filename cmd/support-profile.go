@@ -159,19 +159,12 @@ func moveFile(sourcePath, destPath string) error {
 		return e
 	}
 
-	outputFile, e := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, supportFileMode)
+	outputFile, e := openPrivateFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if e != nil {
 		inputFile.Close()
 		return e
 	}
 	defer outputFile.Close()
-
-	// O_CREATE applies the umask, and an existing destination keeps its own
-	// mode, so set it explicitly either way - before any bytes are written.
-	if e = outputFile.Chmod(supportFileMode); e != nil {
-		inputFile.Close()
-		return e
-	}
 
 	if _, e = io.Copy(outputFile, inputFile); e != nil {
 		inputFile.Close()
@@ -187,6 +180,20 @@ func moveFile(sourcePath, destPath string) error {
 // files carry deployment configuration, environment detail and object
 // metadata, so they must not be readable by other local users.
 const supportFileMode = 0o600
+
+// openPrivateFile opens path with mode 0600 and applies Chmod before any bytes
+// are written, overriding umask and tightening any pre-existing file.
+func openPrivateFile(path string, flags int) (*os.File, error) {
+	f, err := os.OpenFile(path, flags, supportFileMode)
+	if err != nil {
+		return nil, err
+	}
+	if err = f.Chmod(supportFileMode); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
 
 func saveProfileFile(data io.ReadCloser) {
 	// Create profile zip file

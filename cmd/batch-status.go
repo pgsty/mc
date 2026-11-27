@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -18,7 +17,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/dustin/go-humanize"
-	"github.com/mattn/go-isatty"
 	"github.com/minio/cli"
 	json "github.com/minio/colorjson"
 	"github.com/minio/madmin-go/v3"
@@ -130,7 +128,7 @@ func mainBatchStatus(ctx *cli.Context) error {
 	ctxt, cancel := context.WithCancel(globalContext)
 	defer cancel()
 
-	useUI := !globalJSON && !globalQuiet && isTerminal() && isatty.IsTerminal(os.Stdin.Fd())
+	useUI := isInteractiveUI()
 	if !useUI {
 		e := watchBatchJobStatus(ctxt, client, jobID, batchStatusIdleTimeout, func(msg batchJobStatusMessage) {
 			printMsg(msg)
@@ -733,7 +731,9 @@ func (m *batchJobMetricsUI) View() string {
 		addLine("RecordsWrittenCount: ", m.metric.Catalog.RecordsWrittenCount)
 		addLine("OutputObjectsCount: ", m.metric.Catalog.OutputObjectsCount)
 		addLine("Elapsed: ", accElapsedTime.Round(time.Second).String())
-		addLine("Scan Speed: ", fmt.Sprintf("%f objects/s", float64(m.metric.Catalog.ObjectsScannedCount)/accElapsedTime.Seconds()))
+		if accElapsedTime > 0 {
+			addLine("Scan Speed: ", fmt.Sprintf("%f objects/s", float64(m.metric.Catalog.ObjectsScannedCount)/accElapsedTime.Seconds()))
+		}
 		if m.metric.Catalog.ErrorMsg != "" {
 			addLine("Error: ", m.metric.Catalog.ErrorMsg)
 		}

@@ -134,20 +134,31 @@ func setGlobalsFromContext(ctx *cli.Context) error {
 	return nil
 }
 
+// cliBoolFlag reports whether a boolean flag is set on ctx or any ancestor
+// command; cli.Context.GlobalBool only checks the immediate parent.
+func cliBoolFlag(ctx *cli.Context, name string) bool {
+	for ; ctx != nil; ctx = ctx.Parent() {
+		if ctx.Bool(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // Set global states. NOTE: It is deliberately kept monolithic to ensure we dont miss out any flags.
 func applyGlobalsFromContext(ctx *cli.Context) error {
-	quiet := ctx.Bool("quiet") || ctx.GlobalBool("quiet")
-	debug := ctx.Bool("debug") || ctx.GlobalBool("debug")
-	json := ctx.Bool("json") || ctx.GlobalBool("json")
-	noColor := ctx.Bool("no-color") || ctx.GlobalBool("no-color")
-	insecure := ctx.Bool("insecure") || ctx.GlobalBool("insecure")
-	devMode := ctx.Bool("dev") || ctx.GlobalBool("dev")
-	airgapped := ctx.Bool("airgap") || ctx.GlobalBool("airgap")
+	quiet := cliBoolFlag(ctx, "quiet")
+	debug := cliBoolFlag(ctx, "debug")
+	json := cliBoolFlag(ctx, "json")
+	noColor := cliBoolFlag(ctx, "no-color")
+	insecure := cliBoolFlag(ctx, "insecure")
+	devMode := cliBoolFlag(ctx, "dev")
+	airgapped := cliBoolFlag(ctx, "airgap")
 
 	globalQuiet = globalQuiet || quiet
 	globalDebug = globalDebug || debug
-	globalJSONLine = !isTerminal() && json
 	globalJSON = globalJSON || json
+	globalJSONLine = !isTerminal() && globalJSON
 	globalNoColor = globalNoColor || noColor || globalJSONLine
 	globalInsecure = globalInsecure || insecure
 	GlobalDevMode = GlobalDevMode || devMode

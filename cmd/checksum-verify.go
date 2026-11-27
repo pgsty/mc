@@ -20,6 +20,7 @@ package cmd
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/base64"
 	stdjson "encoding/json"
@@ -27,6 +28,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -116,6 +118,25 @@ var checksumVerifyFlags = []cli.Flag{
 		Usage: "return failure on mismatch, unknown, no-checksum, any, or none",
 		Value: "any",
 	},
+}
+
+var checksumSubcommands = []cli.Command{
+	checksumVerifyCmd,
+}
+
+var checksumCmd = cli.Command{
+	Name:            "checksum",
+	Usage:           "verify object checksums",
+	Action:          mainChecksum,
+	Before:          setGlobalsFromContext,
+	Flags:           globalFlags,
+	Subcommands:     checksumSubcommands,
+	HideHelpCommand: true,
+}
+
+func mainChecksum(ctx *cli.Context) error {
+	commandNotFound(ctx, checksumSubcommands)
+	return nil
 }
 
 var checksumVerifyCmd = cli.Command{
@@ -231,26 +252,16 @@ func (s *checksumVerifySummary) add(result checksumVerifyResult) {
 	s.Objects++
 	s.Counts[result.Result]++
 	s.BytesRead += result.BytesRead
-	switch result.Result {
+	switch {
 	// Verified counts objects whose stored checksum was actually recomputed and
 	// compared. Objects and a zero exit status do not imply that: a run over a
 	// prefix where nothing carries a checksum reports NO_CHECKSUM for every
 	// object and still succeeds.
-	case checksumResultMatch, checksumResultMismatch:
+	case result.Result == checksumResultMatch || result.Result == checksumResultMismatch:
 		s.Verified++
-	case checksumResultWouldVerify:
+	case result.Result == checksumResultWouldVerify:
 		s.BytesPlanned += result.Size
-	case checksumResultUnknownComposite,
-		checksumResultUnknownChecksumType,
-		checksumResultUnknownChecksumAlgorithm,
-		checksumResultUnknownSSECKeyMissing,
-		checksumResultUnknownAccessDenied,
-		checksumResultUnknownKMSError,
-		checksumResultUnknownStorageClass,
-		checksumResultUnknownObjectChanged,
-		checksumResultUnknownShortRead,
-		checksumResultUnknownReadError,
-		checksumResultSkippedTooLarge:
+	case strings.HasPrefix(result.Result, "UNKNOWN_") || result.Result == checksumResultSkippedTooLarge:
 		s.Incomplete = true
 	}
 }
@@ -284,25 +295,18 @@ func (s checksumVerifySummary) JSON() string {
 	return string(b)
 }
 
-func (s checksumVerifySummary) unknownCount() int64 {
+func (s checksumVerifySummary) countByPrefix(prefix string) int64 {
 	var n int64
 	for status, count := range s.Counts {
-		if strings.HasPrefix(status, "UNKNOWN_") {
+		if strings.HasPrefix(status, prefix) {
 			n += count
 		}
 	}
 	return n
 }
 
-func (s checksumVerifySummary) skippedCount() int64 {
-	var n int64
-	for status, count := range s.Counts {
-		if strings.HasPrefix(status, "SKIPPED_") {
-			n += count
-		}
-	}
-	return n
-}
+func (s checksumVerifySummary) unknownCount() int64 { return s.countByPrefix("UNKNOWN_") }
+func (s checksumVerifySummary) skippedCount() int64 { return s.countByPrefix("SKIPPED_") }
 
 func (s checksumVerifySummary) shouldFail(failOn string, dryRun bool) bool {
 	if dryRun {
@@ -369,12 +373,8 @@ func openChecksumVerifyReport(path string) (*checksumVerifyReport, error) {
 	if path == "" {
 		return nil, nil
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	file, err := openPrivateFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
 	if err != nil {
-		return nil, err
-	}
-	if err = file.Chmod(0o600); err != nil {
-		file.Close()
 		return nil, err
 	}
 	return &checksumVerifyReport{file: file, encoder: stdjson.NewEncoder(file)}, nil
@@ -596,10 +596,6 @@ func checksumVerifyResultFor(candidate checksumVerifyCandidate) checksumVerifyRe
 	}
 }
 
-func checksumVerifyErrorResult(candidate checksumVerifyCandidate, err error, sseSupplied bool) checksumVerifyResult {
-	return applyChecksumVerifyError(checksumVerifyResultFor(candidate), err, sseSupplied)
-}
-
 // sseSupplied tells an SSE-C rejection with a key from one without: with a
 // key the server's complaint is about the request, not a missing key.
 func applyChecksumVerifyError(result checksumVerifyResult, err error, sseSupplied bool) checksumVerifyResult {
@@ -636,12 +632,8 @@ func mergeChecksumMaps(a, b map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(a)+len(b))
-	for k, v := range a {
-		out[k] = v
-	}
-	for k, v := range b {
-		out[k] = v
-	}
+	maps.Copy(out, a)
+	maps.Copy(out, b)
 	return out
 }
 
@@ -677,7 +669,7 @@ func verifyChecksumCandidate(ctx context.Context, backend checksumVerifyBackend,
 	sse := getSSE(resource, opts.Encryption[candidate.Alias])
 	info, err := backend.statObjectForChecksumVerify(ctx, candidate.Bucket, candidate.Key, candidate.VersionID, sse)
 	if err != nil {
-		return checksumVerifyErrorResult(candidate, err, sse != nil)
+		return applyChecksumVerifyError(result, err, sse != nil)
 	}
 	result.Size = info.Size
 	result.ETag = info.ETag
@@ -752,14 +744,9 @@ func verifyChecksumCandidate(ctx context.Context, backend checksumVerifyBackend,
 	read, readErr := io.Copy(io.MultiWriter(writers...), reader)
 	closeErr := reader.Close()
 	result.BytesRead = read
-	if readErr != nil {
+	if err := cmp.Or(readErr, closeErr); err != nil {
 		result.Result = checksumResultUnknownReadError
-		result.ErrorMessage = scrubSecretsFromOutput(readErr.Error())
-		return result
-	}
-	if closeErr != nil {
-		result.Result = checksumResultUnknownReadError
-		result.ErrorMessage = scrubSecretsFromOutput(closeErr.Error())
+		result.ErrorMessage = scrubSecretsFromOutput(err.Error())
 		return result
 	}
 	if read != info.Size {
@@ -823,24 +810,9 @@ func runChecksumVerifyWorkers(ctx context.Context, backend checksumVerifyBackend
 	return results
 }
 
-// checksumVerifyFlagEnabled checks every command level because GlobalBool stops
-// at the nearest ancestor flag set and cannot see an app-level flag here.
-func checksumVerifyFlagEnabled(cliCtx *cli.Context, name string) bool {
-	for ctx := cliCtx; ctx != nil; ctx = ctx.Parent() {
-		if ctx.Bool(name) {
-			return true
-		}
-	}
-	return false
-}
-
 func mainChecksumVerify(cliCtx *cli.Context) error {
 	validateChecksumVerifySyntax(cliCtx)
-	quiet := checksumVerifyFlagEnabled(cliCtx, "quiet")
-	if checksumVerifyFlagEnabled(cliCtx, "json") && !isTerminal() {
-		// A nested Before hook can reset this after an app-level --json.
-		globalJSONLine = true
-	}
+	quiet := cliBoolFlag(cliCtx, "quiet")
 	ctx, cancel := context.WithCancel(globalContext)
 	defer cancel()
 

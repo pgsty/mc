@@ -285,7 +285,7 @@ func visibleFlags(fl []cli.Flag) []cli.Flag {
 
 // Function invoked when invalid flag is passed
 func onUsageError(ctx *cli.Context, err error, _ bool) error {
-	if globalJSON || ctx.Bool("json") || ctx.GlobalBool("json") {
+	if globalJSON || cliBoolFlag(ctx, "json") {
 		fatalJSONUsageError(err)
 	}
 
