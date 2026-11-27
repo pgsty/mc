@@ -18,16 +18,21 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/minio/colorjson"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/mc/pkg/probe"
 )
@@ -531,6 +536,35 @@ func TestArbitraryCustomHeaderIsRedacted(t *testing.T) {
 	}
 }
 
+// A --custom-header named Location is a caller-supplied secret too: the
+// redirect-URL handling for Location must not replace full redaction, in the
+// request or in the response.
+func TestCustomLocationHeaderIsRedacted(t *testing.T) {
+	saved := globalCustomHeader
+	globalCustomHeader = http.Header{}
+	globalCustomHeader.Add("Location", adversarialSecret)
+	t.Cleanup(func() { globalCustomHeader = saved })
+
+	req := newTraceProbeRequest(t)
+	req.Header.Set("Location", adversarialSecret)
+	dump := dumpRedacted(t, req)
+	if strings.Contains(dump, adversarialSecret) {
+		t.Fatalf("custom Location header value leaked:\n%s", dump)
+	}
+	if !strings.Contains(dump, "Location: "+redactedMarker) {
+		t.Fatalf("custom Location header not fully redacted:\n%s", dump)
+	}
+
+	resp := adversarialResponse(t, http.Header{"Location": {"https://silo.example.com/next-page"}}, "")
+	out, err := dumpResponseForTrace(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "next-page") || !strings.Contains(string(out), "Location: "+redactedMarker) {
+		t.Fatalf("Location named by --custom-header not fully redacted in the response:\n%s", out)
+	}
+}
+
 func TestScrubCredentialTextCoversEchoedShapes(t *testing.T) {
 	text := "a Credential=" + adversarialSecret + "/20260831/us-east-1/s3/aws4_request b Signature=deadbeef01 c AWS " + adversarialSecret + ":YXNkZmFzZGZhc2RmYXNkZmFzZGY= d ?X-Amz-Security-Token=" + adversarialSecret + "&e=1"
 	if got := scrubCredentialText(text); strings.Contains(got, adversarialSecret) || strings.Contains(got, "deadbeef01") {
@@ -820,6 +854,76 @@ func TestScrubJSONOutputKeepsKeys(t *testing.T) {
 	}
 	if strings.Contains(got, "and status\"") {
 		t.Fatalf("whole-token short secret in a value not scrubbed: %s", got)
+	}
+}
+
+type numericCauseError struct {
+	Code   int64
+	Ratio  float64
+	OK     bool
+	Detail string
+}
+
+func (numericCauseError) Error() string { return "numeric cause" }
+
+// errorIf and fatal print the --json error document with colorjson, which
+// does not recognize encoding/json.Number. Numbers in cause.error must stay
+// JSON numbers, exactly, while string leaves are still scrubbed.
+func TestScrubbedErrorMessageKeepsNumbers(t *testing.T) {
+	resetSecretRegistryForTest()
+	t.Cleanup(resetSecretRegistryForTest)
+	registerSecret("numericsecret99")
+
+	type causeFields struct {
+		Error struct {
+			Cause struct {
+				Error map[string]any `json:"error"`
+			} `json:"cause"`
+		} `json:"error"`
+	}
+	render := func(t *testing.T, cause error) map[string]any {
+		t.Helper()
+		doc, err := colorjson.MarshalIndent(struct {
+			Error errorMessage `json:"error"`
+		}{scrubbedErrorMessage("msg", "error", probe.NewError(cause))}, "", " ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got causeFields
+		decoder := json.NewDecoder(bytes.NewReader(doc))
+		decoder.UseNumber()
+		if err := decoder.Decode(&got); err != nil {
+			t.Fatalf("%v:\n%s", err, doc)
+		}
+		return got.Error.Cause.Error
+	}
+
+	fields := render(t, numericCauseError{Code: 1<<53 + 1, Ratio: 0.5, OK: true, Detail: "token numericsecret99"})
+	want := map[string]any{
+		"Code":   json.Number("9007199254740993"),
+		"Ratio":  json.Number("0.5"),
+		"OK":     true,
+		"Detail": "token " + redactedMarker,
+	}
+	for key, value := range want {
+		if fields[key] != value {
+			t.Fatalf("cause.error.%s = %v (%T), want %v (%T)", key, fields[key], fields[key], value, value)
+		}
+	}
+
+	dial := &url.Error{Op: "Get", URL: "http://127.0.0.1:1/", Err: &net.OpError{
+		Op: "dial", Net: "tcp",
+		Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1},
+		Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+	}}
+	opErr, _ := render(t, dial)["Err"].(map[string]any)
+	addr, _ := opErr["Addr"].(map[string]any)
+	if addr["Port"] != json.Number("1") {
+		t.Fatalf("cause.error.Err.Addr.Port = %#v, want the number 1", addr["Port"])
+	}
+	errno, _ := opErr["Err"].(map[string]any)
+	if _, ok := errno["Err"].(json.Number); !ok {
+		t.Fatalf("cause.error.Err.Err.Err = %#v, want an errno number", errno["Err"])
 	}
 }
 

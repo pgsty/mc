@@ -456,15 +456,16 @@ func redactHeaderValues(name string, values []string) []string {
 // handling every header value including redirect targets in Location.
 func redactHeader(header http.Header) {
 	for name, values := range header {
+		// Custom or secret-named headers are fully redacted first, Location included.
+		values = redactHeaderValues(name, values)
 		if http.CanonicalHeaderKey(name) == "Location" {
 			out := make([]string, len(values))
 			for i, value := range values {
 				out[i] = redactURLString(value)
 			}
-			header[name] = out
-			continue
+			values = out
 		}
-		header[name] = redactHeaderValues(name, values)
+		header[name] = values
 	}
 }
 
@@ -697,6 +698,9 @@ func scrubJSONValue(v any) any {
 	switch value := v.(type) {
 	case string:
 		return scrubSecretsFromOutput(value)
+	case json.Number:
+		// RawMessage keeps the literal number for both encoding/json and colorjson.
+		return json.RawMessage(value)
 	case []any:
 		for i := range value {
 			value[i] = scrubJSONValue(value[i])
