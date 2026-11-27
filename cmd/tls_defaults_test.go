@@ -37,7 +37,7 @@ func TestClientTLSKeyExchangeDefaults(t *testing.T) {
 			globalRootCAs = roots
 			t.Cleanup(func() { globalRootCAs = previousRoots })
 			config := &Config{HostURL: server.URL}
-			config.initTransport(false)
+			config.initTransport()
 			aliasTransport := &http.Transport{DialTLSContext: newCustomDialTLSContext(&tls.Config{RootCAs: roots})}
 			defer aliasTransport.CloseIdleConnections()
 			for name, transport := range map[string]http.RoundTripper{

@@ -41,7 +41,37 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/minio/mc/pkg/httptracer"
+	"github.com/pgsty/silo-pkg/v3/console"
 )
+
+// httpDebugTracer traces HTTP requests and responses for --debug with
+// credentials removed regardless of signature version (v2 or v4).
+type httpDebugTracer struct{}
+
+func newHTTPDebugTracer() httptracer.HTTPTracer { return httpDebugTracer{} }
+
+func (httpDebugTracer) Request(req *http.Request) error {
+	reqTrace, err := httputil.DumpRequestOut(redactRequestForTrace(req), false)
+	if err != nil {
+		return err
+	}
+	console.Debug(string(reqTrace))
+	return nil
+}
+
+func (httpDebugTracer) Response(resp *http.Response) error {
+	respTrace, err := dumpResponseForTrace(resp)
+	if err != nil {
+		return err
+	}
+	console.Debug(string(respTrace))
+	if resp.TLS != nil {
+		printTLSCertInfo(resp.TLS)
+	}
+	return nil
+}
 
 // redactedMarker replaces every secret this package removes from output.
 const redactedMarker = "**REDACTED**"

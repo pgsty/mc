@@ -145,7 +145,7 @@ func newAnonymousClient(aliasedURL string) (*madmin.AnonymousClient, *probe.Erro
 		DisableCompression: true,
 	}
 	if globalDebug {
-		transport = httptracer.GetNewTraceTransport(newTraceV4(), transport)
+		transport = httptracer.GetNewTraceTransport(newHTTPDebugTracer(), transport)
 	}
 	anonClient.SetCustomTransport(transport)
 
