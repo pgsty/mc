@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -36,9 +37,11 @@ var whiteStyle = lipgloss.NewStyle().
 	Foreground(lipgloss.Color("#ffffff"))
 
 type speedTestUI struct {
-	spinner  spinner.Model
-	quitting bool
-	result   PerfTestResult
+	spinner spinner.Model
+	cancel  context.CancelFunc
+	next    tea.Cmd
+	verbose bool
+	result  PerfTestResult
 }
 
 // PerfTestType - The type of performance test (net/drive/object)
@@ -79,6 +82,7 @@ type PerfTestResult struct {
 	ClientResult          *madmin.ClientPerfResult      `json:"client,omitempty"`
 	DriveResult           []madmin.DriveSpeedTestResult `json:"drive,omitempty"`
 	Err                   string                        `json:"err,omitempty"`
+	Skipped               string                        `json:"skipped,omitempty"`
 	Final                 bool                          `json:"final,omitempty"`
 }
 
@@ -92,7 +96,7 @@ func initSpeedTestUI() *speedTestUI {
 }
 
 func (m *speedTestUI) Init() tea.Cmd {
-	return m.spinner.Tick
+	return tea.Batch(m.spinner.Tick, m.next)
 }
 
 func (m *speedTestUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -100,7 +104,7 @@ func (m *speedTestUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "esc", "ctrl+c":
-			m.quitting = true
+			m.cancel()
 			return m, tea.Quit
 		default:
 			return m, nil
@@ -108,10 +112,9 @@ func (m *speedTestUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case PerfTestResult:
 		m.result = msg
 		if msg.Final {
-			m.quitting = true
 			return m, tea.Quit
 		}
-		return m, nil
+		return m, m.next
 	default:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
@@ -120,17 +123,20 @@ func (m *speedTestUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *speedTestUI) View() string {
-	// Quit when there is an error
-	if m.result.Err != "" {
-		return fmt.Sprintf("\n%s: %s (Err: %s)\n", m.result.Type.Name(), crossTickCell, m.result.Err)
-	}
-
 	var s strings.Builder
-
-	// Set table header
+	r := m.result
+	status := tickCell
+	switch {
+	case r.Skipped != "":
+		return fmt.Sprintf("\n%s: skipped (%s)\n", r.Type.Name(), r.Skipped)
+	case r.Err != "":
+		status = crossTickCell + " " + r.Err
+	case !r.Final:
+		status = m.spinner.View()
+	}
+	fmt.Fprintf(&s, "\n%s: %s\n\n", r.Type.Name(), status)
 	table := tablewriter.NewWriter(&s)
 	table.SetAutoWrapText(false)
-	table.SetAutoFormatHeaders(true)
 	table.SetHeaderAlignment(tablewriter.ALIGN_LEFT)
 	table.SetAlignment(tablewriter.ALIGN_LEFT)
 	table.SetCenterSeparator("")
@@ -138,210 +144,75 @@ func (m *speedTestUI) View() string {
 	table.SetRowSeparator("")
 	table.SetHeaderLine(false)
 	table.SetBorder(false)
-	table.SetTablePadding("\t") // pad with tabs
+	table.SetTablePadding("\t")
 	table.SetNoWhiteSpace(true)
 
-	ores := m.result.ObjectResult
-	nres := m.result.NetResult
-	sres := m.result.SiteReplicationResult
-	dres := m.result.DriveResult
-	cres := m.result.ClientResult
-
-	trailerIfGreaterThan := func(in string, maxIdx int) string {
-		if len(in) < maxIdx {
-			return in
+	rate := func(n uint64) string { return humanize.IBytes(n) + "/s" }
+	siteRate := func(n uint64, d time.Duration) string {
+		if d <= 0 {
+			return crossTickCell
 		}
-		return in[:maxIdx] + "..."
+		return rate(uint64(float64(n) / d.Seconds()))
 	}
-
-	// Print the spinner
-	if !m.quitting {
-		fmt.Fprintf(&s, "\n%s: %s\n\n", m.result.Type.Name(), m.spinner.View())
-	} else {
-		fmt.Fprintf(&s, "\n%s: %s\n\n", m.result.Type.Name(), m.spinner.Style.Render(tickCell))
-	}
-
-	if ores != nil {
+	switch {
+	case r.ObjectResult != nil:
+		o := r.ObjectResult
 		table.SetHeader([]string{"", "Throughput", "IOPS"})
-		data := make([][]string, 2)
-
-		if ores.Version == "" {
-			data[0] = []string{
-				"PUT",
-				whiteStyle.Render("-- KiB/sec"),
-				whiteStyle.Render("-- objs/sec"),
+		objectRow := func(phase string, stats madmin.SpeedTestStats) {
+			if len(stats.Servers) == 0 {
+				table.Append([]string{phase, "—", "—"})
+				return
 			}
-			data[1] = []string{
-				"GET",
-				whiteStyle.Render("-- KiB/sec"),
-				whiteStyle.Render("-- objs/sec"),
-			}
-		} else {
-			data[0] = []string{
-				"PUT",
-				whiteStyle.Render(humanize.IBytes(ores.PUTStats.ThroughputPerSec) + "/s"),
-				whiteStyle.Render(humanize.Comma(int64(ores.PUTStats.ObjectsPerSec)) + " objs/s"),
-			}
-			data[1] = []string{
-				"GET",
-				whiteStyle.Render(humanize.IBytes(ores.GETStats.ThroughputPerSec) + "/s"),
-				whiteStyle.Render(humanize.Comma(int64(ores.GETStats.ObjectsPerSec)) + " objs/s"),
-			}
+			table.Append([]string{phase, rate(stats.ThroughputPerSec), humanize.Comma(int64(stats.ObjectsPerSec)) + " objs/s"})
 		}
-		table.AppendBulk(data)
+		objectRow("PUT", o.PUTStats)
+		objectRow("GET", o.GETStats)
 		table.Render()
-
-		if m.quitting {
-			s.WriteString("\n" + objectTestShortResult(ores))
-			if globalPerfTestVerbose {
-				s.WriteString("\n\n")
-				s.WriteString(objectTestVerboseResult(ores))
+		if r.Final {
+			fmt.Fprintln(&s, objectTestShortResult(o))
+			if m.verbose {
+				s.WriteString(objectTestVerboseResult(o))
 			}
-			s.WriteString("\n")
 		}
-	} else if nres != nil {
-		table.SetHeader([]string{"Node", "RX", "TX", ""})
-		data := make([][]string, 0, len(nres.NodeResults))
-
-		if len(nres.NodeResults) == 0 {
-			data = append(data, []string{
-				"...",
-				whiteStyle.Render("-- MiB/s"),
-				whiteStyle.Render("-- MiB/s"),
-				"",
-			})
-		} else {
-			for _, nodeResult := range nres.NodeResults {
-				nodeErr := ""
-				if nodeResult.Error != "" {
-					nodeErr = "Err: " + nodeResult.Error
+		return s.String()
+	case r.NetResult != nil:
+		table.SetHeader([]string{"Node", "RX", "TX", "Error"})
+		var rows [][]string
+		for _, n := range r.NetResult.NodeResults {
+			rows = append(rows, []string{lineTrunc(n.Endpoint, 64), rate(n.RX), rate(n.TX), n.Error})
+		}
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i][0] < rows[j][0] })
+		table.AppendBulk(rows)
+	case r.SiteReplicationResult != nil:
+		table.SetHeader([]string{"Endpoint", "RX", "TX", "Error"})
+		var rows [][]string
+		for _, n := range r.SiteReplicationResult.NodeResults {
+			rows = append(rows, []string{lineTrunc(n.Endpoint, 64), siteRate(n.RX, n.RXTotalDuration), siteRate(n.TX, n.TXTotalDuration), sitePerfProblem(n)})
+		}
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i][0] < rows[j][0] })
+		table.AppendBulk(rows)
+	case len(r.DriveResult) != 0:
+		table.SetHeader([]string{"Node", "Path", "Read", "Write", "Error"})
+		for _, n := range r.DriveResult {
+			name := lineTrunc(n.Endpoint, 64)
+			if n.Error != "" {
+				table.Append([]string{name, "", crossTickCell, crossTickCell, n.Error})
+			}
+			for _, d := range n.DrivePerf {
+				read, write := rate(d.ReadThroughput), rate(d.WriteThroughput)
+				if d.Error != "" {
+					read, write = crossTickCell, crossTickCell
 				}
-				data = append(data, []string{
-					trailerIfGreaterThan(nodeResult.Endpoint, 64),
-					whiteStyle.Render(humanize.IBytes(uint64(nodeResult.RX))) + "/s",
-					whiteStyle.Render(humanize.IBytes(uint64(nodeResult.TX))) + "/s",
-					nodeErr,
-				})
+				table.Append([]string{name, d.Path, read, write, d.Error})
 			}
 		}
-
-		sort.Slice(data, func(i, j int) bool {
-			return data[i][0] < data[j][0]
-		})
-
-		table.AppendBulk(data)
-		table.Render()
-	} else if sres != nil {
-		table.SetHeader([]string{"Endpoint", "RX", "TX", ""})
-		data := make([][]string, 0, len(sres.NodeResults))
-		if len(sres.NodeResults) == 0 {
-			data = append(data, []string{
-				"...",
-				whiteStyle.Render("-- MiB"),
-				whiteStyle.Render("-- MiB"),
-				"",
-			})
-		} else {
-			for _, nodeResult := range sres.NodeResults {
-				if nodeResult.Error != "" {
-					data = append(data, []string{
-						trailerIfGreaterThan(nodeResult.Endpoint, 64),
-						crossTickCell,
-						crossTickCell,
-						"Err: " + nodeResult.Error,
-					})
-				} else {
-					dataItem := []string{}
-					dataError := ""
-					// show endpoint
-					dataItem = append(dataItem, trailerIfGreaterThan(nodeResult.Endpoint, 64))
-					// show RX
-					if nodeResult.RXTotalDuration <= 0 {
-						dataError += "- RXTotalDuration are zero "
-						dataItem = append(dataItem, crossTickCell)
-					} else {
-						dataItem = append(dataItem, whiteStyle.Render(humanize.IBytes(uint64(float64(nodeResult.RX)/nodeResult.RXTotalDuration.Seconds())))+"/s")
-					}
-					// show TX
-					if nodeResult.TXTotalDuration <= 0 {
-						dataError += "- TXTotalDuration are zero"
-						dataItem = append(dataItem, crossTickCell)
-					} else {
-						dataItem = append(dataItem, whiteStyle.Render(humanize.IBytes(uint64(float64(nodeResult.TX)/nodeResult.TXTotalDuration.Seconds())))+"/s")
-					}
-					// show message
-					dataItem = append(dataItem, dataError)
-					data = append(data, dataItem)
-				}
-			}
-		}
-
-		sort.Slice(data, func(i, j int) bool {
-			return data[i][0] < data[j][0]
-		})
-
-		table.AppendBulk(data)
-		table.Render()
-	} else if dres != nil {
-		table.SetHeader([]string{"Node", "Path", "Read", "Write", ""})
-		data := make([][]string, 0, len(dres))
-
-		if len(dres) == 0 {
-			data = append(data, []string{
-				"...",
-				"...",
-				whiteStyle.Render("-- KiB/s"),
-				whiteStyle.Render("-- KiB/s"),
-				"",
-			})
-		} else {
-			for _, driveResult := range dres {
-				for _, result := range driveResult.DrivePerf {
-					if result.Error != "" {
-						data = append(data, []string{
-							trailerIfGreaterThan(driveResult.Endpoint, 64),
-							result.Path,
-							crossTickCell,
-							crossTickCell,
-							"Err: " + result.Error,
-						})
-					} else {
-						data = append(data, []string{
-							trailerIfGreaterThan(driveResult.Endpoint, 64),
-							result.Path,
-							whiteStyle.Render(humanize.IBytes(result.ReadThroughput)) + "/s",
-							whiteStyle.Render(humanize.IBytes(result.WriteThroughput)) + "/s",
-							"",
-						})
-					}
-				}
-			}
-		}
-		table.AppendBulk(data)
-		table.Render()
-	} else if cres != nil {
-		table.SetHeader([]string{"Endpoint", "Tx"})
-		data := make([][]string, 0, 2)
-		tx := uint64(0)
-		if cres.TimeSpent > 0 {
-			tx = uint64(float64(cres.BytesSend) / time.Duration(cres.TimeSpent).Seconds())
-		}
-		if tx == 0 {
-			data = append(data, []string{
-				"...",
-				whiteStyle.Render("-- KiB/s"),
-				"",
-			})
-		} else {
-			data = append(data, []string{
-				cres.Endpoint,
-				whiteStyle.Render(humanize.IBytes(tx)) + "/s",
-				cres.Error,
-			})
-		}
-		table.AppendBulk(data)
-		table.Render()
+	case r.ClientResult != nil:
+		c := r.ClientResult
+		table.SetHeader([]string{"Endpoint", "TX"})
+		table.Append([]string{c.Endpoint, siteRate(c.BytesSend, time.Duration(c.TimeSpent))})
+	default:
+		return s.String()
 	}
-
+	table.Render()
 	return s.String()
 }

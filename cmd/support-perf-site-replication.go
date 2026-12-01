@@ -19,112 +19,46 @@ package cmd
 
 import (
 	"context"
-	"os"
-	"time"
+	"net/url"
+	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/minio/cli"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/mc/pkg/probe"
 )
 
-func mainAdminSpeedTestSiteReplication(ctx *cli.Context, aliasedURL string, outCh chan<- PerfTestResult) error {
-	client, perr := newAdminClient(aliasedURL)
-	if perr != nil {
-		fatalIf(perr.Trace(aliasedURL), "Unable to initialize admin client.")
-		return nil
+func sitePerfProblem(n madmin.SiteNetPerfNodeResult) string {
+	if n.Error != "" {
+		return n.Error
 	}
-
-	ctxt, cancel := context.WithCancel(globalContext)
-	defer cancel()
-
-	duration, e := time.ParseDuration(ctx.String("duration"))
-	if e != nil {
-		fatalIf(probe.NewError(e), "Unable to parse duration")
-		return nil
+	var invalid []string
+	if n.RXTotalDuration <= 0 {
+		invalid = append(invalid, "RXTotalDuration")
 	}
-	if duration <= 0 {
-		fatalIf(errInvalidArgument(), "duration cannot be 0 or negative")
-		return nil
+	if n.TXTotalDuration <= 0 {
+		invalid = append(invalid, "TXTotalDuration")
 	}
-
-	resultCh := make(chan madmin.SiteNetPerfResult)
-	errorCh := make(chan error)
-	go func() {
-		defer close(resultCh)
-		defer close(errorCh)
-
-		result, e := client.SiteReplicationPerf(ctxt, duration)
-		if e != nil {
-			errorCh <- e
-		}
-		resultCh <- result
-	}()
-
-	if globalJSON {
-		select {
-		case e := <-errorCh:
-			printMsg(convertPerfResult(PerfTestResult{
-				Type:  SiteReplicationPerfTest,
-				Err:   e.Error(),
-				Final: true,
-			}))
-		case result := <-resultCh:
-			printMsg(convertPerfResult(PerfTestResult{
-				Type:                  SiteReplicationPerfTest,
-				SiteReplicationResult: &result,
-				Final:                 true,
-			}))
-		}
-		return nil
+	if len(invalid) == 0 {
+		return ""
 	}
+	return strings.Join(invalid, " and ") + " must be positive"
+}
 
-	done := make(chan struct{})
-
-	p := tea.NewProgram(initSpeedTestUI())
-	go func() {
-		if _, e := p.Run(); e != nil {
-			os.Exit(1)
+func (s *perfSession) site(ctx context.Context, q url.Values, m *perfMeasurement) error {
+	resp, err := s.post(ctx, "/site", q)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return readPerfFrames(resp.Body, true, func(frame *madmin.SiteNetPerfResult) {
+		if len(frame.NodeResults) == 0 {
+			m.problem("", errNoPerfSamples.Error())
+			return
 		}
-		close(done)
-	}()
-
-	go func() {
-		for {
-			select {
-			case e := <-errorCh:
-				r := PerfTestResult{
-					Type:  SiteReplicationPerfTest,
-					Err:   e.Error(),
-					Final: true,
-				}
-				p.Send(r)
-				if outCh != nil {
-					outCh <- r
-				}
-				return
-			case result := <-resultCh:
-				r := PerfTestResult{
-					Type:                  SiteReplicationPerfTest,
-					SiteReplicationResult: &result,
-					Final:                 true,
-				}
-				p.Send(r)
-				if outCh != nil {
-					outCh <- r
-				}
-				return
-			default:
-				p.Send(PerfTestResult{
-					Type:                  SiteReplicationPerfTest,
-					SiteReplicationResult: &madmin.SiteNetPerfResult{},
-				})
-				time.Sleep(100 * time.Millisecond)
-			}
+		for i := range frame.NodeResults {
+			n := &frame.NodeResults[i]
+			n.Endpoint = scrubSecretsFromOutput(n.Endpoint)
+			n.Error = scrubSecretsFromOutput(n.Error)
+			m.problem(n.Endpoint, sitePerfProblem(*n))
 		}
-	}()
-
-	<-done
-
-	return nil
+		m.result.SiteReplicationResult = frame
+	})
 }

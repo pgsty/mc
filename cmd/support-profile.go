@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -139,26 +140,31 @@ func checkAdminProfileSyntax(ctx *cli.Context) {
 // this client before the fix may well have left 0644, so the rotated backup
 // would carry that mode forward.
 func moveFile(sourcePath, destPath string) error {
-	inputFile, e := os.Open(sourcePath)
-	if e != nil {
-		return e
-	}
+	return moveFileWithFlags(sourcePath, destPath, os.O_TRUNC)
+}
 
-	outputFile, e := openPrivateFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
-	if e != nil {
-		inputFile.Close()
-		return e
+func moveFileWithFlags(sourcePath, destPath string, creationFlag int) error {
+	input, err := os.Open(sourcePath)
+	if err != nil {
+		return err
 	}
-	defer outputFile.Close()
-
-	if _, e = io.Copy(outputFile, inputFile); e != nil {
-		inputFile.Close()
-		return e
+	output, err := openPrivateFile(destPath, os.O_WRONLY|os.O_CREATE|creationFlag)
+	if err != nil {
+		input.Close()
+		return err
 	}
-
-	// The copy was successful, so now delete the original file
-	inputFile.Close()
+	if err = copySupportFile(output, input); err != nil {
+		if creationFlag == os.O_EXCL {
+			_ = os.Remove(destPath)
+		}
+		return err
+	}
 	return os.Remove(sourcePath)
+}
+
+func copySupportFile(dst io.WriteCloser, src io.ReadCloser) error {
+	_, err := io.Copy(dst, src)
+	return errors.Join(err, dst.Close(), src.Close())
 }
 
 // supportFileMode is the mode every locally saved support artifact gets. These
@@ -175,6 +181,9 @@ func openPrivateFile(path string, flags int) (*os.File, error) {
 	}
 	if err = f.Chmod(supportFileMode); err != nil {
 		f.Close()
+		if flags&os.O_EXCL != 0 {
+			_ = os.Remove(path)
+		}
 		return nil, err
 	}
 	return f, nil

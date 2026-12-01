@@ -148,6 +148,11 @@ func snapshotClient(config *Config, endpoint string, secure bool) (clientSetting
 }
 
 func (s *clientSettings) transportAndCredentials() (http.RoundTripper, *credentials.Credentials) {
+	transport, providers := s.transportAndProviders()
+	return transport, credentials.NewChainCredentials(providers)
+}
+
+func (s *clientSettings) transportAndProviders() (http.RoundTripper, []credentials.Provider) {
 	s.transport = s.transport.clone()
 	transport := s.config.Transport
 	credentialTransport := transport
@@ -164,8 +169,7 @@ func (s *clientSettings) transportAndCredentials() (http.RoundTripper, *credenti
 			credentialTransport = transport
 		}
 	}
-	providers := s.key.provider.providers(s.key, credentialTransport)
-	return transport, credentials.NewChainCredentials(providers)
+	return transport, s.key.provider.providers(s.key, credentialTransport)
 }
 
 type cachedClient[T any] struct {
