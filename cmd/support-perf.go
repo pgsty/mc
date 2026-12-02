@@ -53,7 +53,7 @@ var supportPerfFlags = append([]cli.Flag{
 	},
 	cli.StringFlag{
 		Name:   "duration",
-		Usage:  "maximum duration each perf tests are run",
+		Usage:  "requested measurement interval for net, site-replication, object and client tests",
 		Value:  "10s",
 		Hidden: true,
 	},
@@ -95,7 +95,7 @@ var supportPerfFlags = append([]cli.Flag{
 
 var supportPerfCmd = cli.Command{
 	Name:            "perf",
-	Usage:           "run object, network and drive performance analysis",
+	Usage:           "run performance tests against a SILO deployment",
 	Action:          mainSupportPerf,
 	OnUsageError:    onUsageError,
 	Before:          setGlobalsFromContext,
@@ -105,14 +105,26 @@ var supportPerfCmd = cli.Command{
   {{.HelpName}} - {{.Usage}}
 
 USAGE:
-  {{.HelpName}} [COMMAND] [FLAGS] TARGET
+  {{.HelpName}} [FLAGS] ALIAS
+  {{.HelpName}} [FLAGS] TEST ALIAS
+
+TESTS:
+  The default suite runs net, drive, object and client in that order.
+  Select site-replication explicitly to measure throughput between replicated sites.
+  Incoming S3 requests wait during drive, object and distributed net measurements.
 
 FLAGS:
   {{range .VisibleFlags}}{{.}}
   {{end}}
 EXAMPLES:
-  1. Run object storage, network, and drive performance tests on cluster with alias 'mysilo' and save the results locally
+  1. Run the default suite on 'mysilo' and save a local ZIP
      {{.Prompt}} {{.HelpName}} mysilo
+
+  2. Run only the upload test on an alias named 'client' and write JSON to stdout
+     {{.Prompt}} {{.HelpName}} client client --json
+
+  3. Run the default suite on that same alias
+     {{.Prompt}} {{.HelpName}} client/
 `,
 }
 
