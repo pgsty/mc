@@ -203,6 +203,40 @@ func perfTextCLI(t *testing.T, endpoint string, env []string, args ...string) (c
 	return cliResult{out.Bytes(), diagnostics.Bytes(), code}, cmd.Dir
 }
 
+func TestPerfSubcommandAliasCLI(t *testing.T) {
+	for _, tc := range []struct {
+		args     []string
+		wantText string
+		requests int32
+	}{
+		{[]string{"client"}, "USAGE:", 0},
+		{[]string{"client", "--json"}, "Invalid command usage", 0},
+		{[]string{"", "client", "--json"}, "Invalid command usage", 0},
+		{[]string{"client", "client", "--json"}, "client: upload:", 1},
+		{[]string{"client/", "--json"}, "network:", 4},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path == perfBase+"/client/devnull" {
+					_, _ = io.CopyN(io.Discard, r.Body, 4096)
+				}
+				http.Error(w, "forbidden", http.StatusForbidden)
+			}))
+			defer server.Close()
+			env := []string{"MC_HOST_client=http://access:secret@" + strings.TrimPrefix(server.URL, "http://")}
+			result, dir := perfTextCLI(t, server.URL, env, append([]string{"support", "perf"}, tc.args...)...)
+			if result.exitCode != 1 || calls.Load() != tc.requests || !bytes.Contains(result.stdout, []byte(tc.wantText)) {
+				t.Fatalf("exit=%d requests=%d stdout=%s stderr=%s", result.exitCode, calls.Load(), result.stdout, result.stderr)
+			}
+			if files, err := filepath.Glob(filepath.Join(dir, "*.zip")); err != nil || len(files) > 0 {
+				t.Fatalf("unexpected archives %v, err=%v", files, err)
+			}
+		})
+	}
+}
+
 func readPerfArchive(t *testing.T, path string) (out PerfTestOutput, hasInfo bool) {
 	t.Helper()
 	st, err := os.Stat(path)

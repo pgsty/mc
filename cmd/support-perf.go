@@ -278,27 +278,22 @@ var errNoPerfSamples = errors.New("no measurements received")
 
 func mainSupportPerf(ctx *cli.Context) error {
 	args := ctx.Args()
-
-	// the alias parameter from cli
-	aliasedURL := ""
-	perfType := ""
-	switch len(args) {
-	case 1:
-		// cannot use alias by the name 'drive' or 'net'
-		if args[0] == "drive" || args[0] == "net" || args[0] == "object" || args[0] == "site-replication" {
-			showCommandHelpAndExit(ctx, 1)
-		}
-		aliasedURL = args[0]
-
-	case 2:
-		perfType = args[0]
-		aliasedURL = args[1]
+	kind, isSubcommand := map[string]PerfTestType{
+		"net":              NetPerfTest,
+		"drive":            DrivePerfTest,
+		"object":           ObjectPerfTest,
+		"client":           ClientPerfTest,
+		"site-replication": SiteReplicationPerfTest,
+	}[args.First()]
+	switch {
+	case len(args) == 1 && !isSubcommand:
+		return execSupportPerf(ctx, args[0], 0)
+	case len(args) == 2 && isSubcommand:
+		return execSupportPerf(ctx, args[1], kind)
 	default:
-		showCommandHelpAndExit(ctx, 1) // last argument is exit code
+		showCommandHelpAndExit(ctx, 1)
+		return nil
 	}
-
-	// Main execution
-	return execSupportPerf(ctx, aliasedURL, perfType)
 }
 
 func convertDriveTestResult(dr madmin.DriveSpeedTestResult) DriveTestResult {
@@ -613,17 +608,11 @@ func (s *perfSession) interactive(ctx context.Context, cancel context.CancelFunc
 	return r
 }
 
-func execSupportPerf(cliCtx *cli.Context, target, perfType string) error {
+func execSupportPerf(cliCtx *cli.Context, target string, selected PerfTestType) error {
 	kinds := []PerfTestType{NetPerfTest, DrivePerfTest, ObjectPerfTest, ClientPerfTest}
-	if perfType != "" {
-		kind, ok := map[string]PerfTestType{
-			"net": NetPerfTest, "drive": DrivePerfTest, "object": ObjectPerfTest,
-			"client": ClientPerfTest, "site-replication": SiteReplicationPerfTest,
-		}[perfType]
-		if !ok {
-			showCommandHelpAndExit(cliCtx, 1)
-		}
-		kinds = []PerfTestType{kind}
+	defaultRun := selected == 0
+	if !defaultRun {
+		kinds = []PerfTestType{selected}
 	}
 	tests := make([]perfTest, 0, len(kinds))
 	for _, kind := range kinds {
@@ -644,9 +633,9 @@ func execSupportPerf(cliCtx *cli.Context, target, perfType string) error {
 		}
 		var r PerfTestResult
 		if interactive {
-			r = session.interactive(ctx, cancel, test, perfType == "", verbose)
+			r = session.interactive(ctx, cancel, test, defaultRun, verbose)
 		} else {
-			r = session.collect(ctx, test, perfType == "", nil)
+			r = session.collect(ctx, test, defaultRun, nil)
 		}
 		if ctx.Err() != nil {
 			return exitStatus(globalCancelExitStatus)

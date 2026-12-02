@@ -70,10 +70,25 @@ func TestLimitedUploadPreservesTrailers(t *testing.T) {
 
 func TestTransferLimits(t *testing.T) {
 	for _, direction := range []string{"upload", "download"} {
-		for _, interrupt := range []bool{false, true} {
-			t.Run(direction, func(t *testing.T) {
+		for _, tc := range []struct {
+			name                       string
+			timeout, cancelAt, elapsed time.Duration
+			wantErr                    error
+		}{
+			{"normal", 0, 0, 2 * time.Second, nil},
+			{"cancel", 0, 200 * time.Millisecond, 200 * time.Millisecond, context.Canceled},
+			{"deadline", 200 * time.Millisecond, 0, 200 * time.Millisecond, context.DeadlineExceeded},
+			{"cancel before deadline", 500 * time.Millisecond, 200 * time.Millisecond, 200 * time.Millisecond, context.Canceled},
+		} {
+			t.Run(direction+"/"+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					ctx, cancel := context.WithCancel(t.Context())
+					ctx := t.Context()
+					var cancel context.CancelFunc
+					if tc.timeout > 0 {
+						ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+					} else {
+						ctx, cancel = context.WithCancel(ctx)
+					}
 					defer cancel()
 					data := make([]byte, 3*1024)
 					tr := roundTrip(func(req *http.Request) (*http.Response, error) {
@@ -95,8 +110,8 @@ func TestTransferLimits(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if interrupt {
-						time.AfterFunc(200*time.Millisecond, cancel)
+					if tc.cancelAt > 0 {
+						time.AfterFunc(tc.cancelAt, cancel)
 					}
 					start := time.Now()
 					resp, err := limited.RoundTrip(req)
@@ -105,12 +120,8 @@ func TestTransferLimits(t *testing.T) {
 						resp.Body.Close()
 					}
 					elapsed := time.Since(start)
-					if interrupt {
-						if !errors.Is(err, context.Canceled) || elapsed != 200*time.Millisecond {
-							t.Fatalf("cancel: %v after %s", err, elapsed)
-						}
-					} else if err != nil || elapsed != 2*time.Second {
-						t.Fatalf("rate: %v after %s", err, elapsed)
+					if !errors.Is(err, tc.wantErr) || elapsed != tc.elapsed {
+						t.Fatalf("got %v after %s, want %v after %s", err, elapsed, tc.wantErr, tc.elapsed)
 					}
 				})
 			})

@@ -45,10 +45,12 @@ func (b *limitedBody) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	n, err := b.ReadCloser.Read(p[:min(len(p), b.bucket.Burst())])
-	if n > 0 {
-		if waitErr := b.bucket.WaitN(b.ctx, n); waitErr != nil {
-			return 0, waitErr
-		}
+	if n > 0 && b.bucket.WaitN(b.ctx, n) != nil {
+		// Reads fit the burst, so WaitN either saw cancellation or refused
+		// a wait that would miss the deadline. Returning before cancellation
+		// would let the HTTP client retry the same request.
+		<-b.ctx.Done()
+		return 0, b.ctx.Err()
 	}
 	return n, err
 }
