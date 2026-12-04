@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -491,6 +492,45 @@ func TestMirrorExcludedAliasKeepsExistingFile(t *testing.T) {
 	}
 }
 
+func TestMirrorExcludedAliasProtectsExactMatch(t *testing.T) {
+	for _, tc := range []struct{ local, excluded, alias, selected string }{
+		{"tree", "Tree", "Tree", "tree"},
+		{"tree", "Tree", "Tree", "tree/child"},
+		{"tree", "Tree/*", "Tree/omitted", "tree/child"},
+		{"caf\u00e9", "cafe\u0301", "cafe\u0301", "caf\u00e9/child"},
+		{"A/b", "a/*", "a/omitted", "A/b/child"},
+	} {
+		t.Run(tc.alias+"-"+tc.selected, func(t *testing.T) {
+			dst := t.TempDir()
+			local := filepath.Join(dst, tc.local)
+			if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(local, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			first, _, _ := strings.Cut(tc.alias, "/")
+			if _, err := os.Lstat(filepath.Join(dst, first)); os.IsNotExist(err) {
+				t.Skip("volume distinguishes these names")
+			}
+			before, err := os.Lstat(local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := mirrorObjectServer(t, []string{tc.alias, tc.selected, "unrelated"})
+			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--exclude", tc.excluded, "b4/bucket", dst)
+			data, err := os.ReadFile(local)
+			after, statErr := os.Lstat(local)
+			if r.exitCode != 1 || err != nil || statErr != nil || !os.SameFile(before, after) || string(data) != "old" {
+				t.Fatalf("backup after conflict: exit=%d data=%q err=%v stat=%v: %s", r.exitCode, data, err, statErr, r.stdout)
+			}
+			if data, err := os.ReadFile(filepath.Join(dst, "unrelated")); err != nil || string(data) != "remote-unrelated" {
+				t.Fatalf("independent copy: %q, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestMirrorExcludedDirectoryAliasKeepsBackups(t *testing.T) {
 	dst := t.TempDir()
 	dir := filepath.Join(dst, "tree")
@@ -648,6 +688,74 @@ func TestMirrorDistinctHardLinkNames(t *testing.T) {
 	}
 	if same, err := mirrorNamesAlias(dir, "A", "a", false); same || err != nil {
 		t.Fatalf("distinct entries: same=%t err=%v", same, err)
+	}
+}
+
+func TestMirrorSourceNormalization(t *testing.T) {
+	const nfd, nfc = "a\u0308.txt", "\u00e4.txt"
+	source := t.TempDir()
+	for _, key := range []string{nfd, "backup.txt", "zebra.txt"} {
+		name := key
+		if key == nfd {
+			name = nfc
+		}
+		if err := os.WriteFile(filepath.Join(source, key), []byte("remote-"+name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(source, nfc)); os.IsNotExist(err) {
+		t.Skip("volume distinguishes Unicode normalization forms")
+	}
+	env := []string{"MC_REGION=us-east-1"}
+	for _, both := range []bool{false, true} {
+		keys := []string{nfc, "backup.txt", "zebra.txt"}
+		if both {
+			keys = append(keys, nfd)
+		}
+		server := mirrorObjectServer(t, keys) // any write or delete fails the test
+		r := runCLI(t, server.URL, env, "--json", "mirror", "--remove", "--overwrite", source, "b4/bucket")
+		if (!both && r.exitCode != 0) || (both && (r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("same local source entry")))) {
+			t.Fatalf("both spellings=%t exit=%d: %s", both, r.exitCode, r.stdout)
+		}
+	}
+}
+
+func TestMirrorRemoteListingBeforeMutation(t *testing.T) {
+	for _, failedBucket := range []string{"source", "target"} {
+		t.Run(failedBucket, func(t *testing.T) {
+			var failedPage atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				bucket := strings.Trim(r.URL.Path, "/")
+				switch {
+				case r.Method == http.MethodHead:
+				case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+					if r.URL.Query().Has("continuation-token") {
+						failedPage.Store(true)
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprint(w, "<Error><Code>AccessDenied</Code><Message>page two denied</Message></Error>")
+						return
+					}
+					fmt.Fprint(w, "<ListBucketResult>")
+					if bucket == failedBucket {
+						fmt.Fprint(w, "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>")
+					}
+					if bucket == "source" {
+						fmt.Fprint(w, "<Contents><Key>a</Key><Size>1</Size></Contents><Contents><Key>z</Key><Size>2</Size></Contents>")
+					} else {
+						fmt.Fprint(w, "<Contents><Key>b-backup</Key><Size>4</Size></Contents>")
+					}
+					fmt.Fprint(w, "</ListBucketResult>")
+				default:
+					t.Errorf("unexpected operation on an incomplete comparison: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--skip-errors", "b4/source", "b4/target")
+			if r.exitCode != 1 || !failedPage.Load() || !bytes.Contains(r.stdout, []byte("page two denied")) {
+				t.Fatalf("failed page=%t exit=%d: %s", failedPage.Load(), r.exitCode, r.stdout)
+			}
+		})
 	}
 }
 

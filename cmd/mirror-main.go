@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -181,6 +182,8 @@ ENVIRONMENT VARIABLES:
   MC_ENC_S3: S3 encryption key in the form of (alias/prefix=key).
 
 NOTES:
+  With --remove, object copies and removals wait for both object listings to finish.
+  A filename conflict with an excluded local backup is reported as an error.
   A local lost+found directory that cannot be read is skipped. This also protects a destination
   lost+found and skips source objects that would be copied into it.
   A dry run does not create probe files. Two new names may still collide on the destination volume.
@@ -810,6 +813,17 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		}
 
 		targetPath := urlJoinPath(mj.targetURL, sourceSuffix)
+		if targetRoot.Type == objectStorage && len(watchNorm) != 0 {
+			remote := watchNorm.mappedKey(mj.sourceRoot.Path, objectKey, false)
+			if err := mj.watchNames.conflict(remote); err != nil {
+				mj.statusCh <- URLs{Error: probe.NewError(err), ErrorCond: differInLocalName}
+				continue
+			}
+			if matchExcludeOptions(mj.opts.excludeOptions, remote, objectStorage) {
+				continue
+			}
+			targetPath = urlJoinPath(mj.targetURL, remote)
+		}
 
 		// newClient needs the unexpanded  path, newCLientURL needs the expanded path
 		targetAlias, expandedTargetPath, _ := mustExpandAlias(targetPath)
@@ -830,8 +844,8 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		deleteEvent := event.Type == notification.ObjectRemovedDelete ||
 			event.Type == notification.ObjectRemovedDeleteMarkerCreated ||
 			event.Type == notification.ILMDelMarkerExpirationDelete
-		if len(watchNorm) > 0 &&
-			matchExcludeOptions(mj.opts.excludeOptions, watchNorm.physicalKey(targetRoot.Path, objectKey), fileSystem) {
+		if targetRoot.Type == fileSystem && len(watchNorm) > 0 &&
+			matchExcludeOptions(mj.opts.excludeOptions, watchNorm.mappedKey(targetRoot.Path, objectKey, true), fileSystem) {
 			continue
 		}
 		if (deleteEvent || event.Type == notification.BucketRemovedAll) && mj.watchNames.keepsTarget(objectKey) {
@@ -844,6 +858,11 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			key := mirrorRelative(*targetRoot, *targetURL)
 			if err := mj.watchNames.conflict(key); err != nil {
 				return probe.NewError(err)
+			}
+			if !deleteEvent && event.Type != notification.BucketRemovedAll {
+				if err := mj.watchNames.checkCopy(targetRoot.Path, key); err != nil {
+					return probe.NewError(err)
+				}
 			}
 			return probe.NewError(checkMirrorEventName(targetRoot.Path, key, mj.opts.localBucketNames, watchNorm))
 		}
@@ -1000,13 +1019,14 @@ func (mj *mirrorJob) watchURL(ctx context.Context, sourceClient Client) *probe.E
 
 // mirrorPass holds the work shared by the initial scan and its copy workers.
 type mirrorPass struct {
-	reported     set.StringSet
-	job          *mirrorJob
-	opts         mirrorOptions
-	deferDeletes bool
-	pending      sync.WaitGroup
-	failedCopies mirrorScan
-	replacements map[string]*mirrorDirReplacement
+	reported         set.StringSet
+	job              *mirrorJob
+	opts             mirrorOptions
+	deferDeletes     bool
+	pending          sync.WaitGroup
+	failedCopies     mirrorScan
+	remoteCopyFailed atomic.Bool
+	replacements     map[string]*mirrorDirReplacement
 }
 
 func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
@@ -1015,7 +1035,11 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 	if ctx.Err() != nil {
 		return
 	}
-	if err := opts.names.conflict(key); err != nil {
+	err := opts.names.conflict(key)
+	if err == nil && u.SourceContent != nil {
+		err = opts.names.checkCopy(mj.targetRoot.Path, key)
+	}
+	if err != nil {
 		if !p.reported.Contains(err.Error()) {
 			p.reported.Add(err.Error())
 			mj.statusCh <- URLs{Error: probe.NewError(err), ErrorCond: differInLocalName}
@@ -1063,7 +1087,9 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 			if replacement != nil && result.Error != nil {
 				replacement.failed.Store(true)
 			}
-			if p.deferDeletes && result.Error != nil {
+			if p.deferDeletes && result.Error != nil && opts.scan == nil {
+				p.remoteCopyFailed.Store(true)
+			} else if p.deferDeletes && result.Error != nil {
 				scope := p.localPath(mirrorCopyScope(key))
 				info, _ := os.Lstat(scope)
 				p.failedCopies.record(scope, info)
@@ -1075,7 +1101,7 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 			if ctx.Err() != nil {
 				return u.WithError(probe.NewError(ctx.Err()))
 			}
-			if p.deferDeletes {
+			if p.deferDeletes && opts.scan != nil {
 				if opts.names.keepsTarget(key) {
 					return u
 				}
@@ -1108,7 +1134,11 @@ func (mj *mirrorJob) startMirror(ctx context.Context) {
 			// spelling inventory and apply them after queued initial changes.
 			mj.parallel.barrierSync.Lock()
 			defer mj.parallel.barrierSync.Unlock()
-			mj.watchNames = &mirrorNames{blocked: opts.names.blocked, keepTargets: opts.names.keepTargets, remap: opts.normNames}
+			names := opts.names
+			if opts.sourceNames != nil {
+				names = opts.sourceNames
+			}
+			mj.watchNames = &mirrorNames{blocked: names.blocked, keepTargets: names.keepTargets, remap: opts.normNames}
 			close(mj.watchReady)
 		}()
 	}
@@ -1116,7 +1146,7 @@ func (mj *mirrorJob) startMirror(ctx context.Context) {
 	if mj.sourceRoot.Type == fileSystem || mj.targetRoot.Type == fileSystem {
 		opts.scan = &mirrorScan{}
 	}
-	deferDeletes := opts.isRemove && opts.scan != nil
+	deferDeletes := opts.isRemove
 	for {
 		if deferDeletes && mj.targetRoot.Type == fileSystem {
 			opts.names = &mirrorNames{
@@ -1124,12 +1154,18 @@ func (mj *mirrorJob) startMirror(ctx context.Context) {
 				blocked: make(map[string]error), fileDirs: set.NewStringSet(), keepTargets: set.NewStringSet(),
 				discoverNorm: opts.normNames == nil, aligned: opts.normNames,
 			}
+		} else if deferDeletes && mj.sourceRoot.Type == fileSystem {
+			opts.sourceNames = &mirrorNames{root: filepath.Clean(mj.sourceRoot.Path), discoverNorm: opts.normNames == nil, aligned: opts.normNames, blocked: make(map[string]error)}
 		}
 
 		if !mj.runMirrorPass(ctx, opts, deferDeletes) {
 			return
 		}
-		opts.normNames = opts.names.remap
+		if opts.sourceNames != nil {
+			opts.normNames = opts.sourceNames.remap
+		} else {
+			opts.normNames = opts.names.remap
+		}
 	}
 }
 
@@ -1174,7 +1210,7 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 			} else if planErr == nil {
 				planErr = deletes.add(u)
 			}
-		case opts.names != nil:
+		case deferDeletes:
 			planErr = copies.add(u)
 		default:
 			schedule(u)
@@ -1195,6 +1231,9 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 		}
 	}
 	if !incomplete && planErr == nil && ctx.Err() == nil {
+		if opts.sourceNames != nil && len(opts.sourceNames.remap) != 0 {
+			return true
+		}
 		if opts.names != nil && opts.isOverwrite && len(opts.names.fileDirs) > 0 {
 			opts.names.protectReplacements(mj.sourceRoot, opts.scan)
 			if !opts.isFake {
@@ -1217,7 +1256,7 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 				}
 			}
 		}
-		if deferDeletes && planErr == nil {
+		if deferDeletes && planErr == nil && !p.remoteCopyFailed.Load() {
 			planErr = deletes.replay(ctx, schedule)
 		}
 	}
@@ -1444,7 +1483,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 
 	srcRoot, dstRoot := srcClt.GetURL(), dstClt.GetURL()
 	mj.sourceRoot, mj.targetRoot = srcRoot, dstRoot
-	if dstRoot.Type == fileSystem && isRemove && (isWatch || isActiveActive) {
+	if (dstRoot.Type == fileSystem || srcRoot.Type == fileSystem) && isRemove && (isWatch || isActiveActive) {
 		mj.watchReady = make(chan struct{})
 	}
 	createDstBuckets := dstRoot.Type == objectStorage && dstRoot.Path == string(dstRoot.Separator)

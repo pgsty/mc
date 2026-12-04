@@ -178,6 +178,9 @@ func objectDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 		listOpts.skipMirrorBucket = opts.excludesBucket
 	}
 	sourceURL := sourceClnt.GetURL().String()
+	if opts.sourceNames != nil {
+		listOpts.mirrorNormNames = opts.sourceNames.aligned
+	}
 	sourceCh := sourceClnt.List(ctx, listOpts)
 
 	targetURL := targetClnt.GetURL().String()
@@ -189,7 +192,7 @@ func objectDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 	listOpts.listMirrorParents = opts.includeEmptyDirs && opts.isRemove
 	targetCh := targetClnt.List(ctx, listOpts)
 
-	return difference(sourceURL, sourceCh, targetURL, targetCh, opts, opts.names != nil, cancel)
+	return difference(sourceURL, sourceCh, targetURL, targetCh, opts, opts.names != nil || opts.sourceNames != nil, cancel)
 }
 
 func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts mirrorOptions) (diffCh chan diffMessage) {
@@ -310,14 +313,11 @@ func differenceInternal(sourceURL string,
 			continue
 		}
 
-		// Normalize to avoid situations where multiple byte representations are possible.
-		// e.g. 'ä' can be represented as precomposed U+00E4 (UTF-8 0xc3a4) or decomposed
-		// U+0061 U+0308 (UTF-8 0x61cc88).
-		normalizedCurrent := norm.NFC.String(current)
-		normalizedExpected := norm.NFC.String(expected)
-
-		if opts.names != nil {
-			normalizedCurrent, normalizedExpected = current, expected
+		normalizedCurrent, normalizedExpected := current, expected
+		// A removal pass merges byte-ordered listings. Rewriting a comparison
+		// key here can move it past other entries in its own input stream.
+		if !opts.isRemove {
+			normalizedCurrent, normalizedExpected = norm.NFC.String(current), norm.NFC.String(expected)
 		}
 		if normalizedExpected > normalizedCurrent {
 			diffCh <- diffMessage{

@@ -8,6 +8,16 @@
   that intend to remove contents must pass `--force`. Removing an entire S3
   alias also requires `--dangerous`.
 
+- `mirror --remove` finishes comparing the object listings before scheduling
+  copies or deletions. A failed listing leaves the existing objects in place.
+  Large plans use temporary disk space. A bucket retained by an exclusion
+  keeps its historical versions and existing delete markers.
+- When an excluded source name and a selected name refer to the same local
+  backup, conflicting overwrites or file-to-directory replacements return 1.
+  Repeated uploads from a normalization-insensitive filesystem reuse an
+  equivalent Unicode spelling already present in S3. Distinct S3 keys that
+  would map to one local source entry cause a conflict.
+
 ## RELEASE.2026-11-12T00-00-00Z — 2026-11-12
 
 Package version: `20261112000000.0.0`. Publication status and artifacts are

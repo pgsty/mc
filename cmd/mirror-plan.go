@@ -309,6 +309,50 @@ func (n *mirrorNames) noteNormalization(d *mirrorNameDir, name string) {
 	n.remap[parent][form] = mirrorNormName{local: local, source: name}
 }
 
+// A local source may list an NFD name before ASCII siblings while S3 lists
+// the corresponding NFC key after them. Align only spellings which actually
+// address one local directory entry. S3 itself orders keys by their bytes.
+func (n *mirrorNames) observeRemote(key string) error {
+	key = strings.TrimSuffix(key, "/")
+	if (norm.NFC.IsNormalString(key) && norm.NFD.IsNormalString(key)) || !validMirrorLocalKey(key) {
+		return nil
+	}
+	parent := n.root
+	parts := strings.Split(key, "/")
+	for i, name := range parts {
+		if i == len(n.dirs) || n.dirs[i].path != parent {
+			n.dirs = append(n.dirs[:i], mirrorNameDir{path: parent})
+		}
+		form := norm.NFC.String(name)
+		if !norm.NFD.IsNormalString(form) {
+			if n.discoverNorm {
+				n.noteNormalization(&n.dirs[i], name)
+			} else if choice := n.aligned[norm.NFC.String(parent)][form]; choice.source != "" && choice.source != name {
+				err := fmt.Errorf("target names %+q and %+q resolve to the same local source entry in %s", choice.source, name, parent)
+				n.blocked[strings.Join(append(slices.Clone(parts[:i]), choice.source), "/")] = err
+				return err
+			}
+		}
+		parent = filepath.Join(parent, name)
+	}
+	return nil
+}
+
+func (n *mirrorNames) checkSource(key string) error {
+	if len(n.aligned) == 0 {
+		return nil
+	}
+	parent := n.root
+	for name := range strings.SplitSeq(strings.TrimSuffix(key, "/"), "/") {
+		choice := n.aligned[norm.NFC.String(parent)][norm.NFC.String(name)]
+		if choice.source != "" && choice.local == name {
+			return fmt.Errorf("local source entry %+q changed while aligning target name %+q in %s", name, choice.source, parent)
+		}
+		parent = filepath.Join(parent, name)
+	}
+	return nil
+}
+
 // Both names were present in the source. Keep the raw-spelling conflict and
 // exclusion rules even when only one of the source keys was selected.
 func (n *mirrorNames) mixedNormalization(parent, form string) {
@@ -319,7 +363,7 @@ func (n *mirrorNames) mixedNormalization(parent, form string) {
 	n.mixed.Add(filepath.Join(parent, form))
 }
 
-func (names mirrorNormNames) physicalKey(root, key string) string {
+func (names mirrorNormNames) mappedKey(root, key string, toLocal bool) string {
 	if len(names) == 0 || key == "" {
 		return key
 	}
@@ -327,8 +371,10 @@ func (names mirrorNormNames) physicalKey(root, key string) string {
 	dir := filepath.Clean(root)
 	for i, name := range parts {
 		entry, ok := names[norm.NFC.String(dir)][norm.NFC.String(name)]
-		if ok && name == entry.source {
+		if toLocal && ok && name == entry.source {
 			parts[i] = entry.local
+		} else if !toLocal && ok && name == entry.local {
+			parts[i] = entry.source
 		}
 		dir = filepath.Join(dir, name)
 	}
@@ -336,8 +382,8 @@ func (names mirrorNormNames) physicalKey(root, key string) string {
 }
 
 // Selected sources and actual targets must have distinct spellings. An
-// excluded source can protect an existing target from deletion through an
-// alias. A selected source with the target's exact spelling may still copy.
+// excluded source can protect an existing target through an alias. New
+// children can still be copied into a retained directory.
 func (n *mirrorNames) compareSpellings(parent string, a, b mirrorSpelling) {
 	if n.discoverNorm && (a.excluded || a.sourceDir || a.sourceFile) && (b.excluded || b.sourceDir || b.sourceFile) &&
 		norm.NFC.String(a.name) == norm.NFC.String(b.name) {
@@ -395,7 +441,11 @@ func (n *mirrorNames) keepsTarget(key string) bool {
 	if n.fileDirs.Contains(key) {
 		return true // Replacement owns any removal of this regular file.
 	}
-	if len(n.keepTargets) == 0 {
+	return n.keepsExcludedTarget(key)
+}
+
+func (n *mirrorNames) keepsExcludedTarget(key string) bool {
+	if n == nil || len(n.keepTargets) == 0 {
 		return false
 	}
 	for key != "" {
@@ -405,6 +455,30 @@ func (n *mirrorNames) keepsTarget(key string) bool {
 		key = mirrorParent(key)
 	}
 	return false
+}
+
+// A selected key may have the target's exact spelling while a differently
+// spelled, excluded source key also denotes that file on this volume.
+func (n *mirrorNames) checkCopy(root, key string) error {
+	key = strings.TrimSuffix(key, "/")
+	if !n.keepsExcludedTarget(key) {
+		return nil
+	}
+	for key != "" {
+		name := filepath.Join(root, filepath.FromSlash(key))
+		info, err := os.Lstat(name)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("%s is protected by an excluded source name", name)
+			}
+			return nil
+		}
+		if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			return err
+		}
+		key = mirrorParent(key)
+	}
+	return nil
 }
 
 func (n *mirrorNames) replacementRoot(key string) string {

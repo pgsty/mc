@@ -172,6 +172,23 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				slices.Contains(opts.excludeStorageClasses, source.StorageClass) ||
 				isOlder(source.Time, opts.olderThan) || isNewer(source.Time, opts.newerThan)
 		}
+		if opts.sourceNames != nil {
+			if diffMsg.secondContent != nil {
+				if err := opts.sourceNames.observeRemote(tgtSuffix); err != nil {
+					URLsCh <- URLs{Error: probe.NewError(err), ErrorCond: differInUnknown}
+					continue
+				}
+			}
+			if source != nil && len(opts.normNames) != 0 {
+				key := mirrorKey(sourceRoot, srcSuffix)
+				if err := opts.sourceNames.checkSource(key); err != nil {
+					URLsCh <- URLs{Error: probe.NewError(err), ErrorCond: differInUnknown}
+					continue
+				}
+				local := opts.normNames.mappedKey(sourceRoot.Path, key, true)
+				excluded = excluded || matchExcludeOptions(opts.excludeOptions, local, fileSystem)
+			}
+		}
 		if opts.names != nil {
 			// Even an excluded target occupies its local path. An included
 			// source must not overwrite it through another spelling.
@@ -199,7 +216,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		localBucketDir := opts.localBucketNames != nil && targetRoot.Type == fileSystem && diffMsg.secondContent != nil &&
 			diffMsg.secondContent.Type.IsDir() && !strings.Contains(strings.TrimSuffix(filepath.ToSlash(tgtSuffix), "/"), "/")
 		if diffMsg.secondContent != nil && !localBucketDir && (matchExcludeOptions(opts.excludeOptions, tgtSuffix, targetRoot.Type) ||
-			(len(opts.normNames) != 0 && matchExcludeOptions(opts.excludeOptions, opts.normNames.physicalKey(targetRoot.Path, mirrorKey(targetRoot, tgtSuffix)), targetRoot.Type))) {
+			(opts.names != nil && len(opts.normNames) != 0 && matchExcludeOptions(opts.excludeOptions, opts.normNames.mappedKey(targetRoot.Path, mirrorKey(targetRoot, tgtSuffix), true), targetRoot.Type))) {
 			continue
 		}
 		// A one-sided difference can also mean that the opposite filesystem
@@ -282,6 +299,7 @@ type mirrorOptions struct {
 	includeEmptyDirs                                      bool
 	scan                                                  *mirrorScan
 	names                                                 *mirrorNames
+	sourceNames                                           *mirrorNames
 	normNames                                             mirrorNormNames
 	localBucketNames                                      set.StringSet
 	failedBuckets                                         set.StringSet
