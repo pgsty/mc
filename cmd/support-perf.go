@@ -110,8 +110,17 @@ USAGE:
 
 TESTS:
   The default suite runs net, drive, object and client in that order.
+  It skips net when the server reports NotImplemented and drive when every
+  drive reports "not implemented" with no throughput. Selecting either test
+  explicitly makes that result an error. Other failures exit 1, including
+  partial failures. Measurements already received are included in the report.
   Select site-replication explicitly to measure throughput between replicated sites.
   Incoming S3 requests wait during drive, object and distributed net measurements.
+
+OUTPUT:
+  --json writes one JSON document per test to stdout, in test order.
+  Text mode saves a ZIP with a combined JSON report. Its optional "skipped"
+  string lists all skipped tests in order, separated by "; ".
 
 FLAGS:
   {{range .VisibleFlags}}{{.}}
@@ -462,7 +471,10 @@ func updatePerfOutput(r PerfTestResult, out *PerfTestOutput) {
 		fatalIf(errDummy().Trace(), fmt.Sprintf("Invalid test type %d", r.Type))
 	}
 	if r.Skipped != "" {
-		out.Skipped = r.Skipped
+		if out.Skipped != "" {
+			out.Skipped += "; "
+		}
+		out.Skipped += r.Skipped
 	}
 	if r.Err != "" {
 		if out.Error != "" {
@@ -563,7 +575,7 @@ func (s *perfSession) collect(ctx context.Context, test perfTest, defaultRun boo
 		case NetPerfTest:
 			err = s.net(ctx, test.query, defaultRun, &m)
 		case DrivePerfTest:
-			err = s.drive(ctx, test.query, &m)
+			err = s.drive(ctx, test.query, defaultRun, &m)
 		case ObjectPerfTest:
 			err = s.object(ctx, test.query, &m)
 		case SiteReplicationPerfTest:

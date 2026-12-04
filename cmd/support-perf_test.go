@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -110,11 +111,12 @@ func TestSupportPerfJSONFailureExitStatus(t *testing.T) {
 }
 
 const (
-	perfBase   = "/minio/admin/v3/speedtest"
-	goodNet    = `{"nodeResults":[{"endpoint":"node"}]}`
-	goodDrive  = `{"version":"v","endpoint":"node","drivePerf":[{"path":"/disk","readThroughput":9007199254740993}]}`
-	goodObject = `{"version":"v","PUTStats":{"servers":[{"endpoint":"n"}]},"GETStats":{"servers":[{"endpoint":"n"}]}}`
-	goodSite   = `{"nodeResults":[{"endpoint":"site","rxTotalDuration":1,"txTotalDuration":1}]}`
+	perfBase         = "/minio/admin/v3/speedtest"
+	goodNet          = `{"nodeResults":[{"endpoint":"node"}]}`
+	goodDrive        = `{"version":"v","endpoint":"node","drivePerf":[{"path":"/disk","readThroughput":9007199254740993}]}`
+	unsupportedDrive = `{"endpoint":"node","drivePerf":[{"path":"/disk","error":"not implemented"}]}`
+	goodObject       = `{"version":"v","PUTStats":{"servers":[{"endpoint":"n"}]},"GETStats":{"servers":[{"endpoint":"n"}]}}`
+	goodSite         = `{"nodeResults":[{"endpoint":"site","rxTotalDuration":1,"txTotalDuration":1}]}`
 )
 
 func perfDocuments(t *testing.T, output []byte) []PerfTestOutput {
@@ -285,19 +287,28 @@ func onlyPerfArchive(t *testing.T, dir string) string {
 
 func TestPerfDefaultAndSkipCLI(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		status      int
-		body        string
-		skip        bool
-		driveFailed bool
+		name, body, driveBody string
+		status                int
+		skipNet, skipDrive    bool
+		driveError            string
+		objectFailure         bool
 	}{
-		{"all healthy", 200, goodNet, false, false},
-		{"single node", 501, `{"Code":"NotImplemented"}`, true, false},
-		{"XML", 501, "<Error><Code>NotImplemented</Code></Error>", true, false},
-		{"another failure", 501, `{"Code":"NotImplemented"}`, true, true},
-		{"truncated XML", 501, "<Error><Code>NotImplemented</Code>", false, false},
-		{"html", 501, "<html>Not Implemented</html>", false, false},
-		{"forbidden", 403, `{"Code":"NotImplemented"}`, false, false},
+		{name: "all healthy", status: 200, body: goodNet, driveBody: goodDrive},
+		{name: "single node", status: 501, body: `{"Code":"NotImplemented"}`, skipNet: true, driveBody: goodDrive},
+		{name: "XML", status: 501, body: "<Error><Code>NotImplemented</Code></Error>", skipNet: true, driveBody: goodDrive},
+		{name: "another failure", status: 501, body: `{"Code":"NotImplemented"}`, skipNet: true, driveBody: goodDrive + `{"string":"peer offline"}`, driveError: "peer offline"},
+		{name: "truncated XML", status: 501, body: "<Error><Code>NotImplemented</Code>", driveBody: goodDrive},
+		{name: "html", status: 501, body: "<html>Not Implemented</html>", driveBody: goodDrive},
+		{name: "forbidden", status: 403, body: `{"Code":"NotImplemented"}`, driveBody: goodDrive},
+		{name: "unsupported drives", status: 200, body: goodNet, driveBody: unsupportedDrive, skipDrive: true},
+		{name: "two skips", status: 501, body: `{"Code":"NotImplemented"}`, skipNet: true, driveBody: "{}" + unsupportedDrive + unsupportedDrive, skipDrive: true},
+		{name: "two skips and object failure", status: 501, body: `{"Code":"NotImplemented"}`, skipNet: true, driveBody: unsupportedDrive, skipDrive: true, objectFailure: true},
+		{name: "some drives supported", status: 200, body: goodNet, driveBody: goodDrive + unsupportedDrive, driveError: "not implemented"},
+		{name: "disk failure", status: 200, body: goodNet, driveBody: unsupportedDrive + `{"drivePerf":[{"path":"/bad","error":"input/output error"}]}`, driveError: "input/output error"},
+		{name: "unsupported with throughput", status: 200, body: goodNet, driveBody: `{"drivePerf":[{"path":"/disk","error":"not implemented","writeThroughput":42}]}`, driveError: "not implemented"},
+		{name: "node failure", status: 200, body: goodNet, driveBody: unsupportedDrive + `{"string":"not implemented"}`, driveError: "not implemented"},
+		{name: "incomplete node", status: 200, body: goodNet, driveBody: unsupportedDrive + `{"version":"v"}`, driveError: "no drive measurements"},
+		{name: "truncated stream", status: 200, body: goodNet, driveBody: unsupportedDrive + "{", driveError: "unexpected EOF"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var uploads, timings, infos atomic.Int64
@@ -311,15 +322,15 @@ func TestPerfDefaultAndSkipCLI(t *testing.T) {
 					if q := r.URL.RawQuery; q != "blocksize=4194304&filesize=1073741824" {
 						t.Errorf("drive query %s", q)
 					}
-					fmt.Fprint(w, goodDrive)
-					if tc.driveFailed {
-						fmt.Fprint(w, `{"string":"peer offline"}`)
-					}
+					fmt.Fprint(w, tc.driveBody)
 				case perfBase:
 					if q := r.URL.RawQuery; q != "autotune=true&concurrent=32&duration=10s&size=67108864" {
 						t.Errorf("object query %s", q)
 					}
 					fmt.Fprint(w, goodObject)
+					if tc.objectFailure {
+						fmt.Fprint(w, "{")
+					}
 				case perfBase + "/client/devnull":
 					uploads.Add(1)
 					if _, err := r.Cookie("fromNet"); err != nil {
@@ -345,23 +356,43 @@ func TestPerfDefaultAndSkipCLI(t *testing.T) {
 			run := runCLI(t, server.URL, nil, "support", "perf", "b4", "--json")
 			docs := perfDocuments(t, run.stdout)
 			code := 0
-			if tc.driveFailed || (tc.status != 200 && !tc.skip) {
+			if tc.driveError != "" || tc.objectFailure || (tc.status != 200 && !tc.skipNet) {
 				code = 1
 			}
-			if len(docs) != 4 || run.exitCode != code || (docs[0].Skipped != "") != tc.skip || (tc.skip && docs[0].Error != "") || docs[1].DriveResults == nil || docs[2].ObjectResults == nil || docs[3].ClientResults == nil || uploads.Load() != 1 || timings.Load() != 1 || infos.Load() != 0 {
+			if len(docs) != 4 || run.exitCode != code || (docs[0].Skipped != "") != tc.skipNet || (tc.skipNet && docs[0].Error != "") || docs[1].DriveResults == nil || docs[2].ObjectResults == nil || docs[3].ClientResults == nil || uploads.Load() != 1 || timings.Load() != 1 || infos.Load() != 0 {
 				t.Fatalf("exit=%d: %s %s", run.exitCode, run.stdout, run.stderr)
 			}
-			if tc.skip {
+			if tc.skipNet {
 				explicit := runCLI(t, server.URL, nil, "--json", "support", "perf", "net", "b4")
 				if explicit.exitCode != 1 || perfDocuments(t, explicit.stdout)[0].Skipped != "" {
 					t.Fatal(string(explicit.stdout))
 				}
 			}
-			if tc.driveFailed {
+			if (docs[1].Skipped == "drive: not implemented") != tc.skipDrive || (docs[1].Error != "") != (tc.driveError != "") || !strings.Contains(docs[1].Error, tc.driveError) {
+				t.Fatalf("drive outcome: %s", docs[1].JSON())
+			}
+			if tc.skipDrive {
+				explicit := runCLI(t, server.URL, nil, "--json", "support", "perf", "drive", "b4")
+				doc := perfDocuments(t, explicit.stdout)[0]
+				if explicit.exitCode != 1 || doc.Skipped != "" || !strings.Contains(doc.Error, "/disk: not implemented") || doc.DriveResults.Results[0].Perf[0].Error != "not implemented" {
+					t.Fatalf("explicit drive: exit=%d %s", explicit.exitCode, explicit.stdout)
+				}
+			}
+			if tc.skipDrive || tc.driveError != "" {
 				result, dir := perfTextCLI(t, server.URL, nil, "support", "perf", "b4")
 				out, info := readPerfArchive(t, onlyPerfArchive(t, dir))
-				if result.exitCode != 1 || out.Skipped == "" || !strings.Contains(out.Error, "peer offline") || !info {
-					t.Fatalf("archive: %+v", out)
+				var skipped []string
+				for _, doc := range docs {
+					if doc.Skipped != "" {
+						skipped = append(skipped, doc.Skipped)
+						if !strings.Contains(string(result.stdout), "skipped ("+doc.Skipped+")") {
+							t.Fatalf("missing text notice for %s: %s", doc.Skipped, result.stdout)
+						}
+					}
+				}
+				if result.exitCode != code || out.Skipped != strings.Join(skipped, "; ") || (out.Error != "") != (code == 1) || !strings.Contains(out.Error, tc.driveError) || !info ||
+					out.DriveResults == nil || out.ClientResults == nil || out.ObjectResults == nil || !reflect.DeepEqual(out.DriveResults, docs[1].DriveResults) {
+					t.Fatalf("archive: exit=%d, %+v", result.exitCode, out)
 				}
 			}
 		})

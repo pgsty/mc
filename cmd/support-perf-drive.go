@@ -25,16 +25,22 @@ import (
 	"github.com/minio/madmin-go/v3"
 )
 
-func (s *perfSession) drive(ctx context.Context, q url.Values, m *perfMeasurement) error {
+func (s *perfSession) drive(ctx context.Context, q url.Values, defaultRun bool, m *perfMeasurement) error {
 	resp, err := s.post(ctx, "/drive", q)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	// SILO reports dperf's unsupported-platform result on each drive in a
+	// successful HTTP stream. Decide only after every node and the final EOF.
+	onlyUnsupported := defaultRun
 	err = readPerfFrames(resp.Body, false, func(node *madmin.DriveSpeedTestResult) {
 		node.DrivePerf = slices.DeleteFunc(node.DrivePerf, func(d madmin.DrivePerf) bool { return d == (madmin.DrivePerf{}) })
-		if node.Endpoint == "" && node.Error == "" && len(node.DrivePerf) == 0 {
+		if node.Version == "" && node.Endpoint == "" && node.Error == "" && len(node.DrivePerf) == 0 {
 			return
+		}
+		if node.Error != "" || len(node.DrivePerf) == 0 {
+			onlyUnsupported = false
 		}
 		node.Endpoint = scrubSecretsFromOutput(node.Endpoint)
 		node.Error = scrubSecretsFromOutput(node.Error)
@@ -44,6 +50,9 @@ func (s *perfSession) drive(ctx context.Context, q url.Values, m *perfMeasuremen
 		m.problem(node.Endpoint, node.Error)
 		for i := range node.DrivePerf {
 			d := &node.DrivePerf[i]
+			if d.Error != "not implemented" || d.Path == "" || d.ReadThroughput != 0 || d.WriteThroughput != 0 {
+				onlyUnsupported = false
+			}
 			d.Path = scrubSecretsFromOutput(d.Path)
 			d.Error = scrubSecretsFromOutput(d.Error)
 			m.problem(d.Path, d.Error)
@@ -51,8 +60,15 @@ func (s *perfSession) drive(ctx context.Context, q url.Values, m *perfMeasuremen
 		m.result.DriveResult = append(m.result.DriveResult, *node)
 		m.snapshot()
 	})
-	if err == nil && len(m.result.DriveResult) == 0 {
+	if err != nil {
+		return err
+	}
+	if len(m.result.DriveResult) == 0 {
 		return errNoPerfSamples
 	}
-	return err
+	if onlyUnsupported {
+		m.result.Skipped = "drive: not implemented"
+		m.reasons = nil
+	}
+	return nil
 }

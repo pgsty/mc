@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The default `support perf ALIAS` suite skips the network test on a structured
+  HTTP 501 `NotImplemented` response. It also skips the drive test when the
+  complete stream reports only per-drive `not implemented` errors with zero
+  throughput, as on Darwin SILO. Explicit `net` and `drive` tests return 1
+  for those outcomes. A partial measurement or a different drive error still
+  contributes to a failed suite.
+- For scripts, `support perf --json` writes one document per test in execution
+  order and creates no ZIP. Each skipped test has a `skipped` string. The
+  drive document retains per-drive details. The text report's ZIP joins all
+  skip reasons in the same string with `; ` and preserves measurements and
+  errors from other tests. The suite exits 0 when every test succeeds or is
+  skipped, and 1 on a measurement failure.
 - Plain `rb` uses a non-recursive bucket deletion or a local directory removal.
   If another writer adds an object, or the bucket still has versions or delete
   markers, the command exits with an error and preserves the data. Scripts
