@@ -37,6 +37,9 @@
   `support perf client/` for the default suite or `support perf client client`
   for the upload test. A failed optional cluster metadata request omits
   `cluster.info` from the ZIP and leaves the benchmark results available.
+- Recursive `rm` again removes independent keys when S3 rejects a protected
+  object. Text and JSON errors identify the rejected key
+  and its version ID when present.
 - Plain `rb` uses a non-recursive bucket deletion or a local directory removal.
   If another writer adds an object, or the bucket still has versions or delete
   markers, the command exits with an error and preserves the data. Scripts

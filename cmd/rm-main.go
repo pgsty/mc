@@ -21,6 +21,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path"
@@ -172,6 +173,21 @@ type rmMessage struct {
 	VersionID    string     `json:"versionID"`
 	ModTime      *time.Time `json:"modTime"`
 	DryRun       bool       `json:"dryRun"`
+}
+
+func rmResultMessage(alias string, result RemoveResult) rmMessage {
+	var key string
+	if result.BucketName != "" && result.ObjectName != "" {
+		// Object names are opaque. Joining them as paths changes keys such as "directory/".
+		key = path.Join(alias, result.BucketName) + "/" + result.ObjectName
+	} else {
+		key = path.Join(alias, result.BucketName, result.ObjectName)
+	}
+	version := result.ObjectVersionID
+	if result.DeleteMarker {
+		version = result.DeleteMarkerVersionID
+	}
+	return rmMessage{Key: key, VersionID: version, DeleteMarker: result.DeleteMarker}
 }
 
 // Colorized message for console printing.
@@ -361,7 +377,7 @@ func removeSingle(url, versionID string, opts removeOpts) error {
 	var removeErr error
 	for result := range resultCh {
 		if result.Err != nil {
-			errorIf(result.Err.Trace(url), "Failed to remove `%s`.", url)
+			reportRmError(result.Err, url, versionID)
 			switch result.Err.ToGoError().(type) {
 			case PathInsufficientPermission:
 				removeErr = exitStatus(globalErrorExitStatus)
@@ -369,17 +385,17 @@ func removeSingle(url, versionID string, opts removeOpts) error {
 			}
 			return exitStatus(globalErrorExitStatus)
 		}
-		msg := rmMessage{
-			Key:       path.Join(targetAlias, result.BucketName, result.ObjectName),
-			VersionID: result.ObjectVersionID,
-		}
-		if result.DeleteMarker {
-			msg.DeleteMarker = true
-			msg.VersionID = result.DeleteMarkerVersionID
-		}
-		printMsg(msg)
+		printMsg(rmResultMessage(targetAlias, result))
 	}
 	return removeErr
+}
+
+func reportRmError(err *probe.Error, target, version string) {
+	if version != "" {
+		errorIf(err.Trace(target), "Failed to remove `%s` (versionId=%s).", target, version)
+	} else {
+		errorIf(err.Trace(target), "Failed to remove `%s`.", target)
+	}
 }
 
 type removeOpts struct {
@@ -418,9 +434,6 @@ func printDryRunMsg(targetAlias string, content *ClientContent, printModTime boo
 //	   * Remove objects recursively
 //	   * Remove all versions of a single object
 func listAndRemove(url string, opts removeOpts) error {
-	ctx, cancelRemove := context.WithCancel(globalContext)
-	defer cancelRemove()
-
 	targetAlias, targetURL, _ := mustExpandAlias(url)
 	clnt, pErr := newClientFromAlias(targetAlias, targetURL)
 	if pErr != nil {
@@ -438,21 +451,102 @@ func listAndRemove(url string, opts removeOpts) error {
 	}
 	atLeastOneObjectFound := false
 
-	resultCh := clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, false, contentCh)
+	ctx, cancelRemove := context.WithCancel(globalContext)
+	var resultCh <-chan RemoveResult
+	if s3, ok := clnt.(interface {
+		remove(context.Context, s3RemoveOptions, <-chan *ClientContent) <-chan RemoveResult
+	}); ok && !opts.isIncomplete {
+		resultCh = s3.remove(ctx, s3RemoveOptions{bypass: opts.isBypass, stopOnRequestError: true}, contentCh)
+	} else {
+		resultCh = clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, false, contentCh)
+	}
+	listCh := clnt.List(ctx, listOpts)
 
 	var removeErr error
+	report := func(result RemoveResult, afterAbort bool) bool {
+		if result.Err != nil {
+			removeErr = exitStatus(globalErrorExitStatus)
+			target, version := url, ""
+			item := result.isObjectRejection()
+			if cause, ok := result.Err.ToGoError().(PathInsufficientPermission); ok {
+				target, item = cause.Path, true
+			} else if item || result.singleDelete {
+				target = targetAlias + "/" + result.BucketName + "/" + result.ObjectName
+				version = result.ObjectVersionID
+			}
+			if !item {
+				cancelRemove()
+			}
+			if item || !afterAbort {
+				reportRmError(result.Err, target, version)
+			}
+			return item
+		}
+		printMsg(rmResultMessage(targetAlias, result))
+		return true
+	}
+	// Cancel before closing the input: closing it alone would submit a partial
+	// delete batch. Report confirmed object outcomes while draining, even if
+	// a later listing page failed. A request failure needs only one diagnostic.
+	defer func() {
+		cancelRemove()
+		if contentCh != nil {
+			close(contentCh)
+		}
+		for result := range resultCh {
+			report(result, true)
+		}
+		// Some list producers can already be waiting on an unbuffered send.
+		for range listCh {
+		}
+	}()
+	receive := func(result RemoveResult, open bool) bool {
+		if !open {
+			errorIf(probe.NewError(io.ErrUnexpectedEOF), "Removal stream closed while queuing `%s`.", url)
+			return false
+		}
+		return report(result, false)
+	}
+	send := func(content *ClientContent) bool {
+		for {
+			select {
+			case contentCh <- content:
+				return true
+			case result, ok := <-resultCh:
+				if !receive(result, ok) {
+					return false
+				}
+			}
+		}
+	}
 	var lastPath string
 	var perObjectVersions []*ClientContent
-	for content := range clnt.List(ctx, listOpts) {
+listing:
+	for {
+		var content *ClientContent
+		select {
+		case entry, ok := <-listCh:
+			if !ok {
+				break listing
+			}
+			content = entry
+		case result, ok := <-resultCh:
+			if !receive(result, ok) {
+				return exitStatus(globalErrorExitStatus)
+			}
+			continue
+		}
 		if content.Err != nil {
+			_, denied := content.Err.ToGoError().(PathInsufficientPermission)
+			if !denied {
+				cancelRemove()
+			}
 			errorIf(content.Err.Trace(url), "Failed to remove `%s` recursively.", url)
-			switch content.Err.ToGoError().(type) {
-			case PathInsufficientPermission:
-				removeErr = exitStatus(globalErrorExitStatus)
+			removeErr = exitStatus(globalErrorExitStatus)
+			if denied {
 				continue
 			}
-			close(contentCh)
-			return exitStatus(globalErrorExitStatus)
+			return removeErr
 		}
 
 		urlString := content.URL.Path
@@ -497,34 +591,8 @@ func listAndRemove(url string, opts removeOpts) error {
 						continue
 					}
 
-					sent := false
-					for !sent {
-						select {
-						case contentCh <- content:
-							sent = true
-						case result := <-resultCh:
-							path := path.Join(targetAlias, result.BucketName, result.ObjectName)
-							if result.Err != nil {
-								errorIf(result.Err.Trace(path),
-									"Failed to remove `%s`.", path)
-								switch result.Err.ToGoError().(type) {
-								case PathInsufficientPermission:
-									removeErr = exitStatus(globalErrorExitStatus)
-									continue
-								}
-								close(contentCh)
-								return exitStatus(globalErrorExitStatus)
-							}
-							msg := rmMessage{
-								Key:       path,
-								VersionID: result.ObjectVersionID,
-							}
-							if result.DeleteMarker {
-								msg.DeleteMarker = true
-								msg.VersionID = result.DeleteMarkerVersionID
-							}
-							printMsg(msg)
-						}
+					if !send(content) {
+						return exitStatus(globalErrorExitStatus)
 					}
 				}
 				perObjectVersions = []*ClientContent{}
@@ -554,43 +622,10 @@ func listAndRemove(url string, opts removeOpts) error {
 			continue
 		}
 
-		if !opts.isFake {
-			sent := false
-			for !sent {
-				select {
-				case contentCh <- content:
-					sent = true
-				case result := <-resultCh:
-					path := path.Join(targetAlias, result.BucketName, result.ObjectName)
-					if result.Err != nil {
-						errorIf(result.Err.Trace(path),
-							"Failed to remove `%s`.", path)
-						switch e := result.Err.ToGoError().(type) {
-						case PathInsufficientPermission:
-							removeErr = exitStatus(globalErrorExitStatus)
-							continue
-						case minio.ErrorResponse:
-							if strings.Contains(e.Message, "Object is WORM protected and cannot be overwritten") {
-								removeErr = exitStatus(globalErrorExitStatus)
-								continue
-							}
-						}
-						close(contentCh)
-						return exitStatus(globalErrorExitStatus)
-					}
-					msg := rmMessage{
-						Key:       path,
-						VersionID: result.ObjectVersionID,
-					}
-					if result.DeleteMarker {
-						msg.DeleteMarker = true
-						msg.VersionID = result.DeleteMarkerVersionID
-					}
-					printMsg(msg)
-				}
-			}
-		} else {
+		if opts.isFake {
 			printDryRunMsg(targetAlias, content, opts.withVersions)
+		} else if !send(content) {
+			return exitStatus(globalErrorExitStatus)
 		}
 	}
 
@@ -619,62 +654,21 @@ func listAndRemove(url string, opts removeOpts) error {
 				continue
 			}
 
-			sent := false
-			for !sent {
-				select {
-				case contentCh <- content:
-					sent = true
-				case result := <-resultCh:
-					path := path.Join(targetAlias, result.BucketName, result.ObjectName)
-					if result.Err != nil {
-						errorIf(result.Err.Trace(path),
-							"Failed to remove `%s`.", path)
-						switch result.Err.ToGoError().(type) {
-						case PathInsufficientPermission:
-							removeErr = exitStatus(globalErrorExitStatus)
-							continue
-						}
-						close(contentCh)
-						return exitStatus(globalErrorExitStatus)
-					}
-					msg := rmMessage{
-						Key:       path,
-						VersionID: result.ObjectVersionID,
-					}
-					if result.DeleteMarker {
-						msg.DeleteMarker = true
-						msg.VersionID = result.DeleteMarkerVersionID
-					}
-					printMsg(msg)
-				}
+			if !send(content) {
+				return exitStatus(globalErrorExitStatus)
 			}
 		}
 	}
 
 	close(contentCh)
+	contentCh = nil
 	if opts.isFake {
 		return removeErr
 	}
 	for result := range resultCh {
-		path := path.Join(targetAlias, result.BucketName, result.ObjectName)
-		if result.Err != nil {
-			errorIf(result.Err.Trace(path), "Failed to remove `%s` recursively.", path)
-			switch result.Err.ToGoError().(type) {
-			case PathInsufficientPermission:
-				removeErr = exitStatus(globalErrorExitStatus)
-				continue
-			}
+		if !report(result, false) {
 			return exitStatus(globalErrorExitStatus)
 		}
-		msg := rmMessage{
-			Key:       path,
-			VersionID: result.ObjectVersionID,
-		}
-		if result.DeleteMarker {
-			msg.DeleteMarker = true
-			msg.VersionID = result.DeleteMarkerVersionID
-		}
-		printMsg(msg)
 	}
 
 	if !atLeastOneObjectFound {
