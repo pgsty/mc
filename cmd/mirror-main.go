@@ -849,7 +849,10 @@ func (mj *mirrorJob) currentSourceObject(ctx context.Context, alias string, url 
 	// An object HEAD with an empty key cannot establish its absence.
 	if mj.sourceRoot.Path == "/" && bucket != "" && object == "" {
 		exists, e := source.api.BucketExists(ctx, bucket)
-		return e == nil && !exists, probe.NewError(e)
+		if e != nil || !exists {
+			return nil, probe.NewError(e)
+		}
+		return &ClientContent{URL: url, Type: os.ModeDir}, nil
 	}
 	sse := getSSE(alias+url.Path, mj.opts.encKeyDB[alias])
 	current, err := source.getObjectStat(ctx, bucket, object, minio.StatObjectOptions{ServerSideEncryption: sse})
