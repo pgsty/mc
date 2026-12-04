@@ -198,7 +198,8 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		// Only --exclude-bucket filters that directory itself.
 		localBucketDir := opts.localBucketNames != nil && targetRoot.Type == fileSystem && diffMsg.secondContent != nil &&
 			diffMsg.secondContent.Type.IsDir() && !strings.Contains(strings.TrimSuffix(filepath.ToSlash(tgtSuffix), "/"), "/")
-		if diffMsg.secondContent != nil && !localBucketDir && matchExcludeOptions(opts.excludeOptions, tgtSuffix, targetRoot.Type) {
+		if diffMsg.secondContent != nil && !localBucketDir && (matchExcludeOptions(opts.excludeOptions, tgtSuffix, targetRoot.Type) ||
+			(len(opts.normNames) != 0 && matchExcludeOptions(opts.excludeOptions, opts.normNames.physicalKey(targetRoot.Path, mirrorKey(targetRoot, tgtSuffix)), targetRoot.Type))) {
 			continue
 		}
 		// A one-sided difference can also mean that the opposite filesystem
@@ -281,6 +282,7 @@ type mirrorOptions struct {
 	includeEmptyDirs                                      bool
 	scan                                                  *mirrorScan
 	names                                                 *mirrorNames
+	normNames                                             mirrorNormNames
 	localBucketNames                                      set.StringSet
 	failedBuckets                                         set.StringSet
 	isFake, isOverwrite, activeActive                     bool

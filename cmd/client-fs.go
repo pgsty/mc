@@ -27,6 +27,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ import (
 
 	"github.com/pkg/xattr"
 	"github.com/rjeczalik/notify"
+	"golang.org/x/text/unicode/norm"
 
 	xfilepath "github.com/minio/filepath"
 	"github.com/minio/mc/pkg/disk"
@@ -133,7 +135,7 @@ func matchesIgnoredName(name string, fold bool) bool {
 type mirrorScan struct {
 	mu                sync.RWMutex
 	entries           map[string][]mirrorScanEntry
-	incompleteParents set.StringSet
+	incompleteParents map[string][]string
 	errs              []*probe.Error
 }
 
@@ -146,7 +148,7 @@ func (s *mirrorScan) record(name string, info os.FileInfo) {
 	if s == nil {
 		return
 	}
-	key := strings.ToLower(name)
+	key := mirrorFoldName(name)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.entries == nil {
@@ -154,13 +156,50 @@ func (s *mirrorScan) record(name string, info os.FileInfo) {
 	}
 	s.entries[key] = append(s.entries[key], mirrorScanEntry{name, info})
 	if s.incompleteParents == nil {
-		s.incompleteParents = set.NewStringSet()
+		s.incompleteParents = make(map[string][]string)
 	}
 	// A directory marker may predate an omitted descendant. Do not delete
 	// that marker solely because no visible file was emitted for its parent.
-	for parent := filepath.Dir(name); !s.incompleteParents.Contains(parent); parent = filepath.Dir(parent) {
-		s.incompleteParents.Add(parent)
+	for parent := filepath.Dir(name); ; parent = filepath.Dir(parent) {
+		k := mirrorFoldName(parent)
+		if slices.Contains(s.incompleteParents[k], parent) {
+			break
+		}
+		s.incompleteParents[k] = append(s.incompleteParents[k], parent)
 	}
+}
+
+func (s *mirrorScan) incompleteParent(name string) (bool, error) {
+	s.mu.RLock()
+	var parents []string
+	if len(s.incompleteParents) > 0 {
+		parents = s.incompleteParents[mirrorFoldName(name)]
+	}
+	s.mu.RUnlock()
+	if len(parents) == 0 {
+		return false, nil
+	}
+	if slices.Contains(parents, name) {
+		return true, nil
+	}
+	// An alternate spelling protects only the same physical directory.
+	info, err := os.Lstat(name)
+	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, parent := range parents {
+		other, err := os.Lstat(parent)
+		if err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			return false, err
+		}
+		if err == nil && os.SameFile(info, other) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Consult only local entries whose names the filesystem walker could omit.
@@ -174,17 +213,19 @@ func (s *mirrorScan) hides(root ClientURL, suffix string) (bool, error) {
 		return false, fmt.Errorf("invalid local mirror path %q", suffix)
 	}
 	if s != nil {
-		s.mu.RLock()
-		incomplete := s.incompleteParents.Contains(filepath.Join(root.Path, suffix))
-		s.mu.RUnlock()
-		if incomplete {
-			return true, nil
+		if incomplete, err := s.incompleteParent(filepath.Join(root.Path, suffix)); incomplete || err != nil {
+			return incomplete, err
 		}
 	}
 	parts := strings.Split(filepath.ToSlash(suffix), "/")
 	name := filepath.Clean(root.Path)
 	for _, component := range parts {
 		name = filepath.Join(name, component)
+		if strings.HasPrefix(component, ".mcli-replace-") {
+			if stage, err := inspectMirrorStage(name); stage || err != nil {
+				return stage, err
+			}
+		}
 		hidden, err := s.hiddenEntry(name, matchesIgnoredName(component, true))
 		if hidden || err != nil {
 			return hidden, err
@@ -197,7 +238,9 @@ func (s *mirrorScan) hiddenEntry(name string, ignoredName bool) (bool, error) {
 	var known []mirrorScanEntry
 	if s != nil {
 		s.mu.RLock()
-		known = s.entries[strings.ToLower(name)]
+		if len(s.entries) != 0 {
+			known = s.entries[mirrorFoldName(name)]
+		}
 		s.mu.RUnlock()
 	}
 	if len(known) == 0 && !ignoredName {
@@ -1271,6 +1314,43 @@ func useBucketNames(dir string, entries []os.FileInfo, buckets set.StringSet) er
 	return nil
 }
 
+type mirrorNamedInfo struct {
+	os.FileInfo
+	listedName string
+}
+
+func (i mirrorNamedInfo) Name() string { return i.listedName }
+
+func (names mirrorNormNames) align(dir string, entries []os.FileInfo) {
+	if len(names) == 0 {
+		return
+	}
+	choices := names[norm.NFC.String(filepath.Clean(dir))]
+	if len(choices) == 0 {
+		return
+	}
+	// Recheck the directory in case entries changed between the two listings.
+	exact := set.NewStringSet()
+	for _, e := range entries {
+		exact.Add(e.Name())
+	}
+	changed := false
+	for i, e := range entries {
+		choice, ok := choices[norm.NFC.String(e.Name())]
+		if !ok || e.Name() != choice.local || exact.Contains(choice.source) {
+			continue
+		}
+		alt, err := os.Lstat(filepath.Join(dir, choice.source))
+		if err == nil && os.SameFile(e, alt) {
+			entries[i] = mirrorNamedInfo{e, choice.source}
+			changed = true
+		}
+	}
+	if changed {
+		sort.Sort(byDirName(entries))
+	}
+}
+
 // listMirrorDir emits regular files and empty leaf directories in object-key order.
 // The root maps to the destination itself and has no marker of its own.
 func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info os.FileInfo, out chan<- *ClientContent, opts ListOptions) *probe.Error {
@@ -1296,6 +1376,17 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 		}
 		return f.toClientError(err, dir)
 	}
+	if info != nil {
+		stage, err := inspectMirrorStage(dir)
+		if err != nil {
+			return probe.NewError(err)
+		}
+		if stage {
+			opts.mirrorScan.record(dir, info)
+			return nil
+		}
+	}
+	opts.mirrorNormNames.align(dir, entries)
 	if info == nil && len(opts.localBucketNames) > 0 {
 		if err := useBucketNames(dir, entries, opts.localBucketNames); err != nil {
 			return f.toClientError(err, dir)

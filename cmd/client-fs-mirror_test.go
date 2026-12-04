@@ -647,6 +647,10 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 					_, _ = io.WriteString(w, "<ListAllMyBucketsResult><Buckets><Bucket><Name>backup</Name></Bucket></Buckets></ListAllMyBucketsResult>")
 				case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
 					versionLists.Add(1)
+					if tc.denied && r.URL.Query().Get("key-marker") == "" {
+						_, _ = io.WriteString(w, "<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>mid</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker><Version><Key>early</Key><VersionId>v1</VersionId></Version></ListVersionsResult>")
+						return
+					}
 					if tc.denied {
 						w.WriteHeader(http.StatusForbidden)
 						_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>version listing denied</Message></Error>")
@@ -667,15 +671,15 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 						} `xml:"Object"`
 					}
 					if err := xml.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Objects) != 1 ||
-						request.Objects[0].Key != "archive/lost+found/ordinary" || request.Objects[0].VersionID != "stale" {
+						request.Objects[0].Key != "archive/lost+found/ordinary" || request.Objects[0].VersionID != "" {
 						t.Errorf("unexpected version deletion: %+v, %v", request.Objects, err)
 						w.WriteHeader(http.StatusBadRequest)
 						return
 					}
 					removed.Store(true)
-					_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>archive/lost+found/ordinary</Key><VersionId>stale</VersionId></Deleted></DeleteResult>`)
+					_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>archive/lost+found/ordinary</Key></Deleted></DeleteResult>`)
 				case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
-					_, _ = io.WriteString(w, "<ListBucketResult/>")
+					_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>archive/lost+found/ordinary</Key><Size>3</Size></Contents></ListBucketResult>")
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					http.Error(w, "unexpected request", http.StatusBadRequest)
@@ -683,7 +687,7 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 			}))
 			defer server.Close()
 			result := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--exclude", "*/keep.txt", "--exclude", "*.bak", t.TempDir(), "b4")
-			if (result.exitCode != 0) != tc.denied || versionLists.Load() == 0 || removed.Load() == tc.denied {
+			if (result.exitCode != 0) != tc.denied || versionLists.Load() == 0 || (tc.denied && versionLists.Load() < 2) || removed.Load() == tc.denied {
 				t.Fatalf("version listing: exit=%d requests=%d removed=%t stdout=%s", result.exitCode, versionLists.Load(), removed.Load(), result.stdout)
 			}
 		})

@@ -113,6 +113,7 @@ type ListOptions struct {
 	skipMirrorBucket  func(string) bool
 	allowMissingRoot  bool
 	localBucketNames  set.StringSet
+	mirrorNormNames   mirrorNormNames
 	mirrorScan        *mirrorScan
 }
 

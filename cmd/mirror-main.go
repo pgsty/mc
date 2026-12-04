@@ -76,7 +76,7 @@ var (
 		},
 		cli.BoolFlag{
 			Name:  "remove",
-			Usage: "remove extraneous object(s) on target",
+			Usage: "remove extraneous object(s) on target (large plans need writable temporary storage)",
 		},
 		cli.StringFlag{
 			Name:  "region",
@@ -176,8 +176,14 @@ FLAGS:
   {{end}}
 
 ENVIRONMENT VARIABLES:
+  TMPDIR: temporary directory for large --remove plans on Unix. Use a writable volume in read-only containers.
   MC_ENC_KMS: KMS encryption key in the form of (alias/prefix=key).
   MC_ENC_S3: S3 encryption key in the form of (alias/prefix=key).
+
+NOTES:
+  A local lost+found directory that cannot be read is skipped. This also protects a destination
+  lost+found and skips source objects that would be copied into it.
+  A dry run does not create probe files. Two new names may still collide on the destination volume.
 
 EXAMPLES:
   01. Mirror a bucket recursively from Silo/MinIO cloud storage to a bucket on Amazon S3 cloud storage.
@@ -351,6 +357,62 @@ func (mj *mirrorJob) doCreateBucket(ctx context.Context, sURLs URLs) URLs {
 	}
 
 	return sURLs.WithError(nil)
+}
+
+// An excluded version (including a delete marker) keeps its bucket. Leave
+// that bucket to the ordinary object pass, which removes current keys without
+// targeting version IDs. A late listing error cannot authorize a partial purge.
+func removeMirrorBucket(ctx context.Context, url string, excludes []string) *probe.Error {
+	client, err := newClient(url)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var versions mirrorQueue
+	defer versions.close()
+	opts := ListOptions{Recursive: true, WithOlderVersions: true, WithDeleteMarkers: true, ShowDir: DirLast}
+	for content := range client.List(ctx, opts) {
+		if content.Err != nil {
+			return content.Err
+		}
+		if matchExcludeOptions(excludes, strings.TrimPrefix(content.URL.Path, "/"), objectStorage) {
+			return nil
+		}
+		item := &ClientContent{URL: content.URL, VersionID: content.VersionID}
+		if err := versions.add(URLs{TargetContent: item}); err != nil {
+			return probe.NewError(err)
+		}
+	}
+	if err := versions.flush(); err != nil {
+		return probe.NewError(err)
+	}
+	items := make(chan *ClientContent)
+	replayed := make(chan error, 1)
+	go func() {
+		defer close(items)
+		replayed <- versions.replay(ctx, func(u URLs) {
+			select {
+			case items <- u.TargetContent:
+			case <-ctx.Done():
+			}
+		})
+	}()
+	var removeErr *probe.Error
+	for result := range client.Remove(ctx, false, false, false, false, items) {
+		if result.Err != nil && removeErr == nil {
+			removeErr = result.Err
+			cancel()
+		}
+	}
+	replayErr := <-replayed
+	if removeErr != nil {
+		return removeErr
+	}
+	if replayErr != nil {
+		return probe.NewError(replayErr)
+	}
+	return client.RemoveBucket(ctx, false)
 }
 
 func (mj *mirrorJob) doDeleteBucket(ctx context.Context, sURLs URLs) URLs {
@@ -683,6 +745,10 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			return
 		}
 	}
+	var watchNorm mirrorNormNames
+	if mj.watchNames != nil {
+		watchNorm = mj.watchNames.remap
+	}
 	queue := mj.parallel.queueTask
 	if targetRoot.Type == fileSystem && mj.opts.isRemove {
 		// Two event keys can resolve to one local entry. Check each spelling
@@ -764,6 +830,10 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		deleteEvent := event.Type == notification.ObjectRemovedDelete ||
 			event.Type == notification.ObjectRemovedDeleteMarkerCreated ||
 			event.Type == notification.ILMDelMarkerExpirationDelete
+		if len(watchNorm) > 0 &&
+			matchExcludeOptions(mj.opts.excludeOptions, watchNorm.physicalKey(targetRoot.Path, objectKey), fileSystem) {
+			continue
+		}
 		if (deleteEvent || event.Type == notification.BucketRemovedAll) && mj.watchNames.keepsTarget(objectKey) {
 			continue
 		}
@@ -775,7 +845,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			if err := mj.watchNames.conflict(key); err != nil {
 				return probe.NewError(err)
 			}
-			return probe.NewError(checkMirrorEventName(targetRoot.Path, key, mj.opts.localBucketNames))
+			return probe.NewError(checkMirrorEventName(targetRoot.Path, key, mj.opts.localBucketNames, watchNorm))
 		}
 		tgtSSE := getSSE(targetPath, mj.opts.encKeyDB[targetAlias])
 
@@ -1032,25 +1102,38 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 // Fetch urls that need to be mirrored
 func (mj *mirrorJob) startMirror(ctx context.Context) {
 	opts := mj.opts
-	if mj.sourceRoot.Type == fileSystem || mj.targetRoot.Type == fileSystem {
-		opts.scan = &mirrorScan{}
-	}
-	deferDeletes := opts.isRemove && opts.scan != nil
-	if deferDeletes && mj.targetRoot.Type == fileSystem {
-		opts.names = &mirrorNames{root: filepath.Clean(mj.targetRoot.Path), dryRun: opts.isFake, blocked: make(map[string]error), fileDirs: set.NewStringSet(), keepTargets: set.NewStringSet()}
-	}
-
 	if mj.watchReady != nil {
 		defer func() {
 			// Subscription starts before listing. Let events use the completed
 			// spelling inventory and apply them after queued initial changes.
 			mj.parallel.barrierSync.Lock()
 			defer mj.parallel.barrierSync.Unlock()
-			mj.watchNames = &mirrorNames{blocked: opts.names.blocked, keepTargets: opts.names.keepTargets}
+			mj.watchNames = &mirrorNames{blocked: opts.names.blocked, keepTargets: opts.names.keepTargets, remap: opts.normNames}
 			close(mj.watchReady)
 		}()
 	}
 
+	if mj.sourceRoot.Type == fileSystem || mj.targetRoot.Type == fileSystem {
+		opts.scan = &mirrorScan{}
+	}
+	deferDeletes := opts.isRemove && opts.scan != nil
+	for {
+		if deferDeletes && mj.targetRoot.Type == fileSystem {
+			opts.names = &mirrorNames{
+				root: filepath.Clean(mj.targetRoot.Path), dryRun: opts.isFake,
+				blocked: make(map[string]error), fileDirs: set.NewStringSet(), keepTargets: set.NewStringSet(),
+				discoverNorm: opts.normNames == nil, aligned: opts.normNames,
+			}
+		}
+
+		if !mj.runMirrorPass(ctx, opts, deferDeletes) {
+			return
+		}
+		opts.normNames = opts.names.remap
+	}
+}
+
+func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, deferDeletes bool) bool {
 	var copies, deletes mirrorQueue
 	defer copies.close()
 	defer deletes.close()
@@ -1098,6 +1181,19 @@ func (mj *mirrorJob) startMirror(ctx context.Context) {
 		}
 	}
 	flushDirs("")
+	if planErr == nil {
+		// Detect a full temporary volume before publishing copies or removals.
+		planErr = errors.Join(copies.flush(), deletes.flush())
+	}
+	if !incomplete && planErr == nil && ctx.Err() == nil && opts.names != nil && len(opts.names.normRoots) != 0 {
+		opts.names.dirs = nil
+		planErr = copies.replay(ctx, func(u URLs) {
+			opts.names.collectNormalization(mirrorRelative(mj.sourceRoot, u.SourceContent.URL))
+		})
+		if planErr == nil && len(opts.names.remap) != 0 {
+			return true
+		}
+	}
 	if !incomplete && planErr == nil && ctx.Err() == nil {
 		if opts.names != nil && opts.isOverwrite && len(opts.names.fileDirs) > 0 {
 			opts.names.protectReplacements(mj.sourceRoot, opts.scan)
@@ -1133,6 +1229,7 @@ func (mj *mirrorJob) startMirror(ctx context.Context) {
 			mj.statusCh <- URLs{Error: err}
 		}
 	}
+	return false
 }
 
 // when using a struct for copying, we could save a lot of passing of variables
@@ -1388,10 +1485,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 				if isFake {
 					continue
 				}
-				keep := func(key string) bool {
-					return matchExcludeOptions(mopts.excludeOptions, key, objectStorage)
-				}
-				if err := deleteBucket(ctx, path.Join(dstURL, bucket), false, keep); err != nil {
+				if err := removeMirrorBucket(ctx, path.Join(dstURL, bucket), mopts.excludeOptions); err != nil {
 					errorIf(err, "Unable to remove bucket `%s`.", bucket)
 					mj.opts.failedBuckets.Add(bucket)
 				}
@@ -1499,7 +1593,21 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 }
 
 // Main entry point for mirror command.
-func mainMirror(cliCtx *cli.Context) error {
+func mainMirror(cliCtx *cli.Context) (result error) {
+	done := make(chan struct{})
+	mirrorSignal.Lock()
+	mirrorSignal.done = done
+	mirrorSignal.Unlock()
+	defer func() {
+		mirrorSignal.Lock()
+		defer mirrorSignal.Unlock()
+		if mirrorSignal.code != 0 {
+			result = exitStatus(mirrorSignal.code)
+		}
+		mirrorSignal.done = nil
+		close(done)
+	}()
+
 	// Additional command specific theme customization.
 	console.SetColor("Mirror", color.New(color.FgGreen, color.Bold))
 
@@ -1530,7 +1638,10 @@ func mainMirror(cliCtx *cli.Context) error {
 			errorDetected := runMirror(ctx, srcURL, tgtURL, cliCtx, encKeyDB)
 			if cliCtx.Bool("watch") || cliCtx.Bool("multi-master") || cliCtx.Bool("active-active") {
 				mirrorRestarts.Inc()
-				time.Sleep(time.Duration(r.Float64() * float64(2*time.Second)))
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Duration(r.Float64() * float64(2*time.Second))):
+				}
 				continue
 			}
 			if errorDetected {

@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/gob"
 	"errors"
@@ -37,29 +38,44 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// A remove pass can discover an omitted subtree, a conflicting local spelling
-// or a listing error on its last page. Store pending changes outside the tree
-// so object count does not determine the amount of RAM needed for the pass.
+// The last page can still invalidate a removal. Hold small encoded plans in
+// memory and spill larger plans to a private temporary file.
+const mirrorQueueMemory = 256 << 10
+
 type mirrorQueue struct {
-	file *os.File
-	buf  *bufio.Writer
-	enc  *gob.Encoder
-	path string
+	small bytes.Buffer
+	file  *os.File
+	buf   *bufio.Writer
+	enc   *gob.Encoder
+	path  string
 }
 
-func (q *mirrorQueue) add(u URLs) error {
+func (q *mirrorQueue) Write(data []byte) (int, error) {
 	if q.file == nil {
+		if len(data) <= mirrorQueueMemory-q.small.Len() {
+			return q.small.Write(data)
+		}
 		f, err := os.CreateTemp("", "mcli-mirror-*")
 		if err != nil {
-			return err
+			return 0, fmt.Errorf("cannot spill mirror plan to %s: %w", os.TempDir(), err)
 		}
 		q.file = f
-		// On POSIX an unlinked, open file also disappears on SIGINT.
+		// An unlinked, open file also disappears on process exit on POSIX.
 		if err := os.Remove(f.Name()); err != nil {
 			q.path = f.Name()
 		}
 		q.buf = bufio.NewWriter(f)
-		q.enc = gob.NewEncoder(q.buf)
+		if _, err := q.small.WriteTo(q.buf); err != nil {
+			return 0, err
+		}
+		q.small = bytes.Buffer{}
+	}
+	return q.buf.Write(data)
+}
+
+func (q *mirrorQueue) add(u URLs) error {
+	if q.enc == nil {
+		q.enc = gob.NewEncoder(q)
 	}
 	return q.enc.Encode(u)
 }
@@ -73,17 +89,22 @@ func (q *mirrorQueue) close() {
 	}
 }
 
+func (q *mirrorQueue) flush() error {
+	if q.buf != nil {
+		return q.buf.Flush()
+	}
+	return nil
+}
+
 func (q *mirrorQueue) replay(ctx context.Context, visit func(URLs)) error {
-	if q.file == nil {
-		return nil
+	var reader io.Reader = bytes.NewReader(q.small.Bytes())
+	if q.file != nil {
+		if _, err := q.file.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		reader = bufio.NewReader(q.file)
 	}
-	if err := q.buf.Flush(); err != nil {
-		return err
-	}
-	if _, err := q.file.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	dec := gob.NewDecoder(bufio.NewReader(q.file))
+	dec := gob.NewDecoder(reader)
 	for ctx.Err() == nil {
 		var u URLs
 		if err := dec.Decode(&u); err != nil {
@@ -107,11 +128,18 @@ type mirrorNames struct {
 	blocked     map[string]error
 	fileDirs    set.StringSet
 	keepTargets set.StringSet
+	// Collect only normalization aliases that actually exist on the destination.
+	normRoots    set.StringSet
+	remap        mirrorNormNames
+	mixed        set.StringSet
+	discoverNorm bool
+	aligned      mirrorNormNames
 }
 
 type mirrorNameDir struct {
-	path  string
-	names map[string][]mirrorSpelling
+	path      string
+	names     map[string][]mirrorSpelling
+	localNorm map[string]string
 }
 
 type mirrorSpelling struct {
@@ -147,10 +175,10 @@ func (n *mirrorNames) observe(key string, side mirrorNameSide, dir bool) {
 	parts := strings.Split(key, "/")
 	for i, name := range parts {
 		if i == len(n.dirs) || n.dirs[i].path != parent {
-			n.dirs = append(n.dirs[:i], mirrorNameDir{parent, make(map[string][]mirrorSpelling)})
+			n.dirs = append(n.dirs[:i], mirrorNameDir{path: parent, names: make(map[string][]mirrorSpelling)})
 		}
 		seen := n.dirs[i].names
-		folded := cases.Fold().String(norm.NFC.String(name))
+		folded := mirrorFoldName(name)
 		idx := slices.IndexFunc(seen[folded], func(s mirrorSpelling) bool { return s.name == name })
 		if idx < 0 {
 			idx = len(seen[folded])
@@ -159,6 +187,14 @@ func (n *mirrorNames) observe(key string, side mirrorNameSide, dir bool) {
 		st := &seen[folded][idx]
 		before := *st
 		isDir := dir || i < len(parts)-1
+		if len(n.aligned) != 0 && side != targetName {
+			choice := n.aligned[norm.NFC.String(parent)][norm.NFC.String(name)]
+			if choice.source != "" && choice.source != name {
+				err := fmt.Errorf("source names %+q and %+q now resolve to the same local entry", choice.source, name)
+				n.blocked[strings.Join(parts[:i+1], "/")] = err
+				n.blocked[strings.Join(append(slices.Clone(parts[:i]), choice.source), "/")] = err
+			}
+		}
 		switch side {
 		case excludedSourceName:
 			st.excluded = true
@@ -193,10 +229,120 @@ func (n *mirrorNames) observe(key string, side mirrorNameSide, dir bool) {
 	}
 }
 
+func mirrorFoldName(name string) string {
+	return cases.Fold().String(norm.NFC.String(name))
+}
+
+// Index only components whose source spelling addresses a differently named
+// entry on this volume. The second comparison lists these local entries in
+// source byte order, including interleaved keys and descendants.
+type (
+	mirrorNormName  struct{ local, source string }
+	mirrorNormNames map[string]map[string]mirrorNormName
+)
+
+// A raw ordered merge queues every selected child under a mismatched prefix.
+// Resolve just those prefixes in the completed plan. Ordinary mirrors never
+// need this extra directory lookup or a second listing.
+func (n *mirrorNames) collectNormalization(key string) {
+	key = strings.TrimSuffix(key, "/")
+	if !validMirrorLocalKey(key) {
+		return
+	}
+	parent := filepath.Clean(n.root)
+	within := false
+	for i, name := range strings.Split(key, "/") {
+		child := filepath.Join(parent, name)
+		if n.mixed.Contains(norm.NFC.String(child)) {
+			return
+		}
+		within = within || n.normRoots.Contains(child)
+		if i == len(n.dirs) || n.dirs[i].path != parent {
+			n.dirs = append(n.dirs[:i], mirrorNameDir{path: parent})
+		}
+		if within {
+			n.noteNormalization(&n.dirs[i], name)
+		}
+		parent = child
+	}
+}
+
+func (n *mirrorNames) noteNormalization(d *mirrorNameDir, name string) {
+	if d.localNorm == nil {
+		d.localNorm = make(map[string]string)
+		entries, err := os.ReadDir(d.path)
+		if err != nil {
+			return
+		} // the raw comparison will retain its conflict
+		for _, entry := range entries {
+			form := norm.NFC.String(entry.Name())
+			if _, exists := d.localNorm[form]; exists {
+				d.localNorm[form] = "" // distinct entries, including hard links
+			} else {
+				d.localNorm[form] = entry.Name()
+			}
+		}
+	}
+	form := norm.NFC.String(name)
+	local := d.localNorm[form]
+	if local == "" || local == name {
+		return
+	}
+	parent := norm.NFC.String(d.path)
+	if n.remap[parent][form].source == name {
+		return
+	}
+	one, err := os.Lstat(filepath.Join(d.path, name))
+	if err != nil {
+		return
+	}
+	two, err := os.Lstat(filepath.Join(d.path, local))
+	if err != nil || !os.SameFile(one, two) {
+		return
+	}
+	if n.remap == nil {
+		n.remap = make(mirrorNormNames)
+	}
+	if n.remap[parent] == nil {
+		n.remap[parent] = make(map[string]mirrorNormName)
+	}
+	n.remap[parent][form] = mirrorNormName{local: local, source: name}
+}
+
+// Both names were present in the source. Keep the raw-spelling conflict and
+// exclusion rules even when only one of the source keys was selected.
+func (n *mirrorNames) mixedNormalization(parent, form string) {
+	if n.mixed == nil {
+		n.mixed = set.NewStringSet()
+	}
+	parent = norm.NFC.String(parent)
+	n.mixed.Add(filepath.Join(parent, form))
+}
+
+func (names mirrorNormNames) physicalKey(root, key string) string {
+	if len(names) == 0 || key == "" {
+		return key
+	}
+	parts := strings.Split(key, "/")
+	dir := filepath.Clean(root)
+	for i, name := range parts {
+		entry, ok := names[norm.NFC.String(dir)][norm.NFC.String(name)]
+		if ok && name == entry.source {
+			parts[i] = entry.local
+		}
+		dir = filepath.Join(dir, name)
+	}
+	return strings.Join(parts, "/")
+}
+
 // Selected sources and actual targets must have distinct spellings. An
 // excluded source can protect an existing target from deletion through an
 // alias. A selected source with the target's exact spelling may still copy.
 func (n *mirrorNames) compareSpellings(parent string, a, b mirrorSpelling) {
+	if n.discoverNorm && (a.excluded || a.sourceDir || a.sourceFile) && (b.excluded || b.sourceDir || b.sourceFile) &&
+		norm.NFC.String(a.name) == norm.NFC.String(b.name) {
+		n.mixedNormalization(parent, norm.NFC.String(a.name))
+	}
 	collision := a.occupiesName() && b.occupiesName()
 	protectTarget := a.target && b.excluded || b.target && a.excluded
 	if !collision && !protectTarget {
@@ -216,8 +362,19 @@ func (n *mirrorNames) compareSpellings(parent string, a, b mirrorSpelling) {
 		}
 		return
 	}
+	if n.discoverNorm && err == nil && norm.NFC.String(a.name) == norm.NFC.String(b.name) {
+		if n.normRoots == nil {
+			n.normRoots = set.NewStringSet()
+		}
+		if a.target && (b.sourceFile || b.sourceDir) {
+			n.normRoots.Add(filepath.Join(parent, b.name))
+		}
+		if b.target && (a.sourceFile || a.sourceDir) {
+			n.normRoots.Add(filepath.Join(parent, a.name))
+		}
+	}
 	if err == nil {
-		err = fmt.Errorf("%q and %q resolve to the same local entry in %s", a.name, b.name, parent)
+		err = fmt.Errorf("%+q and %+q resolve to the same local entry in %s", a.name, b.name, parent)
 	}
 	n.blocked[keyA], n.blocked[keyB] = err, err
 }
@@ -476,6 +633,9 @@ func (r *mirrorDirReplacement) destination(suffix string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if err := os.WriteFile(filepath.Join(r.tmp, "restore-target"), []byte(mirrorRestoreMagic+filepath.Base(target)), 0o600); err != nil {
+			return "", err
+		}
 		if err := os.Mkdir(filepath.Join(r.tmp, "new"), 0o777); err != nil {
 			return "", err
 		}
@@ -532,13 +692,60 @@ func (r *mirrorDirReplacement) finish(commit bool) error {
 	return nil
 }
 
-func checkMirrorEventName(root, key string, buckets set.StringSet) error {
+// A process can exit after moving the old file but before publishing the
+// directory or restoring the file. Keep its recovery copy out of later plans.
+const mirrorRestoreMagic = "mcli mirror replacement v1\n"
+
+// A second mirror must not prune files from beneath an in-flight copy. After
+// a crash, the presence of original means the previous backup needs recovery.
+func inspectMirrorStage(dir string) (bool, error) {
+	if !strings.HasPrefix(filepath.Base(dir), ".mcli-replace-") {
+		return false, nil
+	}
+	marker := filepath.Join(dir, "restore-target")
+	info, err := os.Lstat(marker)
+	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 4096 {
+		return false, nil
+	}
+	f, err := os.Open(marker)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return false, err
+	}
+	name, ok := strings.CutPrefix(string(data), mirrorRestoreMagic)
+	if !ok || !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." {
+		return false, nil
+	}
+	backup := filepath.Join(dir, "original")
+	if _, err := os.Lstat(backup); os.IsNotExist(err) {
+		return true, nil
+	} else if err != nil {
+		return true, err
+	}
+	return true, fmt.Errorf("interrupted mirror replacement of %s: original file retained at %s, recover it before retrying", filepath.Join(filepath.Dir(dir), name), backup)
+}
+
+func checkMirrorEventName(root, key string, buckets set.StringSet, spellings mirrorNormNames) error {
 	key = strings.TrimSuffix(key, "/")
 	if !validMirrorLocalKey(key) {
 		return fmt.Errorf("invalid local mirror path %q", key)
 	}
 	parent := root
 	for i, name := range strings.Split(key, "/") {
+		choice := spellings[norm.NFC.String(filepath.Clean(parent))][norm.NFC.String(name)]
+		if choice.source != "" && name != choice.source {
+			return fmt.Errorf("%+q conflicts with the initially mirrored source name %+q", name, choice.source)
+		}
 		child := filepath.Join(parent, name)
 		info, err := os.Lstat(child)
 		if os.IsNotExist(err) {
@@ -556,6 +763,13 @@ func checkMirrorEventName(root, key string, buckets set.StringSet) error {
 				return err
 			}
 			if !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == name }) {
+				if choice.source == name && slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == choice.local }) {
+					actual, err := os.Lstat(filepath.Join(parent, choice.local))
+					if err == nil && os.SameFile(info, actual) {
+						parent = child
+						continue
+					}
+				}
 				return fmt.Errorf("%s resolves to a differently spelled local entry", child)
 			}
 		}

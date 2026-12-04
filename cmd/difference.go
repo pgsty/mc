@@ -185,6 +185,7 @@ func objectDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 	// bucket reconciliation with --remove requires an existing destination.
 	listOpts.allowMissingRoot = !opts.isRemove || opts.localBucketNames == nil
 	listOpts.localBucketNames = opts.localBucketNames
+	listOpts.mirrorNormNames = opts.normNames
 	listOpts.listMirrorParents = opts.includeEmptyDirs && opts.isRemove
 	targetCh := targetClnt.List(ctx, listOpts)
 

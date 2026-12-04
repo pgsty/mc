@@ -650,3 +650,266 @@ func TestMirrorDistinctHardLinkNames(t *testing.T) {
 		t.Fatalf("distinct entries: same=%t err=%v", same, err)
 	}
 }
+
+func TestMirrorNormalization(t *testing.T) {
+	const composed, decomposed = "caf\u00e9", "cafe\u0301"
+	t.Run("unlisted subtree and its parent marker", func(t *testing.T) {
+		dst := t.TempDir()
+		opaque := filepath.Join(dst, decomposed, "hidden")
+		if err := os.MkdirAll(opaque, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(opaque)
+		if err != nil {
+			t.Fatal(err)
+		}
+		alt, err := os.Stat(filepath.Join(dst, composed, "hidden"))
+		aliases := err == nil && os.SameFile(info, alt)
+		if !aliases {
+			if err := os.MkdirAll(filepath.Join(dst, composed, "hidden"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var scan mirrorScan
+		scan.record(opaque, info)
+		for _, name := range []string{composed + "/", composed + "/hidden/item"} {
+			hidden, err := scan.hides(*newClientURL(dst), name)
+			if err != nil || hidden != aliases {
+				t.Fatalf("hidden %q = %v, aliases=%v err=%v", name, hidden, aliases, err)
+			}
+		}
+	})
+	for _, swap := range []bool{false, true} {
+		src, actual := composed, decomposed
+		if swap {
+			src, actual = actual, src
+		}
+		t.Run(fmt.Sprintf("swap=%t", swap), func(t *testing.T) {
+			dst := t.TempDir()
+			dir := filepath.Join(dst, actual)
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			aliasInfo, aliasErr := os.Stat(filepath.Join(dst, src))
+			dirInfo, err := os.Stat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aliases := aliasErr == nil && os.SameFile(dirInfo, aliasInfo)
+			menu := filepath.Join(dir, "menu")
+			if err := os.WriteFile(menu, []byte("remote-"+src+"/menu"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old, err := os.Stat(menu)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{"stale", "keep"} {
+				if err := os.WriteFile(filepath.Join(dir, k), []byte("backup"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			keys := []string{src + "/menu", src + "/new", src + "/keep", "cag", "can", "z"}
+			server := mirrorObjectServer(t, keys)
+			args := []string{"--json", "mirror", "--remove", "--exclude", actual + "/keep", "b4/bucket", dst}
+			for range 2 {
+				run := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
+				if run.exitCode != 0 {
+					t.Fatalf("exit=%d %s %s", run.exitCode, run.stdout, run.stderr)
+				}
+				got, err := os.ReadFile(filepath.Join(dst, src, "new"))
+				if err != nil || string(got) != "remote-"+src+"/new" {
+					t.Fatalf("new=%q %v", got, err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "stale")); !os.IsNotExist(err) {
+					t.Fatalf("stale removal: %v", err)
+				}
+				if keep, err := os.ReadFile(filepath.Join(dir, "keep")); err != nil || string(keep) != "backup" {
+					t.Fatalf("excluded physical name=%q %v", keep, err)
+				}
+				if _, err := os.Stat(filepath.Join(dst, "can")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := os.Stat(filepath.Join(dst, src, "menu"))
+			if err != nil || aliases && !os.SameFile(old, got) {
+				t.Fatalf("unchanged file identity: aliases=%v err=%v", aliases, err)
+			}
+			if err := os.WriteFile(filepath.Join(dst, src, "menu"), []byte("prior"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			run := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--exclude", actual+"/keep", "b4/bucket", dst)
+			menuData, err := os.ReadFile(filepath.Join(dst, src, "menu"))
+			if run.exitCode != 0 || err != nil || string(menuData) != "remote-"+src+"/menu" {
+				t.Fatalf("updated file=%q exit=%d err=%v", menuData, run.exitCode, err)
+			}
+		})
+	}
+	t.Run("nested aliases and independent case conflict", func(t *testing.T) {
+		dst := t.TempDir()
+		parent := filepath.Join(dst, decomposed)
+		nested := filepath.Join(parent, "re\u0301sume\u0301")
+		if err := os.MkdirAll(nested, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dst, composed, "r\u00e9sum\u00e9")); os.IsNotExist(err) {
+			t.Skip("requires normalization-insensitive lookup")
+		}
+		upper := filepath.Join(parent, "FOO")
+		if err := os.WriteFile(upper, []byte("case backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fold := true
+		if _, err := os.Stat(filepath.Join(parent, "foo")); os.IsNotExist(err) {
+			fold = false
+		}
+		key := composed + "/r\u00e9sum\u00e9/child"
+		server := mirrorObjectServer(t, []string{key, composed + "/foo", "healthy"})
+		r := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--skip-errors", "b4/bucket", dst)
+		got, err := os.ReadFile(filepath.Join(nested, "child"))
+		if (r.exitCode != 0) != fold || err != nil || string(got) != "remote-"+key {
+			t.Fatalf("nested alias: exit=%d fold=%v data=%q err=%v %s", r.exitCode, fold, got, err, r.stdout)
+		}
+		if fold {
+			got, err = os.ReadFile(upper)
+			if err != nil || string(got) != "case backup" {
+				t.Fatalf("nested case conflict: %q %v", got, err)
+			}
+		}
+	})
+	t.Run("two source spellings", func(t *testing.T) {
+		dst := t.TempDir()
+		file := filepath.Join(dst, composed)
+		if err := os.WriteFile(file, []byte("backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dst, decomposed)); os.IsNotExist(err) {
+			t.Skip("requires a normalization-insensitive filesystem")
+		}
+		server := mirrorObjectServer(t, []string{composed, decomposed, "can", "z"})
+		r := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "b4/bucket", dst)
+		after, err := os.Stat(file)
+		b, readErr := os.ReadFile(file)
+		if r.exitCode != 1 || err != nil || readErr != nil || !os.SameFile(before, after) || string(b) != "backup" {
+			t.Fatalf("collision exit=%d content=%q %v %v", r.exitCode, b, err, readErr)
+		}
+	})
+}
+
+func TestMirrorQueueSpill(t *testing.T) {
+	for _, size := range []int{50, mirrorQueueMemory + 32} {
+		var q mirrorQueue
+		t.Cleanup(q.close)
+		u := URLs{TargetContent: &ClientContent{URL: ClientURL{Path: strings.Repeat("x", size)}}}
+		if err := q.add(u); err != nil {
+			t.Fatal(err)
+		}
+		if (q.file != nil) != (size > mirrorQueueMemory) {
+			t.Fatalf("unexpected spill with payload %d", size)
+		}
+		if err := q.flush(); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			count := 0
+			if err := q.replay(t.Context(), func(got URLs) {
+				count++
+				if got.TargetContent.URL.Path != u.TargetContent.URL.Path {
+					t.Errorf("replayed incorrect target")
+				}
+			}); err != nil || count != 1 {
+				t.Fatalf("replay count=%d err=%v", count, err)
+			}
+		}
+	}
+}
+
+func TestMirrorInterruptedReplacementRecovery(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	stage, err := os.MkdirTemp(dst, ".mcli-replace-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := filepath.Join(stage, "original")
+	if err := os.WriteFile(original, []byte("only surviving copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "restore-target"), []byte(mirrorRestoreMagic+"tree"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][]string{{}, {"--skip-errors"}} {
+		args := append([]string{"--json", "mirror", "--remove", "--overwrite"}, flags...)
+		r := runChecksumVerifyCLI(t, "http://localhost", nil, append(args, src, dst)...)
+		b, err := os.ReadFile(original)
+		if r.exitCode != 1 || err != nil || string(b) != "only surviving copy" || !bytes.Contains(r.stdout, []byte("recover it before retrying")) {
+			t.Fatalf("exit=%d bytes=%q err=%v %s", r.exitCode, b, err, r.stdout)
+		}
+	}
+}
+
+func TestMirrorIgnoresActiveReplacement(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	target := filepath.Join(dst, "tree")
+	if err := os.WriteFile(target, []byte("backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := mirrorDirReplacement{target: &ClientContent{URL: *newClientURL(target), Size: info.Size(), Time: info.ModTime()}}
+	staged, err := r.destination("child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.finish(false)
+	if err := os.WriteFile(staged, []byte("in flight"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := filepath.Join(dst, ".mcli-replace-unrelated")
+	if err := os.Mkdir(ordinary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--exclude", "tree", src, dst)
+	data, err := os.ReadFile(staged)
+	if run.exitCode != 0 || err != nil || string(data) != "in flight" {
+		t.Fatalf("active stage changed: exit=%d data=%q err=%v", run.exitCode, data, err)
+	}
+	if _, err := os.Stat(ordinary); !os.IsNotExist(err) {
+		t.Fatalf("ordinary directory survived: %v", err)
+	}
+}
+
+func TestMirrorPlanWithoutTemp(t *testing.T) {
+	bad := filepath.Join(t.TempDir(), "absent")
+	env := []string{"MC_REGION=us-east-1", "TMPDIR=" + bad, "TMP=" + bad, "TEMP=" + bad}
+	for _, size := range []int{1, 3000} {
+		keys := make([]string, size)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("a-file-%04d", i)
+		}
+		server := mirrorObjectServer(t, keys)
+		dst := t.TempDir()
+		backup := filepath.Join(dst, "stale")
+		if err := os.WriteFile(backup, []byte("saved"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := runChecksumVerifyCLI(t, server.URL, env, "--json", "mirror", "--remove", "--summary", "b4/bucket", dst)
+		if size == 1 {
+			got, err := os.ReadFile(filepath.Join(dst, keys[0]))
+			if r.exitCode != 0 || err != nil || string(got) != "remote-"+keys[0] {
+				t.Fatalf("small plan: exit=%d %q %v", r.exitCode, got, err)
+			}
+			continue
+		}
+		got, err := os.ReadFile(backup)
+		dir, listErr := os.ReadDir(dst)
+		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("spill mirror plan")) || err != nil || string(got) != "saved" || listErr != nil || len(dir) != 1 {
+			t.Fatalf("spill failure: exit=%d data=%q entries=%d err=%v %v %s", r.exitCode, got, len(dir), err, listErr, r.stdout)
+		}
+	}
+}

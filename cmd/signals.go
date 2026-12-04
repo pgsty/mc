@@ -20,7 +20,17 @@ package cmd
 import (
 	"os"
 	"os/signal"
+	"sync"
+	"time"
 )
+
+// A mirror may have staged a directory next to an existing backup. Give it
+// time to stop its copy workers and discard the stage on a catchable signal.
+var mirrorSignal struct {
+	sync.Mutex
+	done chan struct{}
+	code int
+}
 
 // trapSignals traps the registered signals and cancel the global context.
 func trapSignals(sig ...os.Signal) {
@@ -48,9 +58,6 @@ func trapSignals(sig ...os.Signal) {
 	// global context to check for any unusual cpu/mem/goroutines usage
 	stopProfiling()
 
-	// Cancel the global context
-	globalCancel()
-
 	var exitCode int
 	switch s.String() {
 	case "interrupt":
@@ -61,6 +68,17 @@ func trapSignals(sig ...os.Signal) {
 		exitCode = globalTerminatExitStatus
 	default:
 		exitCode = globalErrorExitStatus
+	}
+	mirrorSignal.Lock()
+	done := mirrorSignal.done
+	mirrorSignal.code = exitCode
+	mirrorSignal.Unlock()
+	globalCancel()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
 	}
 	os.Exit(exitCode)
 }
