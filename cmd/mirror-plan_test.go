@@ -849,6 +849,15 @@ func TestMirrorInterruptedReplacementRecovery(t *testing.T) {
 			t.Fatalf("exit=%d bytes=%q err=%v %s", r.exitCode, b, err, r.stdout)
 		}
 	}
+	// Earlier local candidates did not record the original target's name.
+	if err := os.Remove(filepath.Join(stage, "restore-target")); err != nil {
+		t.Fatal(err)
+	}
+	run := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", src, dst)
+	data, err := os.ReadFile(original)
+	if run.exitCode != 1 || err != nil || string(data) != "only surviving copy" || !bytes.Contains(run.stdout, []byte("inspect it before retrying")) {
+		t.Fatalf("unmarked original: exit=%d content=%q err=%v %s", run.exitCode, data, err, run.stdout)
+	}
 }
 
 func TestMirrorIgnoresActiveReplacement(t *testing.T) {
@@ -870,8 +879,11 @@ func TestMirrorIgnoresActiveReplacement(t *testing.T) {
 	if err := os.WriteFile(staged, []byte("in flight"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ordinary := filepath.Join(dst, ".mcli-replace-unrelated")
-	if err := os.Mkdir(ordinary, 0o700); err != nil {
+	ordinary, err := os.MkdirTemp(dst, ".mcli-replace-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ordinary, "notes"), []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	run := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--exclude", "tree", src, dst)

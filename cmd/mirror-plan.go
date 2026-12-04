@@ -699,12 +699,36 @@ const mirrorRestoreMagic = "mcli mirror replacement v1\n"
 // A second mirror must not prune files from beneath an in-flight copy. After
 // a crash, the presence of original means the previous backup needs recovery.
 func inspectMirrorStage(dir string) (bool, error) {
-	if !strings.HasPrefix(filepath.Base(dir), ".mcli-replace-") {
+	suffix, stageName := strings.CutPrefix(filepath.Base(dir), ".mcli-replace-")
+	if !stageName {
 		return false, nil
 	}
+	backup := filepath.Join(dir, "original")
 	marker := filepath.Join(dir, "restore-target")
 	info, err := os.Lstat(marker)
-	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+	if os.IsNotExist(err) {
+		// Earlier candidates left an unmarked MkdirTemp directory if they
+		// stopped between renames. The original basename is unknown.
+		if suffix == "" || len(suffix) > 10 || strings.Trim(suffix, "0123456789") != "" {
+			return false, nil
+		}
+		info, err = os.Lstat(dir)
+		if os.IsNotExist(err) || err == nil && !info.IsDir() {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		info, err = os.Lstat(backup)
+		if err == nil && info.Mode().IsRegular() {
+			return true, fmt.Errorf("possible interrupted mirror replacement: original file retained at %s, inspect it before retrying", backup)
+		}
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if errors.Is(err, syscall.ENOTDIR) {
 		return false, nil
 	}
 	if err != nil {
@@ -726,7 +750,6 @@ func inspectMirrorStage(dir string) (bool, error) {
 	if !ok || !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." {
 		return false, nil
 	}
-	backup := filepath.Join(dir, "original")
 	if _, err := os.Lstat(backup); os.IsNotExist(err) {
 		return true, nil
 	} else if err != nil {
