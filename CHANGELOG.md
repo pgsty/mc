@@ -7,9 +7,9 @@
   retain their listing order. Sorting buffers all matching rows for that
   target. A failed page can produce an error and sorted partial results
   before the command exits 1. Ordinary `ls` continues to stream.
-- A global `--json` before a nested command now produces JSON Lines when
-  stdout is piped or redirected. For example, scripts can read one result
-  per line from `mcli --json support perf ALIAS`. Structured command errors
+- Nested commands now honor a global `--json` when stdout is redirected.
+  Commands such as `support perf` write one result per line. Policy and
+  template exports keep their document formats. Structured command errors
   retain numeric values in the JSON cause.
 - The shared `--api-key` flag and `_MC_SUBNET_API_KEY` are accepted for
   compatibility. SUBNET online operations were already disabled in the
