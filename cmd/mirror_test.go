@@ -43,9 +43,12 @@ import (
 	checkv1 "gopkg.in/check.v1"
 )
 
-func TestMirrorDefersWorkersUntilExecution(t *testing.T) {
+func TestMirrorDefersWorkersAndStatusUntilExecution(t *testing.T) {
 	job := newMirrorJob("source", "target", mirrorOptions{maxWorkers: 1, isSummary: true})
 	defer job.parallel.stopAndWait()
+	if job.status != nil {
+		t.Fatal("status accounting started before inventory")
+	}
 	if got := atomic.LoadUint32(&job.parallel.workersNum); got != 0 {
 		t.Fatalf("workers before inventory: %d, want 0", got)
 	}

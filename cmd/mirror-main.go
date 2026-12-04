@@ -1378,12 +1378,16 @@ func (mj *mirrorJob) mirror(ctx context.Context) bool {
 	if mj.targetRoot.Type == fileSystem && !mj.opts.isFake {
 		anchor, err := openMirrorAnchor(mj.targetRoot.Path)
 		if err != nil {
+			// Preflight may already have subscribed, before watchMirror
+			// takes ownership of stopping the watcher.
+			mj.watcher.Stop()
 			errorIf(probe.NewError(err), "Unable to open mirror destination.")
 			return true
 		}
 		defer anchor.Close()
 		mj.opts.localRoot = anchor
 	}
+	mj.initStatus()
 	mj.parallel.startWorkers()
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(ctx)
@@ -1436,18 +1440,21 @@ func newMirrorJob(srcURL, dstURL string, opts mirrorOptions) *mirrorJob {
 		mj.watchReady = make(chan struct{})
 	}
 	mj.parallel = newParallelManager(mj.statusCh, opts.maxWorkers)
+	return &mj
+}
 
-	// we'll define the status to use here,
-	// do we want the quiet status? or the progressbar
-	if globalQuiet || opts.isSummary {
-		mj.status = NewQuietStatus(mj.parallel)
-	} else if globalJSON {
+func (mj *mirrorJob) usesQuietStatus() bool {
+	return globalQuiet || globalJSON || mj.opts.isSummary
+}
+
+// Both status implementations start background work. Create them only once
+// monitorMirrorStatus can take responsibility for finishing them.
+func (mj *mirrorJob) initStatus() {
+	if mj.usesQuietStatus() {
 		mj.status = NewQuietStatus(mj.parallel)
 	} else {
 		mj.status = NewProgressStatus(mj.parallel)
 	}
-
-	return &mj
 }
 
 // copyBucketPolicies - copy policies from source to dest
@@ -1697,10 +1704,9 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 				}
 			}
 
-			mj.status.PrintMsg(mirrorMessage{
-				Source: newSrcURL,
-				Target: newTgtURL,
-			})
+			if mj.usesQuietStatus() {
+				printMsg(mirrorMessage{Source: newSrcURL, Target: newTgtURL})
+			}
 
 			// Bucket only exists in the source, create the same bucket in the destination
 			if err := newDstClt.MakeBucket(ctx, cli.String("region"), false, withLock); err != nil {
@@ -1730,6 +1736,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 	if mj.opts.failedBuckets.Contains("") {
 		mj.parallel.stopAndWait()
 		close(mj.statusCh)
+		mj.initStatus()
 		return mj.monitorMirrorStatus(func() {})
 	}
 	if mj.opts.isWatch || mj.opts.activeActive {
@@ -1740,7 +1747,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 				errorIf(err, "Failed to start monitoring.. retrying")
 				return true
 			}
-			mj.status.fatalIf(err, "Failed to start monitoring.")
+			fatalIf(err, "Failed to start monitoring.")
 		}
 	}
 
