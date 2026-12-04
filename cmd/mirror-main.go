@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -783,26 +784,33 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 }
 
 // A notification or an older list page can describe a key that is visible
-// again. Check the current object, including its exact trailing slash.
-func (mj *mirrorJob) sourceObjectGone(ctx context.Context, alias string, url ClientURL) (bool, *probe.Error) {
+// again. HEAD the exact key and return nil if it has no visible version.
+func (mj *mirrorJob) currentSourceObject(ctx context.Context, alias string, url ClientURL) (*ClientContent, *probe.Error) {
 	client, err := newClientFromAlias(alias, url.String())
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	source, ok := client.(*S3Client)
 	if !ok {
-		return false, probe.NewError(fmt.Errorf("source alias %s is not S3", alias))
+		return nil, probe.NewError(fmt.Errorf("source alias %s is not S3", alias))
 	}
 	bucket, object := source.url2BucketAndObject()
 	sse := getSSE(alias+url.Path, mj.opts.encKeyDB[alias])
-	_, err = source.getObjectStat(ctx, bucket, object, minio.StatObjectOptions{ServerSideEncryption: sse})
+	current, err := source.getObjectStat(ctx, bucket, object, minio.StatObjectOptions{ServerSideEncryption: sse})
 	if err == nil {
-		return false, nil
+		// minio-go preserves the HEAD storage class in metadata. S3 omits it for STANDARD.
+		current.StorageClass = cmp.Or(current.Metadata["X-Amz-Storage-Class"], current.StorageClass, "STANDARD")
+		return current, nil
 	}
 	if errors.As(err.ToGoError(), &ObjectMissing{}) || errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
-		return true, nil
+		return nil, nil
 	}
-	return false, err
+	return nil, err
+}
+
+func (mj *mirrorJob) sourceObjectGone(ctx context.Context, alias string, url ClientURL) (bool, *probe.Error) {
+	current, err := mj.currentSourceObject(ctx, alias, url)
+	return current == nil && err == nil, err
 }
 
 func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) {
@@ -867,30 +875,37 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			event.Type == notification.ObjectRemovedDeleteMarkerCreated ||
 			event.Type == notification.ILMDelMarkerExpirationDelete
 		created := strings.HasPrefix(string(event.Type), "s3:ObjectCreated:")
-		excluded := !bucketEvent && matchExcludeOptions(mj.opts.excludeOptions, objectKey, sourceURL.Type)
+		excludedByName := !bucketEvent && matchExcludeOptions(mj.opts.excludeOptions, objectKey, sourceURL.Type)
+		excluded := excludedByName
 		if sc, ok := event.UserMetadata["x-amz-storage-class"]; ok {
 			excluded = excluded || slices.Contains(mj.opts.excludeStorageClasses, sc)
 		}
-		if mj.watchNames != nil && mj.watchNames.watchExcluded != nil {
+		if (created || deleteEvent) && mj.watchNames != nil && mj.watchNames.watchExcluded != nil {
 			names := mj.watchNames.watchExcluded
 			tracked := names.keys.Contains(objectKey)
-			if deleteEvent && tracked {
-				// A historical version deletion does not retire the visible alias.
-				if sourceAlias != "" {
-					gone, err := mj.sourceObjectGone(ctx, sourceAlias, *sourceURL)
-					if err != nil {
-						mj.statusCh <- URLs{Error: err}
-					}
-					if !gone {
-						continue
-					}
+			present := created
+			hasMetadataExclusions := len(mj.opts.excludeStorageClasses) != 0 || mj.opts.olderThan != "" || mj.opts.newerThan != ""
+			if sourceAlias != "" && (tracked || excludedByName || hasMetadataExclusions) {
+				// A version removal can expose an older object, even for an untracked name.
+				current, err := mj.currentSourceObject(ctx, sourceAlias, *sourceURL)
+				if err != nil {
+					mj.statusCh <- URLs{Error: err}
+					continue
 				}
-				excluded = true
+				present = current != nil
+				if present {
+					excluded = excludedByName || slices.Contains(mj.opts.excludeStorageClasses, current.StorageClass) ||
+						isOlder(current.Time, mj.opts.olderThan) || isNewer(current.Time, mj.opts.newerThan)
+				}
 			}
-			if (created || deleteEvent) && tracked != (created && excluded) {
+			if protect := present && excluded; protect != tracked {
 				mj.parallel.barrierSync.Lock()
-				names.update(objectKey, created && excluded)
+				names.update(objectKey, protect)
 				mj.parallel.barrierSync.Unlock()
+			}
+			// Retiring an exclusion leaves its backup in place for the next selected event.
+			if (created && !present) || (deleteEvent && (present || tracked)) {
+				continue
 			}
 		}
 		if excluded {

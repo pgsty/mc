@@ -1249,6 +1249,105 @@ func TestMirrorWatchProtectsExcludedAlias(t *testing.T) {
 	}
 }
 
+func TestMirrorWatchExcludedVersionState(t *testing.T) {
+	old := loadMcConfig
+	loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
+	t.Cleanup(func() { loadMcConfig = old })
+	t.Setenv("MC_REGION", "us-east-1")
+	const key, reduced = "REPORT", "REDUCED_REDUNDANCY"
+	byName := mirrorOptions{excludeOptions: []string{key}}
+	byClass := mirrorOptions{excludeStorageClasses: []string{reduced}}
+	for _, tc := range []struct {
+		name          string
+		opts          mirrorOptions
+		event         notification.EventType
+		tracked       bool
+		eventClass    string
+		currentClass  string
+		headError     string
+		wantProtected bool
+		wantCopy      bool
+	}{
+		{name: "removing current marker restores excluded spelling", opts: byName, event: notification.ObjectRemovedDelete, wantProtected: true},
+		{name: "late create after marker", opts: byName, event: notification.ObjectCreatedPut, headError: "DeleteMarker"},
+		{name: "current marker releases spelling", opts: byName, event: notification.ObjectRemovedDeleteMarkerCreated, tracked: true, headError: "DeleteMarker"},
+		{name: "historical delete leaves excluded class visible", opts: byClass, event: notification.ObjectRemovedDelete, tracked: true, currentClass: reduced, wantProtected: true},
+		{name: "historical delete leaves age exclusion in place", opts: mirrorOptions{newerThan: "1d"}, event: notification.ObjectRemovedDelete, tracked: true, wantProtected: true},
+		{name: "marker expiry reveals default STANDARD", opts: mirrorOptions{excludeStorageClasses: []string{"STANDARD"}}, event: notification.ILMDelMarkerExpirationDelete, wantProtected: true},
+		{name: "create without event class", opts: byClass, event: notification.ObjectCreatedPut, currentClass: reduced, wantProtected: true},
+		{name: "create now selected", opts: byClass, event: notification.ObjectCreatedPut, tracked: true, eventClass: reduced, wantCopy: true},
+		{name: "version delete reveals selected class", opts: byClass, event: notification.ObjectRemovedDelete, tracked: true},
+		{name: "last version removed", opts: byClass, event: notification.ObjectRemovedDelete, tracked: true, headError: "NoSuchKey"},
+		{name: "create HEAD denied", opts: byClass, event: notification.ObjectCreatedPut, tracked: true, headError: "AccessDenied", wantProtected: true},
+		{name: "delete HEAD denied", opts: byClass, event: notification.ObjectRemovedDelete, tracked: true, headError: "AccessDenied", wantProtected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead || r.URL.Path != "/bucket/"+key || r.URL.Query().Has("versionId") {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				switch tc.headError {
+				case "AccessDenied":
+					w.Header().Set("X-Minio-Error-Code", tc.headError)
+					w.WriteHeader(http.StatusForbidden)
+				case "NoSuchKey", "DeleteMarker":
+					w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+					if tc.headError == "DeleteMarker" {
+						w.Header().Set("X-Amz-Delete-Marker", "true")
+					}
+					w.WriteHeader(http.StatusNotFound)
+				default:
+					w.Header().Set("Last-Modified", time.Unix(3, 0).UTC().Format(http.TimeFormat))
+					if tc.currentClass != "" {
+						w.Header().Set("X-Amz-Storage-Class", tc.currentClass)
+					}
+				}
+			}))
+			defer server.Close()
+			t.Setenv("MC_HOST_b4", "http://access:secret@"+strings.TrimPrefix(server.URL, "http://"))
+			names := &mirrorExcludedNames{}
+			names.update(key, tc.tracked)
+			results := make(chan URLs, 2)
+			parallel := newParallelManager(results, 1)
+			status := NewQuietStatus(parallel)
+			defer status.(*QuietStatus).Stat()
+			opts := tc.opts
+			opts.isRemove, opts.isOverwrite, opts.isFake = true, true, true
+			job := &mirrorJob{
+				sourceURL: "b4/bucket/", targetURL: t.TempDir(), watchNames: &mirrorNames{watchExcluded: names}, opts: opts,
+				parallel: parallel, status: status, statusCh: results,
+			}
+			event := EventInfo{Type: tc.event, Path: server.URL + "/bucket/" + key}
+			if tc.eventClass != "" {
+				event.UserMetadata = map[string]string{"x-amz-storage-class": tc.eventClass}
+			}
+			parallel.startWorkers()
+			job.watchMirrorEvents(t.Context(), []EventInfo{event})
+			parallel.stopAndWait()
+			close(results)
+			if got := names.keys.Contains(key); got != tc.wantProtected {
+				t.Errorf("protected = %t, want %t", got, tc.wantProtected)
+			}
+			result, reported := <-results
+			switch {
+			case tc.headError == "AccessDenied":
+				if result.Error == nil || !errors.As(result.Error.ToGoError(), &PathInsufficientPermission{}) {
+					t.Errorf("expected HEAD permission error, got %v", result.Error)
+				}
+			case tc.wantCopy:
+				if result.SourceContent == nil || result.Error != nil {
+					t.Errorf("expected copy, got %+v", result)
+				}
+			case reported:
+				t.Errorf("unexpected mirror result: %+v", result)
+			}
+			if len(results) != 0 {
+				t.Error("queued an additional mirror action")
+			}
+		})
+	}
+}
+
 func TestMirrorWatchDuringListing(t *testing.T) {
 	for _, tc := range []struct {
 		fail, local bool
