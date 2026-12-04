@@ -15,6 +15,9 @@
   compatibility. SUBNET online operations were already disabled in the
   November release. Support diagnostics and reports continue to run locally
   against the selected deployment.
+- `batch status` keeps watching when a saved running state is newer than a
+  completion or failure report. Live progress and detailed final results
+  continue to display as they arrive.
 - `mirror` preserves empty local directories as S3 directory markers and
   recreates them when copying back to a filesystem.
 - The default `support perf ALIAS` suite skips the network test on a structured

@@ -33,6 +33,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1327,6 +1328,175 @@ func TestBatchStatusLiveDetailsPresence(t *testing.T) {
 		if metric.detailsPresent != testCase.present || metric.JobID != "job" {
 			t.Fatalf("details presence for %s: %+v", testCase.body, metric)
 		}
+	}
+}
+
+// A saved running snapshot may be newer than live counters because the server
+// stamps LastUpdate while persisting. That ordering is valid for progress, but
+// an older terminal sample must not end observation after the saved snapshot.
+func TestBatchStatusRejectsTerminalOlderThanSavedObservation(t *testing.T) {
+	for _, source := range []string{"live", "live with details", "poll"} {
+		t.Run(source, func(t *testing.T) {
+			base := batchStatusTestMetric("in-progress")
+			saved := base
+			saved.LastUpdate = base.LastUpdate.Add(2 * time.Second)
+			stale := base
+			stale.Failed = true
+			stale.LastUpdate = base.LastUpdate.Add(time.Second)
+			polled := make(chan struct{})
+			var once sync.Once
+			var reads atomic.Int32
+			var sentStale atomic.Bool
+			fixture := batchStatusFixture{
+				metrics: func(w http.ResponseWriter, r *http.Request) {
+					sample := batchStatusTestSample("in-progress")
+					sample.Aggregated.BatchJobs.Jobs["job"] = base
+					_ = json.NewEncoder(w).Encode(sample)
+					w.(http.Flusher).Flush()
+					select {
+					case <-polled:
+					case <-r.Context().Done():
+						return
+					}
+					if source != "poll" {
+						metric := batchStatusMetric{JobMetric: stale}
+						if source == "live with details" {
+							metric.FailureReason = "job failed"
+						}
+						var terminal batchRealtimeMetrics
+						terminal.Aggregated.BatchJobs = &batchLiveJobs{Jobs: map[string]batchStatusMetric{"job": metric}}
+						_ = json.NewEncoder(w).Encode(terminal)
+						w.(http.Flusher).Flush()
+						sentStale.Store(true)
+					}
+					<-r.Context().Done()
+				},
+				status: func(w http.ResponseWriter, r *http.Request) {
+					if reads.Add(1) > 1 && source == "poll" {
+						batchStatusPersisted(stale, nil)(w, r)
+						sentStale.Store(true)
+						return
+					}
+					batchStatusPersisted(saved, map[string]any{"pausedReason": "newer saved observation"})(w, r)
+				},
+			}
+			server := newBatchStatusServer(t, fixture)
+			timeout := batchStatusDetailsPollInterval + time.Second
+			if source == "poll" {
+				timeout += batchStatusDetailsPollInterval
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			terminal := false
+			err := watchBatchJobStatus(ctx, newTestAdminClient(t, server.URL), "job", 20*time.Second, func(msg batchJobStatusMessage) {
+				if msg.Status == "paused" {
+					once.Do(func() { close(polled) })
+				}
+				if msg.Metric.Complete || msg.Metric.Failed {
+					terminal = true
+					t.Errorf("accepted %s terminal %s older than saved running state %s", source, msg.Metric.LastUpdate, saved.LastUpdate)
+				}
+			})
+			if !sentStale.Load() {
+				t.Fatal("the older terminal result was never sent")
+			}
+			if terminal || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("stale terminal ended observation: terminal=%v err=%v", terminal, err)
+			}
+		})
+	}
+}
+
+// This covers the race before the five-second details poll has recorded the
+// saved snapshot: the terminal details request itself can prove the live
+// terminal is stale.
+func TestBatchStatusTerminalProbeRejectsNewerRunningStatus(t *testing.T) {
+	base := batchStatusTestMetric("in-progress")
+	stale := base
+	stale.Failed = true
+	stale.LastUpdate = base.LastUpdate.Add(time.Second)
+	saved := base
+	saved.LastUpdate = base.LastUpdate.Add(2 * time.Second)
+	released := make(chan struct{})
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: func(w http.ResponseWriter, r *http.Request) {
+			sample := batchStatusTestSample("in-progress")
+			sample.Aggregated.BatchJobs.Jobs["job"] = base
+			_ = json.NewEncoder(w).Encode(sample)
+			w.(http.Flusher).Flush()
+			<-released
+			sample.Aggregated.BatchJobs.Jobs["job"] = stale
+			_ = json.NewEncoder(w).Encode(sample)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		},
+		status: batchStatusPersisted(saved, nil),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var once sync.Once
+	err := watchBatchJobStatus(ctx, newTestAdminClient(t, server.URL), "job", 20*time.Second, func(msg batchJobStatusMessage) {
+		if msg.Status == "in-progress" {
+			once.Do(func() { close(released) })
+		}
+		if msg.Metric.Complete || msg.Metric.Failed {
+			t.Fatalf("accepted stale terminal despite newer saved status: %+v", msg)
+		}
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stale terminal ended observation: %v", err)
+	}
+}
+
+// A saved snapshot found by a terminal probe must remain the fallback floor;
+// an immediately following stale Final sample must not replace it.
+func TestBatchStatusRetainsTerminalProbeOrderingFloor(t *testing.T) {
+	base := batchStatusTestMetric("in-progress")
+	stale := base
+	stale.Failed = true
+	stale.LastUpdate = base.LastUpdate.Add(time.Second)
+	saved := base
+	saved.LastUpdate = base.LastUpdate.Add(2 * time.Second)
+	freshRead := make(chan struct{})
+	var reads atomic.Int32
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: func(w http.ResponseWriter, r *http.Request) {
+			sample := batchStatusTestSample("in-progress")
+			sample.Aggregated.BatchJobs.Jobs["job"] = base
+			_ = json.NewEncoder(w).Encode(sample)
+			w.(http.Flusher).Flush()
+			sample.Aggregated.BatchJobs.Jobs["job"] = stale
+			_ = json.NewEncoder(w).Encode(sample)
+			w.(http.Flusher).Flush()
+			select {
+			case <-freshRead:
+			case <-r.Context().Done():
+				return
+			}
+			sample.Final = true
+			_ = json.NewEncoder(w).Encode(sample)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		},
+		status: func(w http.ResponseWriter, r *http.Request) {
+			if reads.Add(1) == 1 {
+				batchStatusPersisted(saved, nil)(w, r)
+				close(freshRead)
+				return
+			}
+			batchStatusPersisted(stale, nil)(w, r)
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	terminal := false
+	err := watchBatchJobStatus(ctx, newTestAdminClient(t, server.URL), "job", 20*time.Second, func(msg batchJobStatusMessage) {
+		if msg.Metric.Complete || msg.Metric.Failed {
+			terminal = true
+		}
+	})
+	if terminal || err == nil || !strings.Contains(err.Error(), "persisted status is older than observed progress") {
+		t.Fatalf("direct status was forgotten or Final was ignored: terminal=%v err=%v reads=%d", terminal, err, reads.Load())
 	}
 }
 
