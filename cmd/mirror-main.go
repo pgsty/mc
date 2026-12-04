@@ -45,6 +45,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/notification"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/pgsty/silo-pkg/v3/console"
+	"github.com/pgsty/silo-pkg/v3/wildcard"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -295,6 +296,7 @@ type mirrorJob struct {
 	sourceRoot, targetRoot ClientURL
 	watchReady             chan struct{}
 	watchNames             *mirrorNames
+	retainedBuckets        map[string]Client // populated before object workers start
 
 	opts mirrorOptions
 }
@@ -363,10 +365,10 @@ func (mj *mirrorJob) doCreateBucket(ctx context.Context, sURLs URLs) URLs {
 }
 
 // An excluded version (including a delete marker) keeps its bucket. Leave
-// that bucket to the ordinary object pass, which removes current keys without
-// targeting version IDs. A late listing error cannot authorize a partial purge.
-func removeMirrorBucket(ctx context.Context, url string, excludes []string) *probe.Error {
-	client, err := newClient(url)
+// its current keys to the object pass. A late listing error cannot authorize
+// a partial purge.
+func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *probe.Error {
+	client, err := newClient(path.Join(mj.targetURL, bucket))
 	if err != nil {
 		return err
 	}
@@ -379,7 +381,8 @@ func removeMirrorBucket(ctx context.Context, url string, excludes []string) *pro
 		if content.Err != nil {
 			return content.Err
 		}
-		if matchExcludeOptions(excludes, strings.TrimPrefix(content.URL.Path, "/"), objectStorage) {
+		if matchExcludeOptions(mj.opts.excludeOptions, strings.TrimPrefix(content.URL.Path, "/"), objectStorage) {
+			mj.retainedBuckets[bucket] = client
 			return nil
 		}
 		item := &ClientContent{URL: content.URL, VersionID: content.VersionID}
@@ -443,6 +446,45 @@ func (mj *mirrorJob) doDeleteBucket(ctx context.Context, sURLs URLs) URLs {
 	return sURLs.WithError(nil)
 }
 
+// A suspended DELETE can replace even a noncurrent null version. S3 has no
+// delete precondition on that version's absence, so a prior HEAD or version
+// listing cannot make the deletion safe.
+func (mj *mirrorJob) checkRetainedRemoval(ctx context.Context, target *ClientURL) *probe.Error {
+	if len(mj.retainedBuckets) == 0 {
+		return nil
+	}
+	bucket, key := url2BucketAndObject(target)
+	client := mj.retainedBuckets[bucket]
+	if client == nil || key == "" {
+		return nil
+	}
+	// Read at removal time: the bucket scan can precede the delete by an
+	// entire object inventory, or longer for a running watch.
+	config, err := client.GetVersion(ctx)
+	if err != nil {
+		return probe.NewError(fmt.Errorf("reading versioning for retained bucket %q: %w", bucket, err.ToGoError()))
+	}
+	if config.Status == "" && len(config.ExcludedPrefixes) == 0 && !config.ExcludeFolders {
+		return nil // never versioned: ordinary removal
+	}
+	if !config.Enabled() && !config.Suspended() {
+		return probe.NewError(fmt.Errorf("unknown bucket versioning status %q", config.Status))
+	}
+	// SILO targets the null version of a directory object even when the
+	// bucket is enabled and ExcludeFolders is false.
+	if strings.HasSuffix(key, "/") {
+		return probe.NewError(errors.New("removing a directory object in this retained bucket could discard its null version"))
+	}
+	// Match SILO's versioning exclusions on the exact S3 key.
+	if config.Suspended() ||
+		slices.ContainsFunc(config.ExcludedPrefixes, func(p minio.ExcludedPrefix) bool {
+			return wildcard.MatchSimple(p.Prefix+"*", key)
+		}) {
+		return probe.NewError(errors.New("versioning is suspended for this key in the retained bucket and removal could discard a null version"))
+	}
+	return nil // enabled: the delete adds a new versioned marker
+}
+
 // doRemove - removes files on target.
 func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo) URLs {
 	if mj.opts.isFake {
@@ -467,6 +509,9 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo) 
 		clnt.AddUserAgent(uaMirrorAppName+":"+sURLs.SourceAlias, ReleaseTag)
 	} else {
 		clnt.AddUserAgent(uaMirrorAppName, ReleaseTag)
+	}
+	if err := mj.checkRetainedRemoval(ctx, &sURLs.TargetContent.URL); err != nil {
+		return sURLs.WithError(err)
 	}
 	contentCh := make(chan *ClientContent, 1)
 	contentCh <- &ClientContent{URL: *newClientURL(sURLs.TargetContent.URL.Path)}
@@ -1554,6 +1599,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 
 	if mirrorSrcBuckets || createDstBuckets {
 		mj.opts.failedBuckets = set.NewStringSet()
+		mj.retainedBuckets = make(map[string]Client)
 		// Reconcile buckets before comparing the objects inside them.
 		for d := range bucketDifference(ctx, srcClt, dstClt, mj.opts) {
 			if d.Error != nil {
@@ -1581,7 +1627,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 				if isFake {
 					continue
 				}
-				if err := removeMirrorBucket(ctx, path.Join(dstURL, bucket), mopts.excludeOptions); err != nil {
+				if err := mj.removeMirrorBucket(ctx, bucket); err != nil {
 					errorIf(err, "Unable to remove bucket `%s`.", bucket)
 					mj.opts.failedBuckets.Add(bucket)
 				}

@@ -1027,10 +1027,31 @@ func TestMirrorSkippedEntriesOnVolume(t *testing.T) {
 
 func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		denied bool
-	}{{"protected versions", false}, {"listing error", true}} {
+		name        string
+		configXML   string
+		folder      bool
+		shared      bool
+		denyListing bool
+		denyConfig  bool
+		wantRemove  bool
+	}{
+		{name: "enabled", configXML: "<Status>Enabled</Status>", wantRemove: true},
+		{name: "suspended", configXML: "<Status>Suspended</Status>"},
+		{name: "never versioned", wantRemove: true},
+		{name: "suspended prefix", configXML: "<Status>Enabled</Status><ExcludedPrefixes><Prefix>*/lost+found/</Prefix></ExcludedPrefixes>"},
+		{name: "enabled sibling", configXML: "<Status>Enabled</Status><ExcludedPrefixes><Prefix>*/lost/</Prefix></ExcludedPrefixes>", wantRemove: true},
+		{name: "enabled folder", configXML: "<Status>Enabled</Status>", folder: true},
+		{name: "excluded folder", configXML: "<Status>Enabled</Status><ExcludeFolders>true</ExcludeFolders>", folder: true},
+		{name: "unknown status", configXML: "<Status>Unknown</Status>"},
+		{name: "unreadable config", denyConfig: true},
+		{name: "listing error", denyListing: true},
+		{name: "ordinary removal without versioning permission", shared: true, denyConfig: true, wantRemove: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
+			key := "archive/lost+found/ordinary"
+			if tc.folder {
+				key += "/"
+			}
 			var versionLists atomic.Int32
 			var removed atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1039,22 +1060,35 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 					_, _ = io.WriteString(w, "<ListAllMyBucketsResult><Buckets><Bucket><Name>backup</Name></Bucket></Buckets></ListAllMyBucketsResult>")
 				case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
 					versionLists.Add(1)
-					if tc.denied && r.URL.Query().Get("key-marker") == "" {
+					if tc.denyListing && r.URL.Query().Get("key-marker") == "" {
 						_, _ = io.WriteString(w, "<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>mid</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker><Version><Key>early</Key><VersionId>v1</VersionId></Version></ListVersionsResult>")
 						return
 					}
-					if tc.denied {
+					if tc.denyListing {
 						w.WriteHeader(http.StatusForbidden)
 						_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>version listing denied</Message></Error>")
+						return
+					}
+					if tc.configXML == "" && tc.wantRemove {
+						_, _ = io.WriteString(w, "<ListVersionsResult><Version><Key>keep.txt</Key><VersionId>null</VersionId></Version>"+
+							"<Version><Key>"+key+"</Key><VersionId>null</VersionId></Version></ListVersionsResult>")
 						return
 					}
 					_, _ = io.WriteString(w, `<ListVersionsResult>
 						<Version><Key>archive/lost+found/keep.txt</Key><VersionId>previous</VersionId></Version>
 						<Version><Key>dir.bak/</Key><Size>27</Size><VersionId>old-marker-bytes</VersionId></Version>
 						<DeleteMarker><Key>dir.bak/</Key><VersionId>remove-marker</VersionId></DeleteMarker>
-						<Version><Key>archive/lost+found/ordinary</Key><VersionId>stale</VersionId></Version>
+						<Version><Key>`+key+`</Key><VersionId>current</VersionId><IsLatest>true</IsLatest></Version>
+						<Version><Key>`+key+`</Key><VersionId>null</VersionId></Version>
 						<DeleteMarker><Key>keep.txt</Key><VersionId>marker</VersionId><IsLatest>true</IsLatest></DeleteMarker>
 					</ListVersionsResult>`)
+				case r.Method == http.MethodGet && r.URL.Path == "/backup/" && r.URL.Query().Has("versioning"):
+					if tc.denyConfig {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>versioning denied</Message></Error>")
+						return
+					}
+					_, _ = io.WriteString(w, "<VersioningConfiguration>"+tc.configXML+"</VersioningConfiguration>")
 				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
 					var request struct {
 						Objects []struct {
@@ -1063,23 +1097,36 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 						} `xml:"Object"`
 					}
 					if err := xml.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Objects) != 1 ||
-						request.Objects[0].Key != "archive/lost+found/ordinary" || request.Objects[0].VersionID != "" {
+						request.Objects[0].Key != key || request.Objects[0].VersionID != "" {
 						t.Errorf("unexpected version deletion: %+v, %v", request.Objects, err)
 						w.WriteHeader(http.StatusBadRequest)
 						return
 					}
 					removed.Store(true)
-					_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>archive/lost+found/ordinary</Key></Deleted></DeleteResult>`)
+					_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>`+key+`</Key></Deleted></DeleteResult>`)
 				case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
-					_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>archive/lost+found/ordinary</Key><Size>3</Size></Contents></ListBucketResult>")
+					_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>"+key+"</Key><Size>3</Size></Contents></ListBucketResult>")
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					http.Error(w, "unexpected request", http.StatusBadRequest)
 				}
 			}))
 			defer server.Close()
-			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--exclude", "*/keep.txt", "--exclude", "*.bak", t.TempDir(), "b4")
-			if (result.exitCode != 0) != tc.denied || versionLists.Load() == 0 || (tc.denied && versionLists.Load() < 2) || removed.Load() == tc.denied {
+			source := t.TempDir()
+			if tc.shared {
+				if err := os.Mkdir(filepath.Join(source, "backup"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--exclude", "*/keep.txt", "--exclude", "*.bak", source, "b4")
+			wantLists := int32(1)
+			switch {
+			case tc.denyListing:
+				wantLists = 2 // error on the second page
+			case tc.shared:
+				wantLists = 0 // only orphan buckets need a version inventory
+			}
+			if (result.exitCode == 0) != tc.wantRemove || versionLists.Load() != wantLists || removed.Load() != tc.wantRemove {
 				t.Fatalf("version listing: exit=%d requests=%d removed=%t stdout=%s", result.exitCode, versionLists.Load(), removed.Load(), result.stdout)
 			}
 		})
