@@ -1525,6 +1525,7 @@ func TestMirrorWatchProtectsUnverifiedAlias(t *testing.T) {
 			t.Cleanup(server.Close)
 			opts := tc.opts
 			opts.skipErrors = true
+			opts.isOverwrite = true
 			job, done := startMirrorWatchTestJob(t, server.URL, "b4/bucket/", dst, opts)
 			select {
 			case <-job.watchReady:
