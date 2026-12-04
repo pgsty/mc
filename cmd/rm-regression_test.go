@@ -37,6 +37,89 @@ import (
 	"github.com/minio/mc/pkg/probe"
 )
 
+func TestRmResultMessage(t *testing.T) {
+	for _, tc := range []struct{ alias, bucket, object, want string }{
+		{"s3", "bucket", "/a//./b/../c/", "s3/bucket//a//./b/../c/"},
+		{"s3", "bucket", "", "s3/bucket"},
+		{"", "", "./local//file", "local/file"},
+	} {
+		result := RemoveResult{BucketName: tc.bucket}
+		result.ObjectName = tc.object
+		result.ObjectVersionID = "v1"
+		if got := rmResultMessage(tc.alias, result); got.Key != tc.want || got.VersionID != "v1" || got.DeleteMarker {
+			t.Errorf("receipt for %q: %+v", tc.object, got)
+		}
+	}
+	result := RemoveResult{BucketName: "bucket"}
+	result.ObjectName, result.ObjectVersionID = "directory/", "old"
+	result.DeleteMarker, result.DeleteMarkerVersionID = true, "marker"
+	if got := rmResultMessage("s3", result); got.Key != "s3/bucket/directory/" || !got.DeleteMarker || got.VersionID != "marker" {
+		t.Errorf("delete marker receipt: %+v", got)
+	}
+}
+
+func TestRmDirectoryReceiptCLI(t *testing.T) {
+	const target = "b4/bucket/"
+	keys := []string{"directory", "directory/", "directory/child"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+			io.WriteString(w, "<ListBucketResult>")
+			for _, key := range keys {
+				if strings.HasPrefix(key, r.URL.Query().Get("prefix")) {
+					fmt.Fprintf(w, "<Contents><Key>%s</Key><LastModified>2026-11-01T00:00:00Z</LastModified></Contents>", key)
+				}
+			}
+			io.WriteString(w, "</ListBucketResult>")
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			var request struct {
+				Keys []string `xml:"Object>Key"`
+			}
+			if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+			}
+			io.WriteString(w, "<DeleteResult>")
+			for _, key := range request.Keys {
+				fmt.Fprintf(w, "<Deleted><Key>%s</Key></Deleted>", key)
+			}
+			io.WriteString(w, "</DeleteResult>")
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name       string
+		args, keys []string
+	}{
+		{"single", []string{"rm", target + "directory/"}, []string{"directory/"}},
+		{"recursive", []string{"rm", "--recursive", "--force", target}, keys},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := []string{"MC_REGION=us-east-1", "MC_NO_COLOR=1"}
+			plain := runCLI(t, server.URL, env, tc.args...)
+			structured := runCLI(t, server.URL, env, append([]string{"--json"}, tc.args...)...)
+			var wantText strings.Builder
+			dec := json.NewDecoder(bytes.NewReader(structured.stdout))
+			for _, key := range tc.keys {
+				fmt.Fprintf(&wantText, "Removed `%s%s`.\n", target, key)
+				var msg rmMessage
+				if err := dec.Decode(&msg); err != nil || msg.Status != "success" || msg.Key != target+key {
+					t.Fatalf("unexpected receipt %+v (%v)", msg, err)
+				}
+			}
+			if structured.exitCode != 0 || dec.More() {
+				t.Errorf("JSON exit=%d stdout=%q stderr=%s", structured.exitCode, structured.stdout, structured.stderr)
+			}
+			if plain.exitCode != 0 || string(plain.stdout) != wantText.String() {
+				t.Errorf("text exit=%d stdout=%q stderr=%s", plain.exitCode, plain.stdout, plain.stderr)
+			}
+		})
+	}
+}
+
 func TestRmPurgeDryRunDoesNotDeleteLocalFile(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "object")
 	if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {

@@ -175,6 +175,21 @@ type rmMessage struct {
 	DryRun       bool       `json:"dryRun"`
 }
 
+func rmResultMessage(alias string, result RemoveResult) rmMessage {
+	var key string
+	if result.BucketName != "" && result.ObjectName != "" {
+		// Object names are opaque. Joining them as paths changes keys such as "directory/".
+		key = path.Join(alias, result.BucketName) + "/" + result.ObjectName
+	} else {
+		key = path.Join(alias, result.BucketName, result.ObjectName)
+	}
+	version := result.ObjectVersionID
+	if result.DeleteMarker {
+		version = result.DeleteMarkerVersionID
+	}
+	return rmMessage{Key: key, VersionID: version, DeleteMarker: result.DeleteMarker}
+}
+
 // Colorized message for console printing.
 func (r rmMessage) String() string {
 	msg := "Removed "
@@ -370,15 +385,7 @@ func removeSingle(url, versionID string, opts removeOpts) error {
 			}
 			return exitStatus(globalErrorExitStatus)
 		}
-		msg := rmMessage{
-			Key:       path.Join(targetAlias, result.BucketName, result.ObjectName),
-			VersionID: result.ObjectVersionID,
-		}
-		if result.DeleteMarker {
-			msg.DeleteMarker = true
-			msg.VersionID = result.DeleteMarkerVersionID
-		}
-		printMsg(msg)
+		printMsg(rmResultMessage(targetAlias, result))
 	}
 	return removeErr
 }
@@ -475,15 +482,7 @@ func listAndRemove(url string, opts removeOpts) error {
 			}
 			return item
 		}
-		msg := rmMessage{
-			Key:       path.Join(targetAlias, result.BucketName, result.ObjectName),
-			VersionID: result.ObjectVersionID,
-		}
-		if result.DeleteMarker {
-			msg.DeleteMarker = true
-			msg.VersionID = result.DeleteMarkerVersionID
-		}
-		printMsg(msg)
+		printMsg(rmResultMessage(targetAlias, result))
 		return true
 	}
 	// Cancel before closing the input: closing it alone would submit a partial
