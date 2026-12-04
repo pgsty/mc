@@ -332,6 +332,18 @@ func TestMirrorFinishesIndependentReplacements(t *testing.T) {
 	}))
 	defer server.Close()
 	result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--max-workers", "1", "b4/bucket/", dst)
+	if !testMirrorExclusiveDirectory(t) {
+		if result.exitCode != 1 {
+			t.Fatalf("unsupported replacement: exit %d, %s", result.exitCode, result.stdout)
+		}
+		for i := range 8 {
+			got, err := os.ReadFile(filepath.Join(dst, fmt.Sprintf("tree-%02d", i)))
+			if err != nil || string(got) != "backup" {
+				t.Fatalf("original %d: %q, %v", i, got, err)
+			}
+		}
+		return
+	}
 	if result.exitCode != 0 {
 		t.Fatalf("mirror exit %d: %s", result.exitCode, result.stdout)
 	}
