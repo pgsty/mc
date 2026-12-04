@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Plain `rb` uses a non-recursive bucket deletion or a local directory removal.
+  If another writer adds an object, or the bucket still has versions or delete
+  markers, the command exits with an error and preserves the data. Scripts
+  that intend to remove contents must pass `--force`. Removing an entire S3
+  alias also requires `--dangerous`.
+
 ## RELEASE.2026-11-12T00-00-00Z — 2026-11-12
 
 Package version: `20261112000000.0.0`. Publication status and artifacts are

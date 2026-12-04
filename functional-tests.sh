@@ -268,7 +268,7 @@ function test_rb() {
 	bucket2="mc-test-bucket-$RANDOM-2"
 	object_name="mc-test-object-$RANDOM"
 
-	# Tets rb when the bucket is empty
+	# Test rb when the bucket is empty
 	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd mb "${SERVER_ALIAS}/${bucket1}"
 	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd rb "${SERVER_ALIAS}/${bucket1}"
 
@@ -276,6 +276,19 @@ function test_rb() {
 	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd mb "${SERVER_ALIAS}/${bucket1}"
 	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd cp "${FILE_1_MB}" "${SERVER_ALIAS}/${bucket1}/${object_name}"
 	assert_failure "$start_time" "${FUNCNAME[0]}" mc_cmd rb "${SERVER_ALIAS}/${bucket1}"
+	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd rb --force "${SERVER_ALIAS}/${bucket1}"
+
+	# A delete marker hides the object from ordinary listings. Both the marker
+	# and its previous version must survive a refused plain rb.
+	local versioned="${SERVER_ALIAS}/${bucket1}/${object_name}" restored="$WORK_DIR/rb-restored-$RANDOM"
+	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd mb --with-versioning "${SERVER_ALIAS}/${bucket1}"
+	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd cp "$FILE_1_MB" "$versioned"
+	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd rm "$versioned"
+	assert_failure "$start_time" "${FUNCNAME[0]}" mc_cmd rb "${SERVER_ALIAS}/${bucket1}"
+	assert_failure "$start_time" "${FUNCNAME[0]}" mc_cmd stat "$versioned"
+	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd undo "$versioned"
+	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd cp "$versioned" "$restored"
+	assert_success "$start_time" "${FUNCNAME[0]}" check_md5sum "$FILE_1_MB_MD5SUM" "$restored"
 	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd rb --force "${SERVER_ALIAS}/${bucket1}"
 
 	# Test rb with --force and --dangerous to remove a site content
