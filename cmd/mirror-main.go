@@ -943,24 +943,27 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			names := mj.watchNames.watchExcluded
 			tracked := names.keys.Contains(objectKey)
 			present := created
+			var statErr *probe.Error
 			hasMetadataExclusions := len(mj.opts.excludeStorageClasses) != 0 || mj.opts.olderThan != "" || mj.opts.newerThan != ""
 			if sourceAlias != "" && (tracked || excludedByName || hasMetadataExclusions) {
 				// A version removal can expose an older object, even for an untracked name.
-				current, err := mj.currentSourceObject(ctx, sourceAlias, *sourceURL)
-				if err != nil {
-					mj.statusCh <- URLs{Error: err}
-					continue
-				}
+				var current *ClientContent
+				current, statErr = mj.currentSourceObject(ctx, sourceAlias, *sourceURL)
 				present = current != nil
 				if present {
 					excluded = excludedByName || slices.Contains(mj.opts.excludeStorageClasses, current.StorageClass) ||
 						isOlder(current.Time, mj.opts.olderThan) || isNewer(current.Time, mj.opts.newerThan)
 				}
 			}
-			if protect := present && excluded; protect != tracked {
+			// With --skip-errors, even a newly seen spelling must guard its aliases until HEAD succeeds.
+			if protect := statErr != nil || (present && excluded); protect != tracked {
 				mj.parallel.barrierSync.Lock()
 				names.update(objectKey, protect)
 				mj.parallel.barrierSync.Unlock()
+			}
+			if statErr != nil {
+				mj.statusCh <- URLs{Error: statErr}
+				continue
 			}
 			// Retiring an exclusion leaves its backup in place for the next selected event.
 			if (created && !present) || (deleteEvent && (present || tracked)) {

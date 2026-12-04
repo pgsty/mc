@@ -1496,6 +1496,87 @@ func TestMirrorWatchExcludedVersionState(t *testing.T) {
 	}
 }
 
+func TestMirrorWatchProtectsUnverifiedAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		event  notification.EventType
+		opts   mirrorOptions
+		status int
+	}{
+		{"first create denied", notification.ObjectCreatedPut, mirrorOptions{excludeOptions: []string{"REPORT"}}, http.StatusForbidden},
+		{"marker removal during outage", notification.ObjectRemovedDelete, mirrorOptions{excludeStorageClasses: []string{"REDUCED_REDUNDANCY"}}, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			initial := mirrorObjectServer(t, []string{"report", "keep"})
+			var gone atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead && r.URL.Path == "/bucket/REPORT" {
+					if gone.Load() {
+						w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+						w.WriteHeader(http.StatusNotFound)
+					} else {
+						w.WriteHeader(tc.status)
+					}
+					return
+				}
+				initial.Config.Handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			opts := tc.opts
+			opts.skipErrors = true
+			job, done := startMirrorWatchTestJob(t, server.URL, "b4/bucket/", dst, opts)
+			select {
+			case <-job.watchReady:
+			case <-done:
+				t.Fatal("initial download failed")
+			case <-time.After(5 * time.Second):
+				t.Fatal("initial download did not finish")
+			}
+			if job.watchNames.watchExcluded.keys.Contains("REPORT") {
+				t.Fatal("initial listing already tracked REPORT")
+			}
+			if err := os.WriteFile(filepath.Join(dst, "report"), []byte("backup"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dst, "keep")); err != nil {
+				t.Fatal(err)
+			}
+			wantReport := "backup"
+			if _, err := os.Stat(filepath.Join(dst, "REPORT")); os.IsNotExist(err) {
+				wantReport = "remote-report" // Distinct local files need no alias protection.
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			event := func(kind notification.EventType, key string) EventInfo {
+				return EventInfo{Type: kind, Path: server.URL + "/bucket/" + key, Size: int64(len("remote-" + key))}
+			}
+			check := func(protected bool, report string) {
+				t.Helper()
+				job.parallel.barrierSync.Lock()
+				defer job.parallel.barrierSync.Unlock()
+				if got := job.watchNames.watchExcluded.keys.Contains("REPORT"); got != protected {
+					t.Errorf("REPORT protected = %t, want %t", got, protected)
+				}
+				for key, want := range map[string]string{"report": report, "keep": "remote-keep"} {
+					if got, err := os.ReadFile(filepath.Join(dst, key)); err != nil || string(got) != want {
+						t.Errorf("%s = %q, %v; want %q", key, got, err, want)
+					}
+				}
+			}
+			job.watchMirrorEvents(t.Context(), []EventInfo{
+				event(tc.event, "REPORT"), event(notification.ObjectCreatedPut, "report"), event(notification.ObjectCreatedPut, "keep"),
+			})
+			check(true, wantReport)
+			gone.Store(true)
+			job.watchMirrorEvents(t.Context(), []EventInfo{
+				event(notification.ObjectRemovedDeleteMarkerCreated, "REPORT"), event(notification.ObjectCreatedPut, "report"),
+			})
+			check(false, "remote-report")
+		})
+	}
+}
+
 func TestMirrorWatchDuringListing(t *testing.T) {
 	for _, tc := range []struct {
 		fail, local, overwrite bool
