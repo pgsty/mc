@@ -323,7 +323,7 @@ func (n *mirrorNames) observeRemote(key string, unmatched bool, buckets set.Stri
 		other := choice.source
 		// Exact matches already use the right spelling. Top-level bucket
 		// names have been checked and aligned by bucket reconciliation.
-		if unmatched && other == "" && !(i == 0 && buckets.Contains(name)) {
+		if unmatched && other == "" && (i != 0 || !buckets.Contains(name)) {
 			local, err := n.dirs[i].localAlias(name)
 			if err != nil {
 				return err

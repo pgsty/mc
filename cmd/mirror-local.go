@@ -372,15 +372,15 @@ func (s *mirrorStage) replace(listed *ClientContent, publish func() error) error
 		} else if errors.Is(restore, os.ErrExist) {
 			return errors.Join(err, s.recoveryError())
 		}
-		if restore := s.parent.Link(backup, s.target); restore == nil {
+		restore := s.parent.Link(backup, s.target)
+		if restore == nil {
 			linked, checkErr := s.parent.Lstat(s.target)
 			if checkErr != nil || !os.SameFile(info, linked) {
 				return errors.Join(err, checkErr, s.recoveryError())
 			}
 			return errors.Join(err, s.dir.Remove("original"))
-		} else {
-			err = errors.Join(err, restore)
 		}
+		err = errors.Join(err, restore)
 	}
 	return errors.Join(err, statErr, s.recoveryError())
 }

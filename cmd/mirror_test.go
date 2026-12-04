@@ -1211,12 +1211,12 @@ func TestMirrorWatchProtectsExcludedAlias(t *testing.T) {
 		evt(notification.ObjectRemovedDelete, "report"), evt(notification.ObjectCreatedPut, "keep"),
 	})
 	job.parallel.barrierSync.Lock()
-	job.parallel.barrierSync.Unlock()
 	for name, want := range map[string]string{"report": "backup", "keep": "remote-keep"} {
 		if b, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(b) != want {
 			t.Errorf("%s = %q, %v", name, b, err)
 		}
 	}
+	job.parallel.barrierSync.Unlock()
 	// A current deletion of the excluded spelling releases the backup.
 	removed.Store(true)
 	job.watchMirrorEvents(t.Context(), []EventInfo{evt(notification.ObjectRemovedDelete, "REPORT"), evt(notification.ObjectCreatedPut, "report")})

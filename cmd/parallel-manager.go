@@ -283,7 +283,6 @@ func newParallelManager(resultCh chan URLs, maxWorkers int) *ParallelManager {
 		maxMem:        availableMemory(),
 		maxWorkers:    maxWorkers,
 	}
-
 }
 
 func (p *ParallelManager) startWorkers() {
