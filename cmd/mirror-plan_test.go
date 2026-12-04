@@ -1025,7 +1025,6 @@ func TestMirrorInterruptedReplacementRecovery(t *testing.T) {
 			t.Fatalf("exit=%d bytes=%q err=%v %s", r.exitCode, b, err, r.stdout)
 		}
 	}
-
 }
 
 func TestMirrorIgnoresActiveReplacement(t *testing.T) {
