@@ -52,6 +52,12 @@
   Repeated uploads from a normalization-insensitive filesystem reuse an
   equivalent Unicode spelling already present in S3. Distinct S3 keys that
   would map to one local source entry cause a conflict.
+- When downloading to a filesystem, a nonempty S3 key ending in a slash
+  cannot be represented as a directory. Mirror reports the conflict and
+  keeps the local backup. Replacing a file with a populated directory
+  requires a rename that refuses to overwrite a concurrent save. On FreeBSD,
+  NetBSD, OpenBSD, Solaris, and filesystems that lack that operation, mirror
+  reports an error and leaves the original file in place.
 
 ## RELEASE.2026-11-12T00-00-00Z — 2026-11-12
 
