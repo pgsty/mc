@@ -335,7 +335,7 @@ func (f *fsClient) Select(_ context.Context, _ string, _ encrypt.ServerSide, _ S
 }
 
 // Watches for all fs events on an input path.
-func (f *fsClient) Watch(_ context.Context, options WatchOptions) (*WatchObject, *probe.Error) {
+func (f *fsClient) Watch(ctx context.Context, options WatchOptions) (*WatchObject, *probe.Error) {
 	eventChan := make(chan []EventInfo)
 	errorChan := make(chan *probe.Error)
 	doneChan := make(chan struct{})
@@ -365,64 +365,55 @@ func (f *fsClient) Watch(_ context.Context, options WatchOptions) (*WatchObject,
 		recursivePath = f.PathURL.Path + "..."
 	}
 	if e := notify.Watch(recursivePath, in, fsEvents...); e != nil {
+		close(in)
 		return nil, probe.NewError(e)
 	}
 
-	// wait for doneChan to close the watcher, eventChan and errorChan
 	go func() {
-		<-doneChan
-
-		close(eventChan)
-		close(errorChan)
+		select {
+		case <-doneChan:
+		case <-ctx.Done():
+		}
 		notify.Stop(in)
-		// At this point, notify is guaranteed to not write
-		// in 'in' channel so we can close it.
 		close(in)
 	}()
 
-	timeFormatFS := "2006-01-02T15:04:05.000Z"
-
-	// Get fsnotify notifications for events and errors, and sent them
-	// using eventChan and errorChan
+	const timeFormatFS = "2006-01-02T15:04:05.000Z"
 	go func() {
+		defer close(eventChan)
+		defer close(errorChan)
+		defer func() {
+			// Let PipeChan finish forwarding buffered events after a stop.
+			for range out {
+			}
+		}()
 		for event := range out {
 			if isIgnoredFile(event.Path()) {
 				continue
 			}
-			var i os.FileInfo
-			if IsPutEvent(event.Event()) {
-				// Look for any writes, send a response to indicate a full copy.
-				var e error
-				i, e = os.Stat(event.Path())
-				if e != nil {
-					if os.IsNotExist(e) {
-						continue
+			update := EventInfo{Path: event.Path(), Time: UTCNow().Format(timeFormatFS)}
+			switch {
+			case IsPutEvent(event.Event()):
+				info, err := os.Stat(event.Path())
+				if err != nil {
+					if !os.IsNotExist(err) && !sendWatchUpdate(ctx, doneChan, errorChan, probe.NewError(err)) {
+						return
 					}
-					errorChan <- probe.NewError(e)
 					continue
 				}
-				if i.IsDir() {
-					// we want files
+				if info.IsDir() {
 					continue
 				}
-				eventChan <- []EventInfo{{
-					Time: UTCNow().Format(timeFormatFS),
-					Size: i.Size(),
-					Path: event.Path(),
-					Type: notification.ObjectCreatedPut,
-				}}
-			} else if IsDeleteEvent(event.Event()) {
-				eventChan <- []EventInfo{{
-					Time: UTCNow().Format(timeFormatFS),
-					Path: event.Path(),
-					Type: notification.ObjectRemovedDelete,
-				}}
-			} else if IsGetEvent(event.Event()) {
-				eventChan <- []EventInfo{{
-					Time: UTCNow().Format(timeFormatFS),
-					Path: event.Path(),
-					Type: notification.ObjectAccessedGet,
-				}}
+				update.Type, update.Size = notification.ObjectCreatedPut, info.Size()
+			case IsDeleteEvent(event.Event()):
+				update.Type = notification.ObjectRemovedDelete
+			case IsGetEvent(event.Event()):
+				update.Type = notification.ObjectAccessedGet
+			default:
+				continue
+			}
+			if !sendWatchUpdate(ctx, doneChan, eventChan, []EventInfo{update}) {
+				return
 			}
 		}
 	}()

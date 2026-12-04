@@ -67,6 +67,17 @@ func (w *WatchObject) Errors() chan *probe.Error {
 	return w.ErrorChan
 }
 
+// A stopped subscription can still have a pending event or error and no reader.
+func sendWatchUpdate[T any](ctx context.Context, done <-chan struct{}, dst chan<- T, value T) bool {
+	select {
+	case dst <- value:
+		return true
+	case <-done:
+	case <-ctx.Done():
+	}
+	return false
+}
+
 // Watcher can be used to have one or multiple clients watch for notifications
 type Watcher struct {
 	sessionStartTime time.Time

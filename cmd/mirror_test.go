@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/mc/pkg/probe"
@@ -55,6 +56,29 @@ func TestMirrorDefersWorkersAndStatusUntilExecution(t *testing.T) {
 	job.parallel.startWorkers()
 	if got := atomic.LoadUint32(&job.parallel.workersNum); got != 1 {
 		t.Fatalf("workers at execution: %d, want 1", got)
+	}
+}
+
+func TestWatchDeliveryStopsWithoutReader(t *testing.T) {
+	for _, stop := range []string{"subscription", "context"} {
+		t.Run(stop, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan struct{})
+				result := make(chan bool, 1)
+				go func() { result <- sendWatchUpdate(ctx, done, make(chan []EventInfo), []EventInfo{{Path: "report"}}) }()
+				synctest.Wait()
+				if stop == "subscription" {
+					close(done)
+				} else {
+					cancel()
+				}
+				if <-result {
+					t.Fatal("delivered an event without a reader")
+				}
+			})
+		})
 	}
 }
 
