@@ -1253,6 +1253,10 @@ type RemoveResult struct {
 	Err        *probe.Error
 }
 
+func s3RemoveResult(bucket string, status minio.RemoveObjectResult) RemoveResult {
+	return RemoveResult{BucketName: bucket, RemoveObjectResult: status, Err: probe.NewError(status.Err)}
+}
+
 // Remove - remove object or bucket(s).
 func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isBypass, isForceDel bool, contentCh <-chan *ClientContent) <-chan RemoveResult {
 	resultCh := make(chan RemoveResult)
@@ -1301,10 +1305,8 @@ func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isB
 		for {
 			select {
 			case <-ctx.Done():
-				resultCh <- RemoveResult{
-					Err: probe.NewError(ctx.Err()),
-				}
-				return
+				resultCh <- RemoveResult{Err: probe.NewError(ctx.Err())}
+				goto breakout // Drain any acknowledgements already received by the SDK.
 			case content, ok := <-contentCh:
 				if !ok {
 					goto breakout
@@ -1337,24 +1339,14 @@ func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isB
 					}
 
 					for removeStatus := range statusCh {
-						if removeStatus.Err != nil {
-							resultCh <- RemoveResult{
-								BucketName: bucket,
-								Err:        probe.NewError(removeStatus.Err),
-							}
-						} else {
-							resultCh <- RemoveResult{
-								BucketName:         bucket,
-								RemoveObjectResult: removeStatus,
-							}
-						}
+						resultCh <- s3RemoveResult(prevBucket, removeStatus)
 					}
 
 					// Remove bucket if it qualifies.
 					if isRemoveBucket && !isIncomplete {
 						if e := c.api.RemoveBucket(ctx, prevBucket); e != nil {
 							resultCh <- RemoveResult{
-								BucketName: bucket,
+								BucketName: prevBucket,
 								Err:        probe.NewError(e),
 							}
 							return
@@ -1382,18 +1374,14 @@ func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isB
 							VersionID: objectVersionID,
 						}:
 							sent = true
-						case removeStatus := <-statusCh:
-							if removeStatus.Err != nil {
-								resultCh <- RemoveResult{
-									BucketName: bucket,
-									Err:        probe.NewError(removeStatus.Err),
+						case removeStatus, ok := <-statusCh:
+							if !ok {
+								if objectsCh != nil {
+									close(objectsCh)
 								}
-							} else {
-								resultCh <- RemoveResult{
-									BucketName:         bucket,
-									RemoveObjectResult: removeStatus,
-								}
+								return
 							}
+							resultCh <- s3RemoveResult(bucket, removeStatus)
 						}
 					}
 				} else {
@@ -1414,29 +1402,11 @@ func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isB
 		// Write remove objects status to resultCh
 		if statusCh != nil {
 			for removeStatus := range statusCh {
-				if removeStatus.Err != nil {
-					removeStatus.Err = errors.New(strings.Replace(
-						removeStatus.Err.Error(), "Object is WORM protected",
-						"Object, '"+removeStatus.ObjectName+" (Version ID="+
-							removeStatus.ObjectVersionID+")' is WORM protected", 1))
-
-					// If the removeStatus error message is:
-					// "Object is WORM protected and cannot be overwritten",
-					// it is too generic. We have the object's name and vid.
-					// Adding the object's name and version id into the error msg
-					resultCh <- RemoveResult{
-						Err: probe.NewError(removeStatus.Err),
-					}
-				} else {
-					resultCh <- RemoveResult{
-						BucketName:         prevBucket,
-						RemoveObjectResult: removeStatus,
-					}
-				}
+				resultCh <- s3RemoveResult(prevBucket, removeStatus)
 			}
 		}
 		// Remove last bucket if it qualifies.
-		if isRemoveBucket && prevBucket != "" && !isIncomplete {
+		if ctx.Err() == nil && isRemoveBucket && prevBucket != "" && !isIncomplete {
 			if e := c.api.RemoveBucket(ctx, prevBucket); e != nil {
 				resultCh <- RemoveResult{
 					BucketName: prevBucket,

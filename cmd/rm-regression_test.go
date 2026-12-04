@@ -256,22 +256,46 @@ func TestRmForceMissingPrefixStillSucceeds(t *testing.T) {
 
 func TestRmWORMFailureCLI(t *testing.T) {
 	const wormMessage = "Object is WORM protected and cannot be overwritten"
-	// Exceed the SDK's 1000-object delete batch so the WORM error arrives
-	// while more objects are being queued, before the final result drain.
-	const objectCount = 1005
-	for _, mode := range []string{"text", "json"} {
-		t.Run(mode, func(t *testing.T) {
-			var removed, rejected atomic.Int32
+	// With exactly 1001 inputs the CLI has closed its input by the time it
+	// reads the first batch's results. Two rejections exceed the SDK result
+	// channel's single slot, forcing one through S3Client's send loop.
+	for _, tc := range []struct {
+		name        string
+		count, held int
+		versions    bool
+		batchError  string
+	}{
+		{name: "text", count: 1005, held: 1},
+		{name: "json", count: 1005, held: 1},
+		{name: "final-drain", count: 1001, held: 2, versions: true},
+		{name: "batch-denied", count: 1005, batchError: wormMessage},
+		{name: "truncated-response", count: 1005, batchError: io.ErrUnexpectedEOF.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var removed, rejected, batches atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/xml")
 				switch {
+				case r.Method == http.MethodGet && r.URL.Query().Has("versions") && tc.versions:
+					start, end := 0, 1000
+					if r.URL.Query().Get("key-marker") != "" {
+						start, end = 1000, tc.count
+					}
+					fmt.Fprintf(w, "<ListVersionsResult><IsTruncated>%t</IsTruncated>", end < tc.count)
+					if end < tc.count {
+						io.WriteString(w, "<NextKeyMarker>object-0999</NextKeyMarker><NextVersionIdMarker>v999</NextVersionIdMarker>")
+					}
+					for i := start; i < end; i++ {
+						fmt.Fprintf(w, "<Version><Key>object-%04d</Key><VersionId>v%d</VersionId><LastModified>2026-11-01T00:00:00Z</LastModified><Size>1</Size></Version>", i, i)
+					}
+					io.WriteString(w, "</ListVersionsResult>")
 				case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
 					start, end := 0, 1000
 					if r.URL.Query().Get("continuation-token") == "next" {
-						start, end = 1000, objectCount
+						start, end = 1000, tc.count
 					}
-					_, _ = fmt.Fprintf(w, `<ListBucketResult><Name>bucket</Name><IsTruncated>%t</IsTruncated>`, end < objectCount)
-					if end < objectCount {
+					_, _ = fmt.Fprintf(w, `<ListBucketResult><Name>bucket</Name><IsTruncated>%t</IsTruncated>`, end < tc.count)
+					if end < tc.count {
 						_, _ = io.WriteString(w, `<NextContinuationToken>next</NextContinuationToken>`)
 					}
 					for i := start; i < end; i++ {
@@ -279,8 +303,25 @@ func TestRmWORMFailureCLI(t *testing.T) {
 					}
 					_, _ = io.WriteString(w, `</ListBucketResult>`)
 				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					batches.Add(1)
+					if r.Header.Get("X-Amz-Bypass-Governance-Retention") != "" {
+						t.Error("removal bypassed retention")
+					}
+					if tc.name == "truncated-response" {
+						w.Header().Set("Content-Length", "1024")
+						io.WriteString(w, "<DeleteResult>")
+						return
+					}
+					if tc.batchError != "" {
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprintf(w, "<Error><Code>AccessDenied</Code><Message>%s</Message></Error>", wormMessage)
+						return
+					}
 					var request struct {
-						Objects []struct{ Key string } `xml:"Object"`
+						Objects []struct {
+							Key       string
+							VersionID string `xml:"VersionId"`
+						} `xml:"Object"`
 					}
 					if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
 						t.Errorf("decode delete request: %v", err)
@@ -289,12 +330,12 @@ func TestRmWORMFailureCLI(t *testing.T) {
 					}
 					_, _ = io.WriteString(w, `<DeleteResult>`)
 					for _, object := range request.Objects {
-						if object.Key == "object-0000" {
+						if object.Key == "object-0000" || (tc.held == 2 && object.Key == "object-0001") {
 							rejected.Add(1)
-							_, _ = fmt.Fprintf(w, `<Error><Key>%s</Key><Code>AccessDenied</Code><Message>%s</Message></Error>`, object.Key, wormMessage)
+							_, _ = fmt.Fprintf(w, `<Error><Key>%s</Key><VersionId>%s</VersionId><Code>AccessDenied</Code><Message>%s</Message></Error>`, object.Key, object.VersionID, wormMessage)
 						} else {
 							removed.Add(1)
-							_, _ = fmt.Fprintf(w, `<Deleted><Key>%s</Key></Deleted>`, object.Key)
+							_, _ = fmt.Fprintf(w, `<Deleted><Key>%s</Key><VersionId>%s</VersionId></Deleted>`, object.Key, object.VersionID)
 						}
 					}
 					_, _ = io.WriteString(w, `</DeleteResult>`)
@@ -305,23 +346,45 @@ func TestRmWORMFailureCLI(t *testing.T) {
 			}))
 			defer server.Close()
 			args := []string{"rm", "--recursive", "--force", "b4/bucket/"}
-			if mode == "json" {
+			if tc.versions {
+				args = []string{"rm", "--recursive", "--force", "--versions", "--non-current", "b4/bucket/"}
+			}
+			if tc.name == "json" {
 				args = append([]string{"--json"}, args...)
 			}
 			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
 			if result.exitCode != 1 {
 				t.Errorf("exit=%d, want 1; stderr=%s", result.exitCode, result.stderr)
 			}
-			if removed.Load() != objectCount-1 || rejected.Load() != 1 {
+			if tc.batchError != "" {
+				if batches.Load() != 1 || len(result.stdout) != 0 || bytes.Count(result.stderr, []byte(tc.batchError)) != 1 {
+					t.Errorf("whole-request failure: batches=%d stdout=%s stderr=%s", batches.Load(), result.stdout, result.stderr)
+				}
+				return
+			}
+			if int(removed.Load()) != tc.count-tc.held || int(rejected.Load()) != tc.held {
 				t.Errorf("removed=%d rejected=%d; independent removals must continue", removed.Load(), rejected.Load())
 			}
-			const lastKey = "b4/bucket/object-1004"
-			if mode == "text" {
-				if strings.Count(string(result.stdout), "Removed `") != objectCount-1 ||
-					!strings.Contains(string(result.stdout), "Removed `"+lastKey+"`.") ||
-					strings.Contains(string(result.stdout), "Removed `b4/bucket/object-0000`.") ||
+			lastKey := fmt.Sprintf("b4/bucket/object-%04d", tc.count-1)
+			if tc.name != "json" {
+				lastMessage := fmt.Sprintf("Removed `%s`.", lastKey)
+				if tc.versions {
+					lastMessage = fmt.Sprintf("Removed `%s` (versionId=v%d).", lastKey, tc.count-1)
+				}
+				if strings.Count(string(result.stdout), "Removed `") != tc.count-tc.held ||
+					!strings.Contains(string(result.stdout), lastMessage) ||
+					strings.Contains(string(result.stdout), "Removed `b4/bucket/object-0000`") ||
+					!strings.Contains(string(result.stderr), "b4/bucket/object-0000") ||
 					!strings.Contains(string(result.stderr), wormMessage) {
 					t.Errorf("missing or incorrect text removal reports; stderr=%s", result.stderr)
+				}
+				if tc.versions {
+					for i := range tc.held {
+						want := fmt.Sprintf("`b4/bucket/object-%04d` (versionId=v%d)", i, i)
+						if !bytes.Contains(result.stderr, []byte(want)) {
+							t.Errorf("missing rejected version %s: %s", want, result.stderr)
+						}
+					}
 				}
 				return
 			}
@@ -347,17 +410,62 @@ func TestRmWORMFailureCLI(t *testing.T) {
 					}
 				case "error":
 					failures++
-					if !bytes.Contains(record.Error, []byte(wormMessage)) {
+					if !bytes.Contains(record.Error, []byte(wormMessage)) || !bytes.Contains(record.Error, []byte("b4/bucket/object-0000")) {
 						t.Errorf("missing WORM error: %s", record.Error)
 					}
 				default:
 					t.Errorf("unexpected status: %s", record.Status)
 				}
 			}
-			if successes != objectCount-1 || failures != 1 || !lastRemoved {
+			if successes != tc.count-tc.held || failures != tc.held || !lastRemoved {
 				t.Errorf("successes=%d failures=%d lastRemoved=%t", successes, failures, lastRemoved)
 			}
 		})
+	}
+}
+
+// Before the adapter can accept key 1002, the SDK must have received the
+// first batch's results and accepted key 1001 into its next, partial batch.
+func TestRmLateListingFailure(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+			start, end, next := 0, 1000, "tail"
+			switch r.URL.Query().Get("continuation-token") {
+			case "tail":
+				start, end, next = 1000, 1002, "fail"
+			case "fail":
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>listing stopped</Message></Error>")
+				return
+			}
+			fmt.Fprintf(w, "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>%s</NextContinuationToken>", next)
+			for i := start; i < end; i++ {
+				fmt.Fprintf(w, "<Contents><Key>k%04d</Key><LastModified>2026-11-01T00:00:00Z</LastModified></Contents>", i)
+			}
+			io.WriteString(w, "</ListBucketResult>")
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			if posts.Add(1) != 1 {
+				t.Error("listing failure flushed the partial delete batch")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			io.WriteString(w, "<DeleteResult>")
+			for i := range 1000 {
+				fmt.Fprintf(w, "<Deleted><Key>k%04d</Key></Deleted>", i)
+			}
+			io.WriteString(w, "</DeleteResult>")
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "rm", "--recursive", "--force", "b4/bucket/")
+	reports := bytes.Count(result.stdout, []byte("Removed `"))
+	if result.exitCode != 1 || posts.Load() != 1 || reports != 1000 || !bytes.Contains(result.stderr, []byte("listing stopped")) {
+		t.Fatalf("exit=%d posts=%d reports=%d stderr=%s", result.exitCode, posts.Load(), reports, result.stderr)
 	}
 }
 
