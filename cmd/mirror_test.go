@@ -33,6 +33,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -98,6 +99,67 @@ func TestMirrorInvalidDestinationStopsWatcher(t *testing.T) {
 	case <-subscription.DoneChan:
 	default:
 		t.Fatal("subscription still active after destination error")
+	}
+}
+
+func TestMirrorRemoveUserAgent(t *testing.T) {
+	// All requests use the same endpoint and credentials. The target bucket
+	// identifies the expected source tag independently of the received header.
+	sources := map[string]string{"first": "east", "second": "west", "local": ""}
+	var removes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		app := filepath.Base(os.Args[0])
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/source/key":
+			w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			alias, ok := sources[strings.Trim(r.URL.Path, "/")]
+			if !ok {
+				t.Errorf("unexpected delete bucket %s", r.URL.Path)
+			}
+			app = uaMirrorAppName
+			if alias != "" {
+				app += ":" + alias
+			}
+			removes.Add(1)
+			io.WriteString(w, "<DeleteResult><Deleted><Key>key</Key></Deleted></DeleteResult>")
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if ua := r.UserAgent(); !strings.HasSuffix(ua, " "+app+"/"+ReleaseTag) {
+			t.Errorf("%s %s User-Agent = %q, want app %q", r.Method, r.URL.Path, ua, app)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("MC_REGION", "us-east-1")
+	t.Setenv("MC_HOST_b4", "http://access:secret@"+strings.TrimPrefix(server.URL, "http://"))
+	ordinary, err := newClient("b4/source/key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := func() {
+		if _, err := ordinary.Stat(t.Context(), StatOptions{headOnly: true}); err != nil {
+			t.Error(err)
+		}
+	}
+	var workers sync.WaitGroup
+	workers.Go(head)
+	job := &mirrorJob{status: &QuietStatus{}}
+	for bucket, alias := range sources {
+		workers.Go(func() {
+			target := newClientURL(server.URL + "/" + bucket + "/key")
+			urls := URLs{SourceAlias: alias, TargetAlias: "b4", TargetContent: &ClientContent{URL: *target}}
+			if result := job.doRemove(t.Context(), urls, EventInfo{}, "key"); result.Error != nil {
+				t.Error(result.Error)
+			}
+		})
+	}
+	workers.Wait()
+	head() // A removal must not retag an already cached ordinary client.
+	if got := removes.Load(); int(got) != len(sources) {
+		t.Errorf("received %d delete requests, want %d", got, len(sources))
 	}
 }
 

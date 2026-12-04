@@ -526,14 +526,19 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 
 	// Construct proper path with alias.
 	targetWithAlias := filepath.Join(sURLs.TargetAlias, sURLs.TargetContent.URL.Path)
-	clnt, pErr := newClient(targetWithAlias)
+	config, pErr := s3AliasConfig(targetWithAlias)
 	if pErr != nil {
 		return sURLs.WithError(pErr)
 	}
+	// The factory keys SDK clients by app info. Select the removal identity
+	// before lookup so ordinary requests keep their own User-Agent.
+	config.AppName = uaMirrorAppName
 	if sURLs.SourceAlias != "" {
-		clnt.AddUserAgent(uaMirrorAppName+":"+sURLs.SourceAlias, ReleaseTag)
-	} else {
-		clnt.AddUserAgent(uaMirrorAppName, ReleaseTag)
+		config.AppName += ":" + sURLs.SourceAlias
+	}
+	clnt, pErr := S3New(config)
+	if pErr != nil {
+		return sURLs.WithError(pErr.Trace(config.Alias, config.HostURL))
 	}
 	if err := mj.checkRetainedRemoval(ctx, &sURLs.TargetContent.URL); err != nil {
 		return sURLs.WithError(err)
