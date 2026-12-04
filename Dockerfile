@@ -7,7 +7,7 @@ ENV CGO_ENABLED 0
 
 WORKDIR /src
 
-RUN apk add -U --no-cache ca-certificates
+RUN apk add -U --no-cache ca-certificates && mkdir -p /scratch-root/tmp && chmod 1777 /scratch-root/tmp
 
 COPY go.mod go.sum ./
 RUN go mod download
@@ -21,6 +21,8 @@ RUN go build -trimpath -tags kqueue \
     -o /go/bin/mc .
 
 FROM scratch
+
+COPY --from=build /scratch-root/ /
 
 COPY --from=build /go/bin/mc /usr/bin/mc
 COPY --from=build /src/CREDITS /licenses/CREDITS

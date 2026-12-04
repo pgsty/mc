@@ -36,6 +36,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio-go/v7/pkg/lifecycle"
 	"github.com/minio/minio-go/v7/pkg/replication"
+	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/pgsty/silo-pkg/v3/env"
 )
 
@@ -106,6 +107,13 @@ type ListOptions struct {
 	ShowDir           DirOpt
 	Count             int
 	IncludeEmptyDirs  bool
+	listMirrorParents bool
+	skipMirrorErrors  bool
+	skipMirrorBucket  func(string) bool
+	allowMissingRoot  bool
+	localBucketNames  set.StringSet
+	mirrorNormNames   mirrorNormNames
+	mirrorScan        *mirrorScan
 }
 
 // CopyOptions holds options for copying operation

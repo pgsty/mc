@@ -139,13 +139,21 @@ func (w *Watcher) Join(ctx context.Context, client Client, recursive bool) *prob
 				if !ok {
 					return
 				}
-				w.EventInfoChan <- events
+				select {
+				case w.EventInfoChan <- events:
+				case <-wo.DoneChan:
+					return
+				}
 			case err, ok := <-wo.Errors():
 				if !ok {
 					return
 				}
 
-				w.ErrorChan <- err
+				select {
+				case w.ErrorChan <- err:
+				case <-wo.DoneChan:
+					return
+				}
 			}
 		}
 	}()
