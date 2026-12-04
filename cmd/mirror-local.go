@@ -433,6 +433,7 @@ type mirrorDirReplacement struct {
 	anchor      *os.Root
 	target      *ClientContent
 	stage       *mirrorStage
+	remaining   int // planned copy records, owned by the scheduler
 	failed      atomic.Bool
 	hasChildren bool
 }

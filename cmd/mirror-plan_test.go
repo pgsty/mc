@@ -310,6 +310,39 @@ func TestMirrorReplaceFileWithDirectory(t *testing.T) {
 	}
 }
 
+func TestMirrorFinishesIndependentReplacements(t *testing.T) {
+	dst := t.TempDir()
+	var keys []string
+	for i := range 8 {
+		name := fmt.Sprintf("tree-%02d", i)
+		if err := os.WriteFile(filepath.Join(dst, name), []byte("backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, name+"/first", name+"/second")
+	}
+	objects := mirrorObjectServer(t, keys)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && !r.URL.Query().Has("list-type") {
+			stages, err := filepath.Glob(filepath.Join(dst, mirrorStagePrefix+"*"))
+			if err != nil || len(stages) > 2 {
+				t.Errorf("one worker holds %d replacement stages: %v", len(stages), err)
+			}
+		}
+		objects.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--max-workers", "1", "b4/bucket/", dst)
+	if result.exitCode != 0 {
+		t.Fatalf("mirror exit %d: %s", result.exitCode, result.stdout)
+	}
+	for _, key := range keys {
+		got, err := os.ReadFile(filepath.Join(dst, filepath.FromSlash(key)))
+		if err != nil || string(got) != "remote-"+key {
+			t.Fatalf("%s: %q, %v", key, got, err)
+		}
+	}
+}
+
 func TestMirrorReplacementRechecksTarget(t *testing.T) {
 	for _, when := range []string{"after listing", "after staging", "canceled"} {
 		t.Run(when, func(t *testing.T) {

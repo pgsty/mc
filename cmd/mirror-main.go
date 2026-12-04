@@ -1102,6 +1102,42 @@ type mirrorPass struct {
 	replacements     map[string]*mirrorDirReplacement
 }
 
+// Release each staged tree after its last planned copy. A stage pins its
+// parent, directory and ownership lock, even with only one transfer worker.
+func (p *mirrorPass) replayCopies(ctx context.Context, copies *mirrorQueue) error {
+	schedule := func(u URLs) { p.schedule(ctx, u) }
+	if len(p.replacements) == 0 {
+		return copies.replay(ctx, schedule)
+	}
+	rootOf := func(u URLs) string {
+		key := mirrorRelative(p.job.targetRoot, u.TargetContent.URL)
+		return p.opts.names.replacementRoot(key)
+	}
+	if err := copies.replay(ctx, func(u URLs) {
+		if r := p.replacements[rootOf(u)]; r != nil {
+			r.remaining++
+		}
+	}); err != nil {
+		return err
+	}
+	return copies.replay(ctx, func(u URLs) {
+		schedule(u)
+		root := rootOf(u)
+		r := p.replacements[root]
+		if r == nil {
+			return
+		}
+		r.remaining--
+		if r.remaining == 0 {
+			p.pending.Wait()
+			if err := r.finish(ctx.Err() == nil); err != nil {
+				p.job.statusCh <- URLs{Error: probe.NewError(err)}
+			}
+			delete(p.replacements, root)
+		}
+	})
+}
+
 func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 	mj, opts := p.job, p.opts
 	key := mirrorRelative(mj.targetRoot, u.TargetContent.URL)
@@ -1347,7 +1383,7 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 			}
 		}
 		if planErr == nil {
-			planErr = copies.replay(ctx, schedule)
+			planErr = p.replayCopies(ctx, &copies)
 		}
 		if deferDeletes {
 			p.pending.Wait()
