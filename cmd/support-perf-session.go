@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -35,9 +36,10 @@ import (
 // A perf invocation issues its operations serially. Only the active collector
 // uses the session; it joins before the next operation can rebind the context.
 type perfSession struct {
-	admin    *madmin.AdminClient
-	creds    *credentials.Credentials
-	identity *perfIdentity
+	userAgent string
+	admin     *madmin.AdminClient
+	creds     *credentials.Credentials
+	identity  *perfIdentity
 }
 
 func newPerfSession(target string) (*perfSession, error) {
@@ -63,7 +65,13 @@ func newPerfSession(target string) (*perfSession, error) {
 		return nil, err
 	}
 	admin.SetAppInfo(settings.key.appName, settings.key.appVersion)
-	return &perfSession{admin: admin, creds: creds, identity: identity}, nil
+	// madmin does not export its wire User-Agent. Match its advertised SDK
+	// version for the manually signed streaming request as well.
+	userAgent := "MinIO (" + runtime.GOOS + "; " + runtime.GOARCH + ") madmin-go/3.0.70"
+	if settings.key.appName != "" && settings.key.appVersion != "" {
+		userAgent += " " + settings.key.appName + "/" + settings.key.appVersion
+	}
+	return &perfSession{admin: admin, creds: creds, identity: identity, userAgent: userAgent}, nil
 }
 
 // madmin supplies its HTTP client but omits the operation context when signing.

@@ -19,8 +19,13 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"strings"
 	"testing"
 
@@ -106,6 +111,34 @@ func TestAGPLMessageHasNoCommercialPitch(t *testing.T) {
 	for _, needle := range []string{"min.io", "commercial", "subscription"} {
 		if strings.Contains(strings.ToLower(msg), needle) {
 			t.Fatalf("getAGPLMessage() contains %q; commercial upsell text must not appear: %q", needle, msg)
+		}
+	}
+}
+
+func TestOfflineAPIKeyScrubbingCLI(t *testing.T) {
+	const fixture = "local-fixture-value"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request, err := httputil.DumpRequest(r, true)
+		if err != nil || bytes.Contains(request, []byte(fixture)) || r.URL.Path != perfBase+"/drive" {
+			t.Error("unexpected request or compatibility value on wire")
+		}
+		fmt.Fprintf(w, `{"endpoint":"node","string":"disk failure %s"}`, fixture)
+	}))
+	defer server.Close()
+	for _, viaEnv := range []bool{false, true} {
+		args := []string{"--json", "support", "perf", "drive", "b4", "--debug"}
+		var env []string
+		if viaEnv {
+			env = []string{"_MC_SUBNET_API_KEY=" + fixture}
+		} else {
+			args = append(args, "--api-key", fixture)
+		}
+		r := runCLI(t, server.URL, env, args...)
+		if r.exitCode != 1 || bytes.Contains(r.stdout, []byte(fixture)) || bytes.Contains(r.stderr, []byte(fixture)) {
+			t.Fatalf("compatibility key scrubbing failed (environment=%t)", viaEnv)
+		}
+		if docs := perfDocuments(t, r.stdout); len(docs) != 1 || !strings.Contains(docs[0].Error, "disk failure "+redactedMarker) {
+			t.Fatal("missing redacted drive diagnostic")
 		}
 	}
 }

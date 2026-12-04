@@ -142,6 +142,8 @@ func cliBoolFlag(ctx *cli.Context, name string) bool {
 
 // Set global states. NOTE: It is deliberately kept monolithic to ensure we dont miss out any flags.
 func applyGlobalsFromContext(ctx *cli.Context) error {
+	// The offline compatibility flag can still appear in diagnostics.
+	registerSecretFlags(ctx, "api-key")
 	quiet := cliBoolFlag(ctx, "quiet")
 	debug := cliBoolFlag(ctx, "debug")
 	json := cliBoolFlag(ctx, "json")
