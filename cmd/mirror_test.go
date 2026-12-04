@@ -58,6 +58,25 @@ func TestMirrorDefersWorkersAndStatusUntilExecution(t *testing.T) {
 	}
 }
 
+func TestMirrorInvalidDestinationStopsWatcher(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job := newMirrorJob("source", target, mirrorOptions{isWatch: true})
+	job.targetRoot = *newClientURL(target)
+	subscription := &WatchObject{DoneChan: make(chan struct{})}
+	job.watcher.o = append(job.watcher.o, subscription)
+	if !job.mirror(t.Context()) {
+		t.Fatal("expected a destination error")
+	}
+	select {
+	case <-subscription.DoneChan:
+	default:
+		t.Fatal("subscription still active after destination error")
+	}
+}
+
 func TestMirrorDeleteChecksCurrentSource(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
