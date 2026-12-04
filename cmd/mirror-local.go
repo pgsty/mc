@@ -68,11 +68,15 @@ func openMirrorAnchor(path string) (*os.Root, error) {
 }
 
 func verifyMirrorDir(r *os.Root) error {
+	return verifyNamedMirrorDir(r, os.Lstat)
+}
+
+func verifyNamedMirrorDir(r *os.Root, stat func(string) (os.FileInfo, error)) error {
 	opened, err := r.Stat(".")
 	if err != nil {
 		return err
 	}
-	named, err := os.Lstat(r.Name())
+	named, err := stat(r.Name())
 	if err != nil {
 		return err
 	}
@@ -373,21 +377,75 @@ func replaceMirrorEntry(parent *os.Root, listed *ClientContent, publish func() e
 	return errors.Join(stage.replace(listed, publish), stage.close())
 }
 
-func removeMirrorLocal(anchor *os.Root, root, key string, listed *ClientContent) (bool, error) {
+// Only a missing component beneath the watched source confirms absence. Any
+// existing leaf (including a directory marker or dangling link) keeps the backup.
+func mirrorLocalSourceGone(root *os.Root, key string) (bool, error) {
 	key = strings.TrimSuffix(key, "/")
 	if !validMirrorLocalKey(key) {
-		return false, fmt.Errorf("invalid local mirror removal %q", key)
+		return false, fmt.Errorf("invalid local mirror source key %q", key)
+	}
+	var path string
+	for part := range strings.SplitSeq(key, "/") {
+		path = filepath.Join(path, part)
+		info, err := root.Lstat(path)
+		if os.IsNotExist(err) {
+			// The watch may still reference a renamed or unmounted directory.
+			// Follow a configured source-root symlink just as OpenRoot did.
+			err = verifyNamedMirrorDir(root, os.Stat)
+			return err == nil, err
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() && filepath.ToSlash(path) != key {
+			return false, fmt.Errorf("%s is not a mirror source directory", filepath.Join(root.Name(), path))
+		}
+	}
+	return false, nil
+}
+
+// Keep the parent open through the source check and removal. A watch event
+// has no inventory entry, so snapshot the local identity before that check.
+func openMirrorRemoval(anchor *os.Root, root, key string, listed *ClientContent, snapshot bool) (*os.Root, error) {
+	marker := strings.HasSuffix(key, "/")
+	key = strings.TrimSuffix(key, "/")
+	if !validMirrorLocalKey(key) {
+		return nil, fmt.Errorf("invalid local mirror removal %q", key)
 	}
 	path := filepath.Join(root, filepath.FromSlash(key))
 	parent, err := mirrorOpenDir(anchor, filepath.Dir(path), false)
 	if os.IsNotExist(err) {
-		return false, nil
+		return nil, nil
+	}
+	if err != nil || !snapshot {
+		return parent, err
+	}
+	name := filepath.Base(path)
+	info, err := parent.Lstat(name)
+	if os.IsNotExist(err) {
+		parent.Close()
+		return nil, nil
+	}
+	if err == nil && !info.IsDir() && (marker || !info.Mode().IsRegular()) {
+		err = fmt.Errorf("local entry %s does not match the mirror deletion", path)
+	}
+	if err == nil {
+		listed.LocalID, err = currentMirrorID(parent, name, info)
+		listed.Type, listed.Size, listed.Time = info.Mode(), info.Size(), info.ModTime()
 	}
 	if err != nil {
+		parent.Close()
+		return nil, err
+	}
+	return parent, nil
+}
+
+func removeMirrorLocal(parent *os.Root, listed *ClientContent) (bool, error) {
+	if err := verifyMirrorDir(parent); err != nil {
 		return false, err
 	}
-	defer parent.Close()
-	name := filepath.Base(path)
+	name := filepath.Base(listed.URL.Path)
+	var err error
 	if err := listed.checkLocal(parent, name, false); err != nil {
 		if os.IsNotExist(err) {
 			return false, nil

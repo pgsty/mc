@@ -294,6 +294,7 @@ type mirrorJob struct {
 	sourceURL              string
 	targetURL              string
 	sourceRoot, targetRoot ClientURL
+	localSource            *os.Root // pinned for the lifetime of a filesystem watch
 	watchReady             chan struct{}
 	watchNames             *mirrorNames
 	retainedBuckets        map[string]Client // populated before object workers start
@@ -486,15 +487,39 @@ func (mj *mirrorJob) checkRetainedRemoval(ctx context.Context, target *ClientURL
 }
 
 // doRemove - removes files on target.
-func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo) URLs {
+func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, key string) URLs {
 	if mj.opts.isFake {
 		return sURLs.WithError(nil)
 	}
 
-	if event.Type == "" && sURLs.TargetContent.URL.Type == fileSystem {
-		removed, err := removeMirrorLocal(mj.opts.localRoot, mj.targetRoot.Path, mirrorRelative(mj.targetRoot, sURLs.TargetContent.URL), sURLs.TargetContent)
+	target := sURLs.TargetContent
+	var parent *os.Root
+	if target.URL.Type == fileSystem {
+		var err error
+		parent, err = openMirrorRemoval(mj.opts.localRoot, mj.targetRoot.Path, key, target, event.Type != "")
+		if err != nil {
+			return sURLs.WithError(probe.NewError(err))
+		}
+		if parent != nil {
+			defer parent.Close()
+		}
+	}
+	if event.Type != "" || mj.opts.isWatch || mj.opts.activeActive {
+		if gone, err := mj.removalSourceGone(ctx, key, event.Path); !gone {
+			return sURLs.WithError(err)
+		}
+	}
+	if target.URL.Type == fileSystem {
+		if parent == nil {
+			return sURLs.WithError(nil)
+		}
+		removed, err := removeMirrorLocal(parent, target)
 		if removed {
-			mj.status.PrintMsg(mirrorMessage{Target: sURLs.TargetContent.URL.Path, TotalCount: sURLs.TotalCount, TotalSize: sURLs.TotalSize, EventType: notification.ObjectRemovedDelete})
+			kind := event.Type
+			if kind == "" {
+				kind = notification.ObjectRemovedDelete
+			}
+			mj.status.PrintMsg(mirrorMessage{Target: target.URL.Path, TotalCount: sURLs.TotalCount, TotalSize: sURLs.TotalSize, EventTime: event.Time, EventType: kind})
 		}
 		return sURLs.WithError(probe.NewError(err))
 	}
@@ -783,6 +808,31 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 	return
 }
 
+// Both inventory replay and queued deletes may outlive their source observation.
+// The source check and a deletion on another endpoint cannot be atomic.
+func (mj *mirrorJob) removalSourceGone(ctx context.Context, key, eventPath string) (bool, *probe.Error) {
+	if mj.sourceRoot.Type == fileSystem {
+		gone, err := mirrorLocalSourceGone(mj.localSource, key)
+		if os.IsPermission(err) {
+			return false, probe.NewError(PathInsufficientPermission{Path: filepath.Join(mj.sourceRoot.Path, filepath.FromSlash(key))})
+		}
+		return gone, probe.NewError(err)
+	}
+	alias, _, _ := mustExpandAlias(mj.sourceURL)
+	if eventPath != "" {
+		return mj.sourceObjectGone(ctx, alias, *newClientURL(eventPath))
+	}
+	source := mj.sourceRoot
+	source.Path = strings.TrimSuffix(source.Path, "/") + "/" + key
+	gone, err := mj.sourceObjectGone(ctx, alias, source)
+	// In an alias-root inventory a target-only bucket can be retained by
+	// exclusions. Its objects have no source bucket to HEAD.
+	if mj.sourceRoot.Path == "/" && err != nil && errors.As(err.ToGoError(), &BucketDoesNotExist{}) {
+		return true, nil
+	}
+	return gone, err
+}
+
 // A notification or an older list page can describe a key that is visible
 // again. HEAD the exact key and return nil if it has no visible version.
 func (mj *mirrorJob) currentSourceObject(ctx context.Context, alias string, url ClientURL) (*ClientContent, *probe.Error) {
@@ -795,6 +845,12 @@ func (mj *mirrorJob) currentSourceObject(ctx context.Context, alias string, url 
 		return nil, probe.NewError(fmt.Errorf("source alias %s is not S3", alias))
 	}
 	bucket, object := source.url2BucketAndObject()
+	// At the alias root a top-level local directory represents a bucket.
+	// An object HEAD with an empty key cannot establish its absence.
+	if mj.sourceRoot.Path == "/" && bucket != "" && object == "" {
+		exists, e := source.api.BucketExists(ctx, bucket)
+		return e == nil && !exists, probe.NewError(e)
+	}
 	sse := getSSE(alias+url.Path, mj.opts.encKeyDB[alias])
 	current, err := source.getObjectStat(ctx, bucket, object, minio.StatObjectOptions{ServerSideEncryption: sse})
 	if err == nil {
@@ -1030,12 +1086,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 						mirrorURL.ErrorCond = differInLocalName
 						return mirrorURL.WithError(err)
 					}
-					if sourceAlias != "" && !mj.opts.isFake {
-						if gone, err := mj.sourceObjectGone(ctx, sourceAlias, *sourceURL); !gone {
-							return mirrorURL.WithError(err)
-						}
-					}
-					return mj.doRemove(ctx, mirrorURL, event)
+					return mj.doRemove(ctx, mirrorURL, event, objectKey)
 				}, 0)
 			}
 		} else if event.Type == notification.BucketCreatedAll {
@@ -1226,10 +1277,6 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 			return result
 		}, u.SourceContent.Size)
 	} else if opts.isRemove {
-		// A key created after its source page was listed can still appear in
-		// the target listing. Keep its backup until the queued notification
-		// can deliver the new data, including when overwrites are disabled.
-		checkSource := opts.scan == nil && (opts.isWatch || opts.activeActive)
 		remove := func() URLs {
 			if ctx.Err() != nil {
 				return u.WithError(probe.NewError(ctx.Err()))
@@ -1248,19 +1295,7 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 					return u.WithError(probe.NewError(err))
 				}
 			}
-			if checkSource && !opts.isFake {
-				alias, _, _ := mustExpandAlias(mj.sourceURL)
-				source := mj.sourceRoot
-				source.Path = strings.TrimSuffix(source.Path, "/") + "/" + key
-				gone, err := mj.sourceObjectGone(ctx, alias, source)
-				// In an alias-root inventory a target-only bucket can be
-				// retained by exclusions. It has no source bucket to HEAD.
-				absentBucket := mj.sourceRoot.Path == "/" && err != nil && errors.As(err.ToGoError(), &BucketDoesNotExist{})
-				if !gone && !absentBucket {
-					return u.WithError(err)
-				}
-			}
-			return mj.doRemove(ctx, u, EventInfo{})
+			return mj.doRemove(ctx, u, EventInfo{}, key)
 		}
 		if p.deferDeletes && u.TargetContent.URL.Type == fileSystem && u.TargetContent.Type.IsDir() {
 			mj.parallel.queueTaskWithBarrier(remove, 0)
@@ -1426,6 +1461,16 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 
 // when using a struct for copying, we could save a lot of passing of variables
 func (mj *mirrorJob) mirror(ctx context.Context) bool {
+	if mj.sourceRoot.Type == fileSystem && (mj.opts.isWatch || mj.opts.activeActive) && !mj.opts.isFake {
+		root, err := os.OpenRoot(mj.sourceRoot.Path)
+		if err != nil {
+			mj.watcher.Stop()
+			errorIf(probe.NewError(err), "Unable to open mirror source.")
+			return true
+		}
+		defer root.Close()
+		mj.localSource = root
+	}
 	if mj.targetRoot.Type == fileSystem && !mj.opts.isFake {
 		anchor, err := openMirrorAnchor(mj.targetRoot.Path)
 		if err != nil {
