@@ -43,6 +43,18 @@ import (
 	checkv1 "gopkg.in/check.v1"
 )
 
+func TestMirrorDefersWorkersUntilExecution(t *testing.T) {
+	job := newMirrorJob("source", "target", mirrorOptions{maxWorkers: 1, isSummary: true})
+	defer job.parallel.stopAndWait()
+	if got := atomic.LoadUint32(&job.parallel.workersNum); got != 0 {
+		t.Fatalf("workers before inventory: %d, want 0", got)
+	}
+	job.parallel.startWorkers()
+	if got := atomic.LoadUint32(&job.parallel.workersNum); got != 1 {
+		t.Fatalf("workers at execution: %d, want 1", got)
+	}
+}
+
 func TestMirrorDeleteChecksCurrentSource(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -137,6 +149,7 @@ func runMirrorDeleteEvent(ctx context.Context, t *testing.T, source, target stri
 	defer func() { loadMcConfig = oldLoad }()
 	results := make(chan URLs, 1)
 	parallel := newParallelManager(results, 1)
+	parallel.startWorkers()
 	defer parallel.stopAndWait()
 	status := NewQuietStatus(parallel)
 	defer status.(*QuietStatus).Stat()

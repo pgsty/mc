@@ -1326,6 +1326,7 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 
 // when using a struct for copying, we could save a lot of passing of variables
 func (mj *mirrorJob) mirror(ctx context.Context) bool {
+	mj.parallel.startWorkers()
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(ctx)
 

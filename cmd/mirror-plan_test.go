@@ -628,6 +628,7 @@ func TestMirrorFailedRecoveryCopyKeepsBackupAfterPermissionRestored(t *testing.T
 	requireUnreadableMirrorDir(t, filepath.Dir(fresh), fresh, 0)
 	results := make(chan URLs, 2)
 	parallel := newParallelManager(results, 1)
+	parallel.startWorkers()
 	defer parallel.stopAndWait()
 	status := NewQuietStatus(parallel)
 	defer status.(*QuietStatus).Stat()

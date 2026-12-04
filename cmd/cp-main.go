@@ -494,6 +494,7 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 	quitCh := make(chan struct{})
 	statusCh := make(chan URLs)
 	parallel := newParallelManager(statusCh, cli.Int("max-workers"))
+	parallel.startWorkers()
 
 	go func() {
 		moveEndpoints := make(map[string]moveEndpointResolution)
