@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -296,5 +297,37 @@ func TestPerfRefreshUsesPhaseContext(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestPerfClientUserAgentCLI(t *testing.T) {
+	var mu sync.Mutex
+	var agents []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		agents = append(agents, r.UserAgent())
+		mu.Unlock()
+		if !strings.Contains(r.UserAgent(), " mcli/"+ReleaseTag) {
+			http.Error(w, "client identification required", http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case perfBase + "/client/devnull":
+			_, _ = io.CopyN(io.Discard, r.Body, 4096)
+		case perfBase + "/client/devnull/extratime":
+			fmt.Fprint(w, "{}")
+		default:
+			t.Errorf("unexpected phase %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	r := runCLI(t, server.URL, nil, "--json", "support", "perf", "client", "b4")
+	mu.Lock()
+	defer mu.Unlock()
+	if r.exitCode != 0 || len(agents) != 2 {
+		t.Fatalf("exit %d, received %d phases", r.exitCode, len(agents))
+	}
+	if upload, timing := agents[0], agents[1]; upload != timing {
+		t.Fatalf("upload User-Agent %q differs from madmin %q", upload, timing)
 	}
 }

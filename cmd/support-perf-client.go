@@ -86,6 +86,7 @@ func (s *perfSession) upload(parent context.Context, window time.Duration) (uint
 		return 0, 0, err
 	}
 	req.ContentLength = -1
+	req.Header.Set("User-Agent", s.userAgent)
 	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
 	req = signer.SignV4(*req, creds.AccessKeyID, creds.SecretAccessKey, creds.SessionToken, "")
 	// Preserve the session's transport and cookie jar. The streaming POST has
