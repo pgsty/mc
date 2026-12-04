@@ -56,6 +56,9 @@ func fatalIf(err *probe.Error, msg string, data ...any) {
 }
 
 func fatal(err *probe.Error, msg string, data ...any) {
+	if len(data) > 0 {
+		msg = fmt.Sprintf(msg, data...)
+	}
 	if globalJSON {
 		json, e := json.MarshalIndent(struct {
 			Status string       `json:"status"`
@@ -71,7 +74,6 @@ func fatal(err *probe.Error, msg string, data ...any) {
 		console.Fatalln()
 	}
 
-	msg = fmt.Sprintf(msg, data...)
 	errmsg := err.String()
 	if !globalDebug {
 		var e error

@@ -19,11 +19,13 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -63,6 +65,12 @@ func TestRbWithoutForceOnlyDeletesEmptyBucket(t *testing.T) {
 			}
 			if tc.response != "" && !bytes.Contains(result.stdout, []byte(tc.response)) {
 				t.Fatalf("missing server error %s in %s", tc.response, result.stdout)
+			}
+			if tc.exit != 0 {
+				var doc struct{ Error errorMessage }
+				if err := json.Unmarshal(result.stdout, &doc); err != nil || !strings.Contains(doc.Error.Message, "b4/bucket") {
+					t.Fatalf("missing failed target: %s (%v)", result.stdout, err)
+				}
 			}
 		})
 	}
