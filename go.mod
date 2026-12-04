@@ -18,21 +18,21 @@ require (
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
 	github.com/cheggaaa/pb v1.0.30
-	github.com/dustin/go-humanize v1.1.0
+	github.com/dustin/go-humanize v1.1.1-0.20261013030903-212246793da0
 	github.com/fatih/color v1.19.0
 	github.com/golang-jwt/jwt/v4 v4.5.2
 	github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510
 	github.com/google/uuid v1.6.0
 	github.com/inconshreveable/mousetrap v1.1.0
 	github.com/jedib0t/go-pretty/v6 v6.9.3
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.20.6-0.20261126150947-fd36c55f3dcc
 	github.com/mattn/go-ieproxy v0.0.12
 	github.com/mattn/go-isatty v0.0.24
 	github.com/minio/cli v1.24.2
 	github.com/minio/colorjson v1.0.8
-	github.com/minio/filepath v1.0.0
+	github.com/minio/filepath v1.0.1-0.20261013083817-ecb35e3eaabe
 	github.com/minio/madmin-go/v3 v3.0.110
-	github.com/minio/minio-go/v7 v7.4.2-0.20261025165926-320af050c445
+	github.com/minio/minio-go/v7 v7.4.2-0.20261201125331-e5ff8843d678
 	github.com/mitchellh/go-homedir v1.1.0
 	github.com/muesli/reflow v0.3.0
 	github.com/muesli/termenv v0.16.0
@@ -48,6 +48,7 @@ require (
 	github.com/rs/xid v1.6.0
 	github.com/shirou/gopsutil/v3 v3.24.5
 	github.com/vbauerster/mpb/v8 v8.16.3
+	go.yaml.in/yaml/v2 v2.4.5
 	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
@@ -55,7 +56,6 @@ require (
 	golang.org/x/text v0.44.0
 	golang.org/x/time v0.16.0
 	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c
-	gopkg.in/yaml.v2 v2.4.0
 )
 
 require (

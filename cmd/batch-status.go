@@ -323,16 +323,39 @@ func newestBatchMetric(a, b madmin.JobMetric) madmin.JobMetric {
 	return a
 }
 
-func terminalBatchStatusMessage(ctx context.Context, client *madmin.AdminClient, jobID string, live madmin.JobMetric) batchJobStatusMessage {
+func savedStatusSupersedesTerminal(saved, live madmin.JobMetric) bool {
+	return saved.JobID == live.JobID && !saved.Complete && !saved.Failed && saved.LastUpdate.After(live.LastUpdate)
+}
+
+// A saved running status can be stamped after live progress. It does, however,
+// rule out a terminal result that predates it, including one seen by a probe.
+func liveBatchStatusMessage(ctx context.Context, client *madmin.AdminClient, metric batchStatusMetric, saved *batchStatusDetailsResult) (batchJobStatusMessage, bool) {
+	live := metric.JobMetric
+	terminal := live.Complete || live.Failed
+	if terminal && savedStatusSupersedesTerminal(saved.metric, live) {
+		return batchJobStatusMessage{}, false
+	}
+	if metric.detailsPresent {
+		return newBatchStatusMessage(live, &metric.batchStatusDetails), true
+	}
+	if !terminal {
+		msg, _ := batchStatusSnapshotMessage(live, saved.metric, saved.details)
+		return msg, true
+	}
+
 	requestCtx, cancel := context.WithTimeout(ctx, batchStatusRequestTimeout)
-	persisted, details, err := loadBatchStatus(requestCtx, client, jobID)
+	persisted, details, err := loadBatchStatus(requestCtx, client, live.JobID)
 	cancel()
+	if err == nil && savedStatusSupersedesTerminal(persisted, live) {
+		*saved = batchStatusDetailsResult{metric: persisted, details: details}
+		return batchJobStatusMessage{}, false
+	}
 	msg, valid := batchStatusSnapshotMessage(live, persisted, details)
 	if err != nil || !valid {
 		msg = newBatchStatusMessage(live, nil)
 		msg.DetailsUnavailable = "saved details unavailable; skip counts and reasons could not be confirmed"
 	}
-	return msg
+	return msg, true
 }
 
 type batchStatusDetailsResult struct {
@@ -432,7 +455,7 @@ observe:
 				detailResults = nil
 				continue
 			}
-			if liveDetails || detail.err != nil || detail.metric.JobID != jobID {
+			if liveDetails || detail.err != nil || detail.metric.JobID != jobID || detail.metric.LastUpdate.Before(saved.metric.LastUpdate) {
 				continue
 			}
 			msg, valid := batchStatusSnapshotMessage(liveMetric, detail.metric, detail.details)
@@ -469,23 +492,19 @@ observe:
 				cause = errors.New("live metrics report both complete and failed")
 				break observe
 			}
-			// A delayed sample must not undo progress already observed on the
-			// live stream, especially by advertising an older terminal state.
-			// Only live samples set this floor; see batchStatusSnapshotMessage
-			// for why the saved status cannot.
+			var msg batchJobStatusMessage
+			var accepted bool
 			if found && !job.LastUpdate.Before(liveMetric.LastUpdate) {
-				liveMetric = job
-				liveDetails = metric.detailsPresent
-				msg, _ := batchStatusSnapshotMessage(job, saved.metric, saved.details)
-				if liveDetails {
-					details := metric.batchStatusDetails
-					msg = newBatchStatusMessage(job, &details)
-					cancelDetails()
-				} else if job.Complete || job.Failed {
-					msg = terminalBatchStatusMessage(streamCtx, client, jobID, job)
-				}
+				msg, accepted = liveBatchStatusMessage(streamCtx, client, metric, &saved)
 				if ctx.Err() != nil {
 					return ctx.Err()
+				}
+			}
+			if accepted {
+				liveMetric = job
+				liveDetails = metric.detailsPresent
+				if liveDetails {
+					cancelDetails()
 				}
 				emit(msg)
 				if msg.Metric.Complete || msg.Metric.Failed {
