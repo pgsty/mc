@@ -43,7 +43,7 @@ type perfSession struct {
 }
 
 func newPerfSession(target string) (*perfSession, error) {
-	config, perr := adminAliasConfig(target)
+	config, perr := s3AliasConfig(target)
 	if perr != nil {
 		return nil, perr.ToGoError()
 	}

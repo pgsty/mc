@@ -384,6 +384,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		}
 
 		opts := CopyOptions{
+			mirrorLocal:      uploadOpts.mirrorLocal,
 			srcSSE:           srcSSE,
 			tgtSSE:           tgtSSE,
 			metadata:         filterMetadata(metadata),
@@ -504,6 +505,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		}
 
 		putOpts := PutOptions{
+			mirrorLocal:      uploadOpts.mirrorLocal,
 			metadata:         filterMetadata(metadata),
 			sse:              tgtSSE,
 			storageClass:     uploadOpts.urls.TargetContent.StorageClass,
@@ -589,6 +591,7 @@ func ParseForm(r *http.Request) error {
 }
 
 type uploadSourceToTargetURLOpts struct {
+	mirrorLocal         *mirrorPublication
 	urls                URLs
 	progress            io.Reader
 	encKeyDB            map[string][]prefixSSEPair

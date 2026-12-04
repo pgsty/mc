@@ -272,9 +272,9 @@ func availableMemory() (available uint64) {
 	return
 }
 
-// newParallelManager starts new workers waiting for executing tasks
+// newParallelManager prepares a task queue. startWorkers is called once when the job begins.
 func newParallelManager(resultCh chan URLs, maxWorkers int) *ParallelManager {
-	p := &ParallelManager{
+	return &ParallelManager{
 		wg:            &sync.WaitGroup{},
 		workersNum:    0,
 		stopMonitorCh: make(chan struct{}),
@@ -283,7 +283,9 @@ func newParallelManager(resultCh chan URLs, maxWorkers int) *ParallelManager {
 		maxMem:        availableMemory(),
 		maxWorkers:    maxWorkers,
 	}
+}
 
+func (p *ParallelManager) startWorkers() {
 	// Start with runtime.NumCPU().
 	for i := 0; i < runtime.NumCPU(); i++ {
 		p.addWorker()
@@ -291,6 +293,4 @@ func newParallelManager(resultCh chan URLs, maxWorkers int) *ParallelManager {
 
 	// Start monitoring tasks progress
 	p.monitorProgress()
-
-	return p
 }

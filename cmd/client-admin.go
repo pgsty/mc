@@ -76,7 +76,7 @@ func NewAdminFactory() func(config *Config) (*madmin.AdminClient, *probe.Error) 
 
 // newAdminClient gives a new client interface
 func newAdminClient(aliasedURL string) (*madmin.AdminClient, *probe.Error) {
-	config, err := adminAliasConfig(aliasedURL)
+	config, err := s3AliasConfig(aliasedURL)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +87,7 @@ func newAdminClient(aliasedURL string) (*madmin.AdminClient, *probe.Error) {
 	return client, nil
 }
 
-func adminAliasConfig(aliasedURL string) (*Config, *probe.Error) {
+func s3AliasConfig(aliasedURL string) (*Config, *probe.Error) {
 	alias, urlStrFull, aliasCfg, err := expandAlias(aliasedURL)
 	if err != nil {
 		return nil, err.Trace(aliasedURL)

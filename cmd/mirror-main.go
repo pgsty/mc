@@ -18,17 +18,20 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/rand"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -40,7 +43,9 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio-go/v7/pkg/notification"
+	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/pgsty/silo-pkg/v3/console"
+	"github.com/pgsty/silo-pkg/v3/wildcard"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -69,11 +74,11 @@ var (
 		},
 		cli.BoolFlag{
 			Name:  "watch, w",
-			Usage: "watch and synchronize changes (local empty directories are included in the initial scan only)",
+			Usage: "watch and synchronize changes (kqueue and inotify require readable source directories; local empty directories are included in the initial scan only)",
 		},
 		cli.BoolFlag{
 			Name:  "remove",
-			Usage: "remove extraneous object(s) on target",
+			Usage: "remove extraneous object(s) on target (large plans need writable temporary storage)",
 		},
 		cli.StringFlag{
 			Name:  "region",
@@ -173,8 +178,16 @@ FLAGS:
   {{end}}
 
 ENVIRONMENT VARIABLES:
+  TMPDIR: temporary directory for large --remove plans on Unix. Use a writable volume in read-only containers.
   MC_ENC_KMS: KMS encryption key in the form of (alias/prefix=key).
   MC_ENC_S3: S3 encryption key in the form of (alias/prefix=key).
+
+NOTES:
+  With --remove, object copies and removals wait for both object listings to finish.
+  A filename conflict with an excluded local backup is reported as an error.
+  A local lost+found directory that cannot be read is skipped. This also protects a destination
+  lost+found and skips source objects that would be copied into it.
+  A dry run does not create probe files. Two new names may still collide on the destination volume.
 
 EXAMPLES:
   01. Mirror a bucket recursively from Silo/MinIO cloud storage to a bucket on Amazon S3 cloud storage.
@@ -204,7 +217,8 @@ EXAMPLES:
       {{.Prompt}} {{.HelpName}} --remove --watch site1-alias/ site2-alias/
 
   09. Mirror a bucket from aliased Amazon S3 cloud storage to a local folder.
-      Exclude all .* files and *.temp files when mirroring.
+      Exclude all .* files and *.temp files when mirroring. If an excluded source prefix and a local directory
+      refer to the same entry under different spellings, --remove retains target-only files in that directory.
       {{.Prompt}} {{.HelpName}} --exclude ".*" --exclude "*.temp" s3/test ~/test
 
   10. Mirror all buckets from aliased Amazon S3 cloud storage to a local folder.
@@ -262,8 +276,6 @@ var (
 const uaMirrorAppName = "mc-mirror"
 
 type mirrorJob struct {
-	stopCh chan struct{}
-
 	// the global watcher object, which receives notifications of created
 	// and deleted files
 	watcher *Watcher
@@ -279,8 +291,13 @@ type mirrorJob struct {
 	TotalObjects int64
 	TotalBytes   int64
 
-	sourceURL string
-	targetURL string
+	sourceURL              string
+	targetURL              string
+	sourceRoot, targetRoot ClientURL
+	localSource            *os.Root // pinned for the lifetime of a filesystem watch
+	watchReady             chan struct{}
+	watchNames             *mirrorNames
+	retainedBuckets        map[string]Client // populated before object workers start
 
 	opts mirrorOptions
 }
@@ -348,6 +365,63 @@ func (mj *mirrorJob) doCreateBucket(ctx context.Context, sURLs URLs) URLs {
 	return sURLs.WithError(nil)
 }
 
+// An excluded version (including a delete marker) keeps its bucket. Leave
+// its current keys to the object pass. A late listing error cannot authorize
+// a partial purge.
+func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *probe.Error {
+	client, err := newClient(path.Join(mj.targetURL, bucket))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var versions mirrorQueue
+	defer versions.close()
+	opts := ListOptions{Recursive: true, WithOlderVersions: true, WithDeleteMarkers: true, ShowDir: DirLast}
+	for content := range client.List(ctx, opts) {
+		if content.Err != nil {
+			return content.Err
+		}
+		if matchExcludeOptions(mj.opts.excludeOptions, strings.TrimPrefix(content.URL.Path, "/"), objectStorage) {
+			mj.retainedBuckets[bucket] = client
+			return nil
+		}
+		item := &ClientContent{URL: content.URL, VersionID: content.VersionID}
+		if err := versions.add(URLs{TargetContent: item}); err != nil {
+			return probe.NewError(err)
+		}
+	}
+	if err := versions.flush(); err != nil {
+		return probe.NewError(err)
+	}
+	items := make(chan *ClientContent)
+	replayed := make(chan error, 1)
+	go func() {
+		defer close(items)
+		replayed <- versions.replay(ctx, func(u URLs) {
+			select {
+			case items <- u.TargetContent:
+			case <-ctx.Done():
+			}
+		})
+	}()
+	var removeErr *probe.Error
+	for result := range client.Remove(ctx, false, false, false, false, items) {
+		if result.Err != nil && removeErr == nil {
+			removeErr = result.Err
+			cancel()
+		}
+	}
+	replayErr := <-replayed
+	if removeErr != nil {
+		return removeErr
+	}
+	if replayErr != nil {
+		return probe.NewError(replayErr)
+	}
+	return client.RemoveBucket(ctx, false)
+}
+
 func (mj *mirrorJob) doDeleteBucket(ctx context.Context, sURLs URLs) URLs {
 	if mj.opts.isFake {
 		return sURLs.WithError(nil)
@@ -373,22 +447,101 @@ func (mj *mirrorJob) doDeleteBucket(ctx context.Context, sURLs URLs) URLs {
 	return sURLs.WithError(nil)
 }
 
+// A suspended DELETE can replace even a noncurrent null version. S3 has no
+// delete precondition on that version's absence, so a prior HEAD or version
+// listing cannot make the deletion safe.
+func (mj *mirrorJob) checkRetainedRemoval(ctx context.Context, target *ClientURL) *probe.Error {
+	if len(mj.retainedBuckets) == 0 {
+		return nil
+	}
+	bucket, key := url2BucketAndObject(target)
+	client := mj.retainedBuckets[bucket]
+	if client == nil || key == "" {
+		return nil
+	}
+	// Read at removal time: the bucket scan can precede the delete by an
+	// entire object inventory, or longer for a running watch.
+	config, err := client.GetVersion(ctx)
+	if err != nil {
+		return probe.NewError(fmt.Errorf("reading versioning for retained bucket %q: %w", bucket, err.ToGoError()))
+	}
+	if config.Status == "" && len(config.ExcludedPrefixes) == 0 && !config.ExcludeFolders {
+		return nil // never versioned: ordinary removal
+	}
+	if !config.Enabled() && !config.Suspended() {
+		return probe.NewError(fmt.Errorf("unknown bucket versioning status %q", config.Status))
+	}
+	// SILO targets the null version of a directory object even when the
+	// bucket is enabled and ExcludeFolders is false.
+	if strings.HasSuffix(key, "/") {
+		return probe.NewError(errors.New("removing a directory object in this retained bucket could discard its null version"))
+	}
+	// Match SILO's versioning exclusions on the exact S3 key.
+	if config.Suspended() ||
+		slices.ContainsFunc(config.ExcludedPrefixes, func(p minio.ExcludedPrefix) bool {
+			return wildcard.MatchSimple(p.Prefix+"*", key)
+		}) {
+		return probe.NewError(errors.New("versioning is suspended for this key in the retained bucket and removal could discard a null version"))
+	}
+	return nil // enabled: the delete adds a new versioned marker
+}
+
 // doRemove - removes files on target.
-func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo) URLs {
+func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, key string) URLs {
 	if mj.opts.isFake {
 		return sURLs.WithError(nil)
 	}
 
+	target := sURLs.TargetContent
+	var parent *os.Root
+	if target.URL.Type == fileSystem {
+		var err error
+		parent, err = openMirrorRemoval(mj.opts.localRoot, mj.targetRoot.Path, key, target, event.Type != "")
+		if err != nil {
+			return sURLs.WithError(probe.NewError(err))
+		}
+		if parent != nil {
+			defer parent.Close()
+		}
+	}
+	if event.Type != "" || mj.opts.isWatch || mj.opts.activeActive {
+		if gone, err := mj.removalSourceGone(ctx, key, event.Path); !gone {
+			return sURLs.WithError(err)
+		}
+	}
+	if target.URL.Type == fileSystem {
+		if parent == nil {
+			return sURLs.WithError(nil)
+		}
+		removed, err := removeMirrorLocal(parent, target)
+		if removed {
+			kind := event.Type
+			if kind == "" {
+				kind = notification.ObjectRemovedDelete
+			}
+			mj.status.PrintMsg(mirrorMessage{Target: target.URL.Path, TotalCount: sURLs.TotalCount, TotalSize: sURLs.TotalSize, EventTime: event.Time, EventType: kind})
+		}
+		return sURLs.WithError(probe.NewError(err))
+	}
+
 	// Construct proper path with alias.
 	targetWithAlias := filepath.Join(sURLs.TargetAlias, sURLs.TargetContent.URL.Path)
-	clnt, pErr := newClient(targetWithAlias)
+	config, pErr := s3AliasConfig(targetWithAlias)
 	if pErr != nil {
 		return sURLs.WithError(pErr)
 	}
+	// The factory keys SDK clients by app info. Select the removal identity
+	// before lookup so ordinary requests keep their own User-Agent.
+	config.AppName = uaMirrorAppName
 	if sURLs.SourceAlias != "" {
-		clnt.AddUserAgent(uaMirrorAppName+":"+sURLs.SourceAlias, ReleaseTag)
-	} else {
-		clnt.AddUserAgent(uaMirrorAppName, ReleaseTag)
+		config.AppName += ":" + sURLs.SourceAlias
+	}
+	clnt, pErr := S3New(config)
+	if pErr != nil {
+		return sURLs.WithError(pErr.Trace(config.Alias, config.HostURL))
+	}
+	if err := mj.checkRetainedRemoval(ctx, &sURLs.TargetContent.URL); err != nil {
+		return sURLs.WithError(err)
 	}
 	contentCh := make(chan *ClientContent, 1)
 	contentCh <- &ClientContent{URL: *newClientURL(sURLs.TargetContent.URL.Path)}
@@ -437,7 +590,7 @@ func (mj *mirrorJob) doMirrorWatch(ctx context.Context, targetPath string, tgtSS
 		mj.status.AddCounts(1)
 		sURLs.TotalSize = mj.status.Get()
 		sURLs.TotalCount = mj.status.GetCounts()
-		return mj.doMirror(ctx, sURLs, event)
+		return mj.doMirror(ctx, sURLs, event, sURLs.TargetContent.URL.Path, mj.opts.localRoot)
 	}
 	return sURLs.WithError(probe.NewError(ObjectAlreadyExists{}))
 }
@@ -460,7 +613,7 @@ func convertSizeToTag(size int64) string {
 }
 
 // doMirror - Mirror an object to multiple destination. URLs status contains a copy of sURLs and error if any.
-func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo) URLs {
+func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, displayTarget string, anchor *os.Root) URLs {
 	if sURLs.Error != nil { // Erroneous sURLs passed.
 		return sURLs.WithError(sURLs.Error.Trace())
 	}
@@ -480,6 +633,18 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo) 
 	targetAlias := sURLs.TargetAlias
 	targetURL := sURLs.TargetContent.URL
 	length := sURLs.SourceContent.Size
+	var local *mirrorPublication
+	if targetURL.Type == fileSystem {
+		if strings.HasSuffix(filepath.ToSlash(targetURL.Path), "/") && length != 0 {
+			return sURLs.WithError(probe.NewError(fmt.Errorf("directory object %s has size %d", sourceURL.Path, length)))
+		}
+		var err error
+		local, err = prepareMirrorPublication(anchor, sURLs.TargetContent, event.Type != "", mj.opts.activeActive || mj.opts.isOverwrite)
+		if err != nil {
+			return sURLs.WithError(probe.NewError(err))
+		}
+		defer local.parent.Close()
+	}
 
 	mj.status.SetCaption(sourceURL.String() + ":")
 
@@ -505,7 +670,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo) 
 	sURLs.TargetContent.UserMetadata = mj.opts.userMetadata
 
 	sourcePath := filepath.ToSlash(filepath.Join(sourceAlias, sourceURL.Path))
-	targetPath := filepath.ToSlash(filepath.Join(targetAlias, targetURL.Path))
+	targetPath := filepath.ToSlash(filepath.Join(targetAlias, displayTarget))
 	if !mj.opts.isSummary {
 		mj.status.PrintMsg(mirrorMessage{
 			Source:     sourcePath,
@@ -525,7 +690,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo) 
 
 	if !mj.opts.isRetriable {
 		now := time.Now()
-		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
+		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
 		if ret.Error == nil {
 			durationMs := time.Since(now).Milliseconds()
 			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(sURLs.SourceContent.Size)}).Observe(float64(durationMs))
@@ -544,7 +709,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo) 
 		}
 
 		now := time.Now()
-		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
+		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
 		if ret.Error == nil {
 			durationMs := time.Since(now).Milliseconds()
 			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(sURLs.SourceContent.Size)}).Observe(float64(durationMs))
@@ -558,6 +723,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo) 
 
 // Update progress status
 func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMirror bool) {
+	errDuringMirror = len(mj.opts.failedBuckets) > 0
 	// now we want to start the progress bar
 	mj.status.Start()
 	defer func() {
@@ -630,7 +796,7 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 				errDuringMirror = true
 				// Keep processing permission failures, including unreadable local
 				// files, without restarting an entire watch scan on every failure.
-				if !mj.opts.skipErrors && !permissionDenied {
+				if !mj.opts.skipErrors && !permissionDenied && sURLs.ErrorCond != differInLocalName {
 					cancel()
 					cancelInProgress = true
 				}
@@ -647,7 +813,90 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 	return
 }
 
+// Both inventory replay and queued deletes may outlive their source observation.
+// The source check and a deletion on another endpoint cannot be atomic.
+func (mj *mirrorJob) removalSourceGone(ctx context.Context, key, eventPath string) (bool, *probe.Error) {
+	if mj.sourceRoot.Type == fileSystem {
+		gone, err := mirrorLocalSourceGone(mj.localSource, key)
+		if os.IsPermission(err) {
+			return false, probe.NewError(PathInsufficientPermission{Path: filepath.Join(mj.sourceRoot.Path, filepath.FromSlash(key))})
+		}
+		return gone, probe.NewError(err)
+	}
+	alias, _, _ := mustExpandAlias(mj.sourceURL)
+	if eventPath != "" {
+		return mj.sourceObjectGone(ctx, alias, *newClientURL(eventPath))
+	}
+	source := mj.sourceRoot
+	source.Path = strings.TrimSuffix(source.Path, "/") + "/" + key
+	gone, err := mj.sourceObjectGone(ctx, alias, source)
+	// In an alias-root inventory a target-only bucket can be retained by
+	// exclusions. Its objects have no source bucket to HEAD.
+	if mj.sourceRoot.Path == "/" && err != nil && errors.As(err.ToGoError(), &BucketDoesNotExist{}) {
+		return true, nil
+	}
+	return gone, err
+}
+
+// A notification or an older list page can describe a key that is visible
+// again. HEAD the exact key and return nil if it has no visible version.
+func (mj *mirrorJob) currentSourceObject(ctx context.Context, alias string, url ClientURL) (*ClientContent, *probe.Error) {
+	client, err := newClientFromAlias(alias, url.String())
+	if err != nil {
+		return nil, err
+	}
+	source, ok := client.(*S3Client)
+	if !ok {
+		return nil, probe.NewError(fmt.Errorf("source alias %s is not S3", alias))
+	}
+	bucket, object := source.url2BucketAndObject()
+	// At the alias root a top-level local directory represents a bucket.
+	// An object HEAD with an empty key cannot establish its absence.
+	if mj.sourceRoot.Path == "/" && bucket != "" && object == "" {
+		exists, e := source.api.BucketExists(ctx, bucket)
+		if e != nil || !exists {
+			return nil, probe.NewError(e)
+		}
+		return &ClientContent{URL: url, Type: os.ModeDir}, nil
+	}
+	sse := getSSE(alias+url.Path, mj.opts.encKeyDB[alias])
+	current, err := source.getObjectStat(ctx, bucket, object, minio.StatObjectOptions{ServerSideEncryption: sse})
+	if err == nil {
+		// minio-go preserves the HEAD storage class in metadata. S3 omits it for STANDARD.
+		current.StorageClass = cmp.Or(current.Metadata["X-Amz-Storage-Class"], current.StorageClass, "STANDARD")
+		return current, nil
+	}
+	if errors.As(err.ToGoError(), &ObjectMissing{}) || errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
+		return nil, nil
+	}
+	return nil, err
+}
+
+func (mj *mirrorJob) sourceObjectGone(ctx context.Context, alias string, url ClientURL) (bool, *probe.Error) {
+	current, err := mj.currentSourceObject(ctx, alias, url)
+	return current == nil && err == nil, err
+}
+
 func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) {
+	_, targetRootPath, _ := mustExpandAlias(mj.targetURL)
+	targetRoot := newClientURL(targetRootPath)
+	if mj.watchReady != nil {
+		select {
+		case <-mj.watchReady:
+		case <-ctx.Done():
+			return
+		}
+	}
+	var watchNorm mirrorNormNames
+	if mj.watchNames != nil {
+		watchNorm = mj.watchNames.remap
+	}
+	queue := mj.parallel.queueTask
+	if targetRoot.Type == fileSystem && mj.opts.isRemove {
+		// Two event keys can resolve to one local entry. Check each spelling
+		// after the preceding local write has published its directory entry.
+		queue = mj.parallel.queueTaskWithBarrier
+	}
 	for _, event := range events {
 		// It will change the expanded alias back to the alias
 		// again, by replacing the sourceUrlFull with the sourceAlias.
@@ -678,33 +927,118 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		// joined to the targetURL.
 		sourceSuffix := strings.TrimPrefix(eventPath, sourceURLFull)
 		// Skip the object, if it matches the Exclude options provided
-		if matchExcludeOptions(mj.opts.excludeOptions, sourceSuffix, sourceURL.Type) {
+		bucketEvent := event.Type == notification.BucketCreatedAll || event.Type == notification.BucketRemovedAll
+		objectKey := mirrorKey(*sourceURL, sourceSuffix)
+		if !strings.HasSuffix(mirrorKey(*sourceURL, sourceURLFull), "/") {
+			objectKey = strings.TrimPrefix(objectKey, "/")
+		}
+		if mj.opts.excludesBucket(sourceSuffix) {
 			continue
 		}
-		// Skip the bucket, if it matches the Exclude options provided
-		if matchExcludeBucketOptions(mj.opts.excludeBuckets, sourceSuffix) {
-			continue
+		deleteEvent := event.Type == notification.ObjectRemovedDelete ||
+			event.Type == notification.ObjectRemovedDeleteMarkerCreated ||
+			event.Type == notification.ILMDelMarkerExpirationDelete
+		created := strings.HasPrefix(string(event.Type), "s3:ObjectCreated:")
+		excludedByName := !bucketEvent && matchExcludeOptions(mj.opts.excludeOptions, objectKey, sourceURL.Type)
+		excluded := excludedByName
+		if sc, ok := event.UserMetadata["x-amz-storage-class"]; ok {
+			excluded = excluded || slices.Contains(mj.opts.excludeStorageClasses, sc)
 		}
-
-		sc, ok := event.UserMetadata["x-amz-storage-class"]
-		if ok {
-			var found bool
-			if slices.Contains(mj.opts.excludeStorageClasses, sc) {
-				found = true
+		if (created || deleteEvent) && mj.watchNames != nil && mj.watchNames.watchExcluded != nil {
+			names := mj.watchNames.watchExcluded
+			tracked := names.keys.Contains(objectKey)
+			present := created
+			var statErr *probe.Error
+			hasMetadataExclusions := len(mj.opts.excludeStorageClasses) != 0 || mj.opts.olderThan != "" || mj.opts.newerThan != ""
+			if sourceAlias != "" && (tracked || excludedByName || hasMetadataExclusions) {
+				// A version removal can expose an older object, even for an untracked name.
+				var current *ClientContent
+				current, statErr = mj.currentSourceObject(ctx, sourceAlias, *sourceURL)
+				present = current != nil
+				if present {
+					excluded = excludedByName || slices.Contains(mj.opts.excludeStorageClasses, current.StorageClass) ||
+						isOlder(current.Time, mj.opts.olderThan) || isNewer(current.Time, mj.opts.newerThan)
+				}
 			}
-			if found {
+			// With --skip-errors, even a newly seen spelling must guard its aliases until HEAD succeeds.
+			if protect := statErr != nil || (present && excluded); protect != tracked {
+				mj.parallel.barrierSync.Lock()
+				names.update(objectKey, protect)
+				mj.parallel.barrierSync.Unlock()
+			}
+			if statErr != nil {
+				mj.statusCh <- URLs{Error: statErr}
+				continue
+			}
+			// Retiring an exclusion leaves its backup in place for the next selected event.
+			if (created && !present) || (deleteEvent && (present || tracked)) {
 				continue
 			}
 		}
+		if excluded {
+			continue
+		}
 
 		targetPath := urlJoinPath(mj.targetURL, sourceSuffix)
+		if targetRoot.Type == objectStorage && mj.watchNames != nil {
+			remote := watchNorm.mappedKey(mj.sourceRoot.Path, objectKey, false)
+			if err := mj.watchNames.conflict(remote); err != nil {
+				mj.statusCh <- URLs{Error: probe.NewError(err), ErrorCond: differInLocalName}
+				continue
+			}
+			if matchExcludeOptions(mj.opts.excludeOptions, remote, objectStorage) {
+				continue
+			}
+			targetPath = urlJoinPath(mj.targetURL, remote)
+		}
 
 		// newClient needs the unexpanded  path, newCLientURL needs the expanded path
 		targetAlias, expandedTargetPath, _ := mustExpandAlias(targetPath)
 		targetURL := newClientURL(expandedTargetPath)
+		// Permissions and directory contents can change between watch events.
+		var scan *mirrorScan
+		hidden, lookupErr := scan.hides(*newClientURL(sourceURLFull), objectKey)
+		if lookupErr == nil && !hidden {
+			hidden, lookupErr = scan.hidesTarget(*targetRoot, objectKey)
+		}
+		if lookupErr != nil {
+			mj.statusCh <- URLs{Error: probe.NewError(lookupErr)}
+			continue
+		}
+		if hidden {
+			continue
+		}
+		if targetRoot.Type == fileSystem && len(watchNorm) > 0 &&
+			matchExcludeOptions(mj.opts.excludeOptions, watchNorm.mappedKey(targetRoot.Path, objectKey, true), fileSystem) {
+			continue
+		}
+		guard := func() *probe.Error {
+			if targetRoot.Type != fileSystem || !mj.opts.isRemove {
+				return nil
+			}
+			key := mirrorRelative(*targetRoot, *targetURL)
+			if err := mj.watchNames.conflict(key); err != nil {
+				return probe.NewError(err)
+			}
+			if mj.watchNames != nil {
+				protected, err := mj.watchNames.watchExcluded.protects(targetRoot.Path, key)
+				if err != nil {
+					return probe.NewError(err)
+				}
+				if protected {
+					if deleteEvent || event.Type == notification.BucketRemovedAll {
+						return probe.NewError(fmt.Errorf("%s is protected by an excluded source name", targetURL.Path))
+					}
+					if err := checkExcludedMirrorCopy(targetRoot.Path, strings.TrimSuffix(key, "/")); err != nil {
+						return probe.NewError(err)
+					}
+				}
+			}
+			return probe.NewError(checkMirrorEventName(targetRoot.Path, key, mj.opts.localBucketNames, watchNorm))
+		}
 		tgtSSE := getSSE(targetPath, mj.opts.encKeyDB[targetAlias])
 
-		if strings.HasPrefix(string(event.Type), "s3:ObjectCreated:") {
+		if created {
 			sourceModTime, _ := time.Parse(time.RFC3339Nano, event.Time)
 			mirrorURL := URLs{
 				SourceAlias: sourceAlias,
@@ -733,12 +1067,14 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				// to avoid copying it.
 				continue
 			}
-			mj.parallel.queueTask(func() URLs {
+			queue(func() URLs {
+				if err := guard(); err != nil {
+					mirrorURL.ErrorCond = differInLocalName
+					return mirrorURL.WithError(err)
+				}
 				return mj.doMirrorWatch(ctx, targetPath, tgtSSE, mirrorURL, event)
 			}, mirrorURL.SourceContent.Size)
-		} else if event.Type == notification.ObjectRemovedDelete ||
-			event.Type == notification.ObjectRemovedDeleteMarkerCreated ||
-			event.Type == notification.ILMDelMarkerExpirationDelete {
+		} else if deleteEvent {
 			if targetAlias != "" && strings.Contains(event.UserAgent, uaMirrorAppName+":"+targetAlias) {
 				// Ignore delete cascading delete events if cyclical.
 				continue
@@ -756,28 +1092,12 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			mirrorURL.TotalCount = mj.status.GetCounts()
 			mirrorURL.TotalSize = mj.status.Get()
 			if mirrorURL.TargetContent != nil && (mj.opts.isRemove || mj.opts.activeActive || mj.opts.isWatch) {
-				mj.parallel.queueTask(func() URLs {
-					if sourceAlias != "" && !mj.opts.isFake {
-						client, err := newClientFromAlias(sourceAlias, sourceURL.String())
-						if err != nil {
-							return mirrorURL.WithError(err)
-						}
-						source, ok := client.(*S3Client)
-						if !ok {
-							return mirrorURL.WithError(probe.NewError(fmt.Errorf("source alias %s is not S3", sourceAlias)))
-						}
-						bucket, object := source.url2BucketAndObject()
-						sse := getSSE(sourceAlias+sourceURL.Path, mj.opts.encKeyDB[sourceAlias])
-						// A deletion event may concern an older version of a still-visible object.
-						_, err = source.getObjectStat(ctx, bucket, object, minio.StatObjectOptions{ServerSideEncryption: sse})
-						if err == nil {
-							return mirrorURL.WithError(nil)
-						}
-						if !errors.As(err.ToGoError(), &ObjectMissing{}) && !errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
-							return mirrorURL.WithError(err)
-						}
+				queue(func() URLs {
+					if err := guard(); err != nil {
+						mirrorURL.ErrorCond = differInLocalName
+						return mirrorURL.WithError(err)
 					}
-					return mj.doRemove(ctx, mirrorURL, event)
+					return mj.doRemove(ctx, mirrorURL, event, objectKey)
 				}, 0)
 			}
 		} else if event.Type == notification.BucketCreatedAll {
@@ -788,6 +1108,10 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				TargetContent: &ClientContent{URL: *targetURL},
 			}
 			mj.parallel.queueTaskWithBarrier(func() URLs {
+				if err := guard(); err != nil {
+					mirrorURL.ErrorCond = differInLocalName
+					return mirrorURL.WithError(err)
+				}
 				return mj.doCreateBucket(ctx, mirrorURL)
 			}, 0)
 		} else if event.Type == notification.BucketRemovedAll && mj.opts.isRemove {
@@ -796,6 +1120,10 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				TargetContent: &ClientContent{URL: *targetURL},
 			}
 			mj.parallel.queueTaskWithBarrier(func() URLs {
+				if err := guard(); err != nil {
+					mirrorURL.ErrorCond = differInLocalName
+					return mirrorURL.WithError(err)
+				}
 				return mj.doDeleteBucket(ctx, mirrorURL)
 			}, 0)
 		}
@@ -839,61 +1167,335 @@ func (mj *mirrorJob) watchURL(ctx context.Context, sourceClient Client) *probe.E
 	return mj.watcher.Join(ctx, sourceClient, true)
 }
 
-// Fetch urls that need to be mirrored
-func (mj *mirrorJob) startMirror(ctx context.Context) {
-	URLsCh := prepareMirrorURLs(ctx, mj.sourceURL, mj.targetURL, mj.opts)
+// mirrorPass holds the work shared by the initial scan and its copy workers.
+type mirrorPass struct {
+	reported         set.StringSet
+	job              *mirrorJob
+	opts             mirrorOptions
+	deferDeletes     bool
+	pending          sync.WaitGroup
+	failedCopies     mirrorScan
+	remoteCopyFailed atomic.Bool
+	replacements     map[string]*mirrorDirReplacement
+}
 
-	for {
-		select {
-		case sURLs, ok := <-URLsCh:
-			if !ok {
+// Release each staged tree after its last planned copy. A stage pins its
+// parent, directory and ownership lock, even with only one transfer worker.
+func (p *mirrorPass) replayCopies(ctx context.Context, copies *mirrorQueue) error {
+	schedule := func(u URLs) { p.schedule(ctx, u) }
+	if len(p.replacements) == 0 {
+		return copies.replay(ctx, schedule)
+	}
+	rootOf := func(u URLs) string {
+		key := mirrorRelative(p.job.targetRoot, u.TargetContent.URL)
+		return p.opts.names.replacementRoot(key)
+	}
+	if err := copies.replay(ctx, func(u URLs) {
+		if r := p.replacements[rootOf(u)]; r != nil {
+			r.remaining++
+		}
+	}); err != nil {
+		return err
+	}
+	return copies.replay(ctx, func(u URLs) {
+		schedule(u)
+		root := rootOf(u)
+		r := p.replacements[root]
+		if r == nil {
+			return
+		}
+		r.remaining--
+		if r.remaining == 0 {
+			p.pending.Wait()
+			if err := r.finish(ctx.Err() == nil); err != nil {
+				p.job.statusCh <- URLs{Error: probe.NewError(err)}
+			}
+			delete(p.replacements, root)
+		}
+	})
+}
+
+func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
+	mj, opts := p.job, p.opts
+	key := mirrorRelative(mj.targetRoot, u.TargetContent.URL)
+	if ctx.Err() != nil {
+		return
+	}
+	err := opts.names.conflict(key)
+	if err == nil {
+		err = opts.sourceNames.conflict(key)
+	}
+	if err == nil && u.SourceContent != nil {
+		err = opts.names.checkCopy(mj.targetRoot.Path, key)
+	}
+	if err != nil {
+		if !p.reported.Contains(err.Error()) {
+			p.reported.Add(err.Error())
+			mj.statusCh <- URLs{Error: probe.NewError(err), ErrorCond: differInLocalName}
+		}
+		return
+	}
+	if u.SourceContent != nil {
+		if p.deferDeletes && mj.targetRoot.Type == fileSystem {
+			hidden, err := opts.scan.hidesTarget(mj.targetRoot, key)
+			if err != nil {
+				mj.statusCh <- u.WithError(probe.NewError(err))
+			}
+			if hidden || err != nil {
 				return
 			}
-			if sURLs.Error != nil {
-				mj.statusCh <- sURLs
-				continue
-			}
-
-			if sURLs.SourceContent != nil {
-				if isOlder(sURLs.SourceContent.Time, mj.opts.olderThan) {
-					continue
+		}
+		mj.status.Add(u.SourceContent.Size)
+	}
+	mj.status.SetTotal(mj.status.Get()).Update()
+	mj.status.AddCounts(1)
+	u.TotalSize, u.TotalCount = mj.status.Get(), mj.status.GetCounts()
+	if u.SourceContent != nil {
+		var replacement *mirrorDirReplacement
+		actual := u
+		anchor := opts.localRoot
+		if len(p.replacements) != 0 {
+			parent := opts.names.replacementRoot(key)
+			replacement = p.replacements[parent]
+			if replacement != nil {
+				dest := *u.TargetContent
+				where, err := replacement.destination(strings.TrimPrefix(key, parent))
+				if err != nil {
+					replacement.failed.Store(true)
+					mj.statusCh <- u.WithError(probe.NewError(err))
+					return
 				}
-				if isNewer(sURLs.SourceContent.Time, mj.opts.newerThan) {
-					continue
+				dest.URL.Path = where
+				actual.TargetContent = &dest
+				anchor = replacement.stage.dir
+			}
+		}
+		p.pending.Add(1)
+		mj.parallel.queueTask(func() URLs {
+			defer p.pending.Done()
+			result := mj.doMirror(ctx, actual, EventInfo{}, u.TargetContent.URL.Path, anchor)
+			result.TargetContent = u.TargetContent
+			if replacement != nil && result.Error != nil {
+				replacement.failed.Store(true)
+			}
+			if p.deferDeletes && result.Error != nil && opts.scan == nil {
+				p.remoteCopyFailed.Store(true)
+			} else if p.deferDeletes && result.Error != nil {
+				scope := p.localPath(mirrorCopyScope(key))
+				info, _ := os.Lstat(scope)
+				p.failedCopies.record(scope, info)
+			}
+			return result
+		}, u.SourceContent.Size)
+	} else if opts.isRemove {
+		remove := func() URLs {
+			if ctx.Err() != nil {
+				return u.WithError(probe.NewError(ctx.Err()))
+			}
+			if p.deferDeletes && opts.scan != nil {
+				if opts.names.keepsTarget(key) {
+					return u
+				}
+				if failed, err := p.copyFailed(key); failed || err != nil {
+					return u.WithError(probe.NewError(err))
+				}
+				if hidden, err := opts.scan.hides(mj.sourceRoot, key); hidden || err != nil {
+					return u.WithError(probe.NewError(err))
+				}
+				if hidden, err := opts.scan.hidesTarget(mj.targetRoot, key); hidden || err != nil {
+					return u.WithError(probe.NewError(err))
 				}
 			}
-
-			if sURLs.SourceContent != nil {
-				mj.status.Add(sURLs.SourceContent.Size)
-			}
-
-			mj.status.SetTotal(mj.status.Get()).Update()
-			mj.status.AddCounts(1)
-
-			// Save total count.
-			sURLs.TotalCount = mj.status.GetCounts()
-			// Save totalSize.
-			sURLs.TotalSize = mj.status.Get()
-
-			if sURLs.SourceContent != nil {
-				mj.parallel.queueTask(func() URLs {
-					return mj.doMirror(ctx, sURLs, EventInfo{})
-				}, sURLs.SourceContent.Size)
-			} else if sURLs.TargetContent != nil && mj.opts.isRemove {
-				mj.parallel.queueTask(func() URLs {
-					return mj.doRemove(ctx, sURLs, EventInfo{})
-				}, 0)
-			}
-		case <-ctx.Done():
-			return
-		case <-mj.stopCh:
-			return
+			return mj.doRemove(ctx, u, EventInfo{}, key)
+		}
+		if p.deferDeletes && u.TargetContent.URL.Type == fileSystem && u.TargetContent.Type.IsDir() {
+			mj.parallel.queueTaskWithBarrier(remove, 0)
+		} else {
+			mj.parallel.queueTask(remove, 0)
 		}
 	}
 }
 
+// Fetch urls that need to be mirrored
+func (mj *mirrorJob) startMirror(ctx context.Context) bool {
+	opts := mj.opts
+
+	if mj.sourceRoot.Type == fileSystem || mj.targetRoot.Type == fileSystem {
+		opts.scan = &mirrorScan{}
+	}
+	deferDeletes := opts.isRemove
+	for {
+		if deferDeletes && mj.targetRoot.Type == fileSystem {
+			opts.names = &mirrorNames{
+				root: filepath.Clean(mj.targetRoot.Path), dryRun: opts.isFake,
+				blocked: make(map[string]error), fileDirs: set.NewStringSet(), keepTargets: set.NewStringSet(),
+				discoverNorm: opts.normNames == nil, aligned: opts.normNames,
+			}
+			if mj.watchReady != nil {
+				opts.names.watchExcluded = &mirrorExcludedNames{}
+			}
+		} else if deferDeletes && mj.sourceRoot.Type == fileSystem {
+			opts.sourceNames = &mirrorNames{root: filepath.Clean(mj.sourceRoot.Path), discoverNorm: opts.normNames == nil, aligned: opts.normNames, blocked: make(map[string]error)}
+		}
+
+		relist, complete := mj.runMirrorPass(ctx, opts, deferDeletes)
+		if !relist {
+			if complete && mj.watchReady != nil {
+				// A subscription starts before listing. Release its notifications
+				// only after all initial mutations and spelling checks have finished.
+				mj.parallel.barrierSync.Lock()
+				names := opts.names
+				if opts.sourceNames != nil {
+					names = opts.sourceNames
+				}
+				if names != nil {
+					mj.watchNames = &mirrorNames{blocked: names.blocked, watchExcluded: names.watchExcluded, remap: opts.normNames}
+				}
+				close(mj.watchReady)
+				mj.parallel.barrierSync.Unlock()
+			}
+			return complete
+		}
+		if opts.sourceNames != nil {
+			opts.normNames = opts.sourceNames.remap
+		} else {
+			opts.normNames = opts.names.remap
+		}
+	}
+}
+
+func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, deferDeletes bool) (relist, complete bool) {
+	var copies, deletes mirrorQueue
+	defer func() {
+		if err := errors.Join(copies.close(), deletes.close()); err != nil {
+			mj.statusCh <- URLs{Error: probe.NewError(err)}
+		}
+	}()
+	var dirs []URLs // pending local directories, outermost first
+	var planErr error
+	incomplete := false
+	flushDirs := func(next string) {
+		for len(dirs) > 0 {
+			last := dirs[len(dirs)-1]
+			if strings.HasPrefix(next, last.TargetContent.URL.Path) {
+				break
+			}
+			if planErr == nil {
+				planErr = deletes.add(last)
+			}
+			dirs = dirs[:len(dirs)-1]
+		}
+	}
+
+	// A source directory may replace a regular file only when both its
+	// removal and its replacement were selected by the completed comparison.
+	replacements := make(map[string]*mirrorDirReplacement)
+	p := mirrorPass{job: mj, opts: opts, reported: set.NewStringSet(), deferDeletes: deferDeletes, replacements: replacements}
+	schedule := func(u URLs) { p.schedule(ctx, u) }
+
+	for u := range prepareMirrorURLs(ctx, mj.sourceURL, mj.targetURL, opts) {
+		if ctx.Err() != nil || planErr != nil {
+			continue
+		} // drain the merge on cancellation
+		switch {
+		case u.Error != nil:
+			incomplete = incomplete || u.ErrorCond == differInUnknown
+			mj.statusCh <- u
+		case deferDeletes && u.SourceContent == nil:
+			flushDirs(u.TargetContent.URL.Path)
+			if u.TargetContent.URL.Type == fileSystem && u.TargetContent.Type.IsDir() {
+				dirs = append(dirs, u)
+			} else if planErr == nil {
+				planErr = deletes.add(u)
+			}
+		case deferDeletes:
+			planErr = copies.add(u)
+		default:
+			schedule(u)
+		}
+	}
+	flushDirs("")
+	if planErr == nil {
+		// Detect a full temporary volume before publishing copies or removals.
+		planErr = errors.Join(copies.flush(), deletes.flush())
+	}
+	if !incomplete && planErr == nil && ctx.Err() == nil && opts.names != nil && len(opts.names.normRoots) != 0 {
+		opts.names.dirs = nil
+		planErr = copies.replay(ctx, func(u URLs) {
+			opts.names.collectNormalization(mirrorRelative(mj.sourceRoot, u.SourceContent.URL))
+		})
+		if planErr == nil && len(opts.names.remap) != 0 {
+			return true, false
+		}
+	}
+	if !incomplete && planErr == nil && ctx.Err() == nil {
+		if opts.sourceNames != nil && len(opts.sourceNames.remap) != 0 {
+			return true, false
+		}
+		if opts.names != nil && opts.isOverwrite && len(opts.names.fileDirs) > 0 {
+			opts.names.protectReplacements(mj.sourceRoot, opts.scan)
+			if !opts.isFake {
+				planErr = deletes.replay(ctx, func(u URLs) {
+					key := mirrorRelative(mj.targetRoot, u.TargetContent.URL)
+					if opts.names.fileDirs.Contains(key) && opts.names.conflict(key) == nil {
+						replacements[key] = &mirrorDirReplacement{anchor: opts.localRoot, target: u.TargetContent}
+					}
+				})
+			}
+		}
+		if planErr == nil {
+			planErr = p.replayCopies(ctx, &copies)
+		}
+		if deferDeletes {
+			p.pending.Wait()
+			for _, repl := range replacements {
+				if err := repl.finish(ctx.Err() == nil && planErr == nil); err != nil {
+					mj.statusCh <- URLs{Error: probe.NewError(err)}
+				}
+			}
+		}
+		if deferDeletes && planErr == nil && !p.remoteCopyFailed.Load() {
+			planErr = deletes.replay(ctx, schedule)
+		}
+	}
+	if planErr != nil && ctx.Err() == nil {
+		mj.statusCh <- URLs{Error: probe.NewError(planErr)}
+	}
+	if opts.scan != nil {
+		for _, err := range opts.scan.errs {
+			mj.statusCh <- URLs{Error: err}
+		}
+		incomplete = incomplete || len(opts.scan.errs) != 0
+	}
+	return false, !incomplete && planErr == nil && ctx.Err() == nil
+}
+
 // when using a struct for copying, we could save a lot of passing of variables
 func (mj *mirrorJob) mirror(ctx context.Context) bool {
+	if mj.sourceRoot.Type == fileSystem && (mj.opts.isWatch || mj.opts.activeActive) && !mj.opts.isFake {
+		root, err := os.OpenRoot(mj.sourceRoot.Path)
+		if err != nil {
+			mj.watcher.Stop()
+			errorIf(probe.NewError(err), "Unable to open mirror source.")
+			return true
+		}
+		defer root.Close()
+		mj.localSource = root
+	}
+	if mj.targetRoot.Type == fileSystem && !mj.opts.isFake {
+		anchor, err := openMirrorAnchor(mj.targetRoot.Path)
+		if err != nil {
+			// Preflight may already have subscribed, before watchMirror
+			// takes ownership of stopping the watcher.
+			mj.watcher.Stop()
+			errorIf(probe.NewError(err), "Unable to open mirror destination.")
+			return true
+		}
+		defer anchor.Close()
+		mj.opts.localRoot = anchor
+	}
+	mj.initStatus()
+	mj.parallel.startWorkers()
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(ctx)
 
@@ -912,8 +1514,11 @@ func (mj *mirrorJob) mirror(ctx context.Context) bool {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		// startMirror locks and blocks itself.
-		mj.startMirror(ctx)
+		if !mj.startMirror(ctx) && mj.watchReady != nil {
+			// Even with --skip-errors, watch needs a complete baseline. The
+			// outer watch loop establishes a new subscription and retries.
+			cancel()
+		}
 	}()
 
 	// Close statusCh when both watch & mirror quits
@@ -931,8 +1536,6 @@ func (mj *mirrorJob) mirror(ctx context.Context) bool {
 
 func newMirrorJob(srcURL, dstURL string, opts mirrorOptions) *mirrorJob {
 	mj := mirrorJob{
-		stopCh: make(chan struct{}),
-
 		sourceURL: srcURL,
 		targetURL: dstURL,
 		opts:      opts,
@@ -940,19 +1543,25 @@ func newMirrorJob(srcURL, dstURL string, opts mirrorOptions) *mirrorJob {
 		watcher:   NewWatcher(UTCNow()),
 	}
 
+	if opts.isRemove && (opts.isWatch || opts.activeActive) {
+		mj.watchReady = make(chan struct{})
+	}
 	mj.parallel = newParallelManager(mj.statusCh, opts.maxWorkers)
+	return &mj
+}
 
-	// we'll define the status to use here,
-	// do we want the quiet status? or the progressbar
-	if globalQuiet || opts.isSummary {
-		mj.status = NewQuietStatus(mj.parallel)
-	} else if globalJSON {
+func (mj *mirrorJob) usesQuietStatus() bool {
+	return globalQuiet || globalJSON || mj.opts.isSummary
+}
+
+// Both status implementations start background work. Create them only once
+// monitorMirrorStatus can take responsibility for finishing them.
+func (mj *mirrorJob) initStatus() {
+	if mj.usesQuietStatus() {
 		mj.status = NewQuietStatus(mj.parallel)
 	} else {
 		mj.status = NewProgressStatus(mj.parallel)
 	}
-
-	return &mj
 }
 
 // copyBucketPolicies - copy policies from source to dest
@@ -1006,7 +1615,37 @@ func getEventPathURLWin(srcURL, eventPath string) string {
 	return eventPath
 }
 
-// runMirror - mirrors all buckets to another S3 server
+// A directory symlink is absent from the recursive file listing. It cannot
+// stand in for a bucket, on either side of a root mirror.
+func checkMirrorBucketDir(root, bucket string, allowMissing bool) error {
+	name := filepath.Join(root, bucket)
+	info, err := os.Lstat(name)
+	if os.IsNotExist(err) && allowMissing {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a bucket directory", name)
+	}
+	return nil
+}
+
+// ListBuckets only lists directories. Confirm the source bucket path is
+// absent, and that the root itself still exists, before removing a whole bucket.
+func checkMissingBucketDir(root, bucket string) error {
+	name := filepath.Join(root, bucket)
+	_, err := os.Lstat(name)
+	if err == nil {
+		return fmt.Errorf("%s exists at the source bucket path", name)
+	}
+	if os.IsNotExist(err) {
+		_, err = os.Stat(root)
+	}
+	return err
+}
+
 func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, encKeyDB map[string][]prefixSSEPair) bool {
 	// Parse metadata.
 	userMetadata := make(map[string]string)
@@ -1074,102 +1713,139 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 
 	preserve := cli.Bool("preserve")
 
-	createDstBuckets := dstClt.GetURL().Type == objectStorage && dstClt.GetURL().Path == string(dstClt.GetURL().Separator)
-	mirrorSrcBuckets := srcClt.GetURL().Type == objectStorage && srcClt.GetURL().Path == string(srcClt.GetURL().Separator)
+	srcRoot, dstRoot := srcClt.GetURL(), dstClt.GetURL()
+	mj.sourceRoot, mj.targetRoot = srcRoot, dstRoot
+	createDstBuckets := dstRoot.Type == objectStorage && dstRoot.Path == string(dstRoot.Separator)
+	mirrorSrcBuckets := srcRoot.Type == objectStorage && srcRoot.Path == string(srcRoot.Separator)
 	mirrorBucketsToBuckets := mirrorSrcBuckets && createDstBuckets
+	localBucketTarget := mirrorSrcBuckets && dstRoot.Type == fileSystem
+	localBucketSource := createDstBuckets && srcRoot.Type == fileSystem
+	if localBucketTarget || localBucketSource {
+		mj.opts.localBucketNames = set.NewStringSet()
+	}
 
 	if mirrorSrcBuckets || createDstBuckets {
-		// Synchronize buckets using dirDifference function
+		mj.opts.failedBuckets = set.NewStringSet()
+		mj.retainedBuckets = make(map[string]Client)
+		// Reconcile buckets before comparing the objects inside them.
 		for d := range bucketDifference(ctx, srcClt, dstClt, mj.opts) {
 			if d.Error != nil {
 				if mj.opts.activeActive {
 					errorIf(d.Error, "Failed to start mirroring.. retrying")
 					return true
 				}
-				mj.status.fatalIf(d.Error, "Failed to start mirroring.")
+				errorIf(d.Error, "Failed to list mirror buckets.")
+				mj.opts.failedBuckets.Add("") // the bucket inventory is incomplete
+				continue
 			}
 
 			if d.Diff == differInSecond {
-				diffBucket := strings.TrimPrefix(d.SecondURL, dstClt.GetURL().String())
-				if !isFake && isRemove && createDstBuckets {
-					aliasedDstBucket := path.Join(dstURL, diffBucket)
-					err := deleteBucket(ctx, aliasedDstBucket, false)
-					mj.status.fatalIf(err, "Failed to start mirroring.")
+				bucket := filepath.Base(d.secondContent.URL.Path)
+				if !isRemove || !createDstBuckets || mj.opts.excludesBucket(bucket) {
+					continue
+				}
+				if localBucketSource {
+					if err := checkMissingBucketDir(srcRoot.Path, bucket); err != nil {
+						errorIf(probe.NewError(err), "Unable to mirror bucket `%s`.", bucket)
+						mj.opts.failedBuckets.Add(bucket)
+						continue
+					}
+				}
+				if isFake {
+					continue
+				}
+				if err := mj.removeMirrorBucket(ctx, bucket); err != nil {
+					errorIf(err, "Unable to remove bucket `%s`.", bucket)
+					mj.opts.failedBuckets.Add(bucket)
 				}
 				continue
 			}
 
-			sourceSuffix := strings.TrimPrefix(d.FirstURL, srcClt.GetURL().String())
+			sourceSuffix := filepath.Base(d.firstContent.URL.Path)
+			if mj.opts.localBucketNames != nil {
+				mj.opts.localBucketNames.Add(sourceSuffix)
+			}
+			if mj.opts.excludesBucket(sourceSuffix) {
+				continue
+			}
+			var dirErr error
+			if localBucketSource {
+				dirErr = checkMirrorBucketDir(srcRoot.Path, sourceSuffix, false)
+			} else if localBucketTarget {
+				dirErr = checkMirrorBucketDir(dstRoot.Path, sourceSuffix, true)
+			}
+			if dirErr != nil {
+				errorIf(probe.NewError(dirErr), "Unable to mirror bucket `%s`.", sourceSuffix)
+				mj.opts.failedBuckets.Add(sourceSuffix)
+				continue
+			}
+			if d.Diff != differInFirst || (!createDstBuckets && !localBucketTarget) || isFake {
+				continue
+			}
 
 			newSrcURL := path.Join(srcURL, sourceSuffix)
 			newTgtURL := path.Join(dstURL, sourceSuffix)
 
-			newSrcClt, _ := newClient(newSrcURL)
-			newDstClt, _ := newClient(newTgtURL)
+			newDstClt, err := newClient(newTgtURL)
+			if err != nil {
+				errorIf(err, "Unable to initialize target `%s`.", newTgtURL)
+				return true
+			}
 
-			if d.Diff == differInFirst {
-				// This loop is responsible solely for bringing target on par with source at the bucket level.
-				// createDstBuckets == false implies that the target itself represents a bucket.
-				// So we don't want to perform MakeBucket (and in turn delete and recreate already existing buckets and objects) if it already exists.
-				// Any differences at the object level between source and target's bucket will be synced as part of objectDifference() that gets
-				// called later.
-				if !createDstBuckets {
-					continue
+			var (
+				withLock  bool
+				mode      minio.RetentionMode
+				validity  uint64
+				unit      minio.ValidityUnit
+				newSrcClt Client
+			)
+			if preserve && mirrorBucketsToBuckets {
+				newSrcClt, err = newClient(newSrcURL)
+				if err != nil {
+					errorIf(err, "Unable to initialize source `%s`.", newSrcURL)
+					return true
 				}
+				_, mode, validity, unit, err = newSrcClt.GetObjectLockConfig(ctx)
+				if err == nil {
+					withLock = true
+				}
+			}
 
-				var (
-					withLock bool
-					mode     minio.RetentionMode
-					validity uint64
-					unit     minio.ValidityUnit
-					err      *probe.Error
-				)
-				if preserve && mirrorBucketsToBuckets {
-					_, mode, validity, unit, err = newSrcClt.GetObjectLockConfig(ctx)
+			if mj.usesQuietStatus() {
+				printMsg(mirrorMessage{Source: newSrcURL, Target: newTgtURL})
+			}
+
+			// Bucket only exists in the source, create the same bucket in the destination
+			if err := newDstClt.MakeBucket(ctx, cli.String("region"), false, withLock); err != nil {
+				errorIf(err, "Unable to create bucket at `%s`.", newTgtURL)
+				mj.opts.failedBuckets.Add(sourceSuffix)
+				continue
+			}
+			if preserve && mirrorBucketsToBuckets {
+				// object lock configuration set on bucket
+				if mode != "" {
+					err = newDstClt.SetObjectLockConfig(ctx, mode, validity, unit)
+					errorIf(err, "Unable to set object lock config in `%s`.", newTgtURL)
+					if err != nil && mj.opts.activeActive {
+						return true
+					}
 					if err == nil {
-						withLock = true
+						mj.opts.md5 = true
+						mj.opts.checksum = minio.ChecksumNone
 					}
 				}
-
-				if mj.opts.isFake {
-					continue
-				}
-
-				// Skip create bucket, if it matches the Exclude options provided
-				if matchExcludeBucketOptions(mopts.excludeBuckets, sourceSuffix) {
-					continue
-				}
-
-				mj.status.PrintMsg(mirrorMessage{
-					Source: newSrcURL,
-					Target: newTgtURL,
-				})
-
-				// Bucket only exists in the source, create the same bucket in the destination
-				if err := newDstClt.MakeBucket(ctx, cli.String("region"), false, withLock); err != nil {
-					errorIf(err, "Unable to create bucket at `%s`.", newTgtURL)
-					continue
-				}
-				if preserve && mirrorBucketsToBuckets {
-					// object lock configuration set on bucket
-					if mode != "" {
-						err = newDstClt.SetObjectLockConfig(ctx, mode, validity, unit)
-						errorIf(err, "Unable to set object lock config in `%s`.", newTgtURL)
-						if err != nil && mj.opts.activeActive {
-							return true
-						}
-						if err == nil {
-							mj.opts.md5 = true
-							mj.opts.checksum = minio.ChecksumNone
-						}
-					}
-					errorIf(copyBucketPolicies(ctx, newSrcClt, newDstClt, isOverwrite),
-						"Unable to copy bucket policies to `%s`.", newDstClt.GetURL())
-				}
+				errorIf(copyBucketPolicies(ctx, newSrcClt, newDstClt, isOverwrite),
+					"Unable to copy bucket policies to `%s`.", newDstClt.GetURL())
 			}
 		}
 	}
 
+	if mj.opts.failedBuckets.Contains("") {
+		mj.parallel.stopAndWait()
+		close(mj.statusCh)
+		mj.initStatus()
+		return mj.monitorMirrorStatus(func() {})
+	}
 	if mj.opts.isWatch || mj.opts.activeActive {
 		// monitor mode will watch the source folders for changes,
 		// and queue them for copying.
@@ -1178,7 +1854,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 				errorIf(err, "Failed to start monitoring.. retrying")
 				return true
 			}
-			mj.status.fatalIf(err, "Failed to start monitoring.")
+			fatalIf(err, "Failed to start monitoring.")
 		}
 	}
 
@@ -1186,7 +1862,21 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 }
 
 // Main entry point for mirror command.
-func mainMirror(cliCtx *cli.Context) error {
+func mainMirror(cliCtx *cli.Context) (result error) {
+	done := make(chan struct{})
+	mirrorSignal.Lock()
+	mirrorSignal.done = done
+	mirrorSignal.Unlock()
+	defer func() {
+		mirrorSignal.Lock()
+		defer mirrorSignal.Unlock()
+		if mirrorSignal.code != 0 {
+			result = exitStatus(mirrorSignal.code)
+		}
+		mirrorSignal.done = nil
+		close(done)
+	}()
+
 	// Additional command specific theme customization.
 	console.SetColor("Mirror", color.New(color.FgGreen, color.Bold))
 
@@ -1217,7 +1907,10 @@ func mainMirror(cliCtx *cli.Context) error {
 			errorDetected := runMirror(ctx, srcURL, tgtURL, cliCtx, encKeyDB)
 			if cliCtx.Bool("watch") || cliCtx.Bool("multi-master") || cliCtx.Bool("active-active") {
 				mirrorRestarts.Inc()
-				time.Sleep(time.Duration(r.Float64() * float64(2*time.Second)))
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Duration(r.Float64() * float64(2*time.Second))):
+				}
 				continue
 			}
 			if errorDetected {

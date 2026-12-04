@@ -22,7 +22,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,8 +33,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/mc/pkg/probe"
@@ -39,6 +44,124 @@ import (
 	"github.com/minio/minio-go/v7/pkg/notification"
 	checkv1 "gopkg.in/check.v1"
 )
+
+func TestMirrorDefersWorkersAndStatusUntilExecution(t *testing.T) {
+	job := newMirrorJob("source", "target", mirrorOptions{maxWorkers: 1, isSummary: true})
+	defer job.parallel.stopAndWait()
+	if job.status != nil {
+		t.Fatal("status accounting started before inventory")
+	}
+	if got := atomic.LoadUint32(&job.parallel.workersNum); got != 0 {
+		t.Fatalf("workers before inventory: %d, want 0", got)
+	}
+	job.parallel.startWorkers()
+	if got := atomic.LoadUint32(&job.parallel.workersNum); got != 1 {
+		t.Fatalf("workers at execution: %d, want 1", got)
+	}
+}
+
+func TestWatchDeliveryStopsWithoutReader(t *testing.T) {
+	for _, stop := range []string{"subscription", "context"} {
+		t.Run(stop, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan struct{})
+				result := make(chan bool, 1)
+				go func() { result <- sendWatchUpdate(ctx, done, make(chan []EventInfo), []EventInfo{{Path: "report"}}) }()
+				synctest.Wait()
+				if stop == "subscription" {
+					close(done)
+				} else {
+					cancel()
+				}
+				if <-result {
+					t.Fatal("delivered an event without a reader")
+				}
+			})
+		})
+	}
+}
+
+func TestMirrorInvalidDestinationStopsWatcher(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job := newMirrorJob("source", target, mirrorOptions{isWatch: true})
+	job.targetRoot = *newClientURL(target)
+	subscription := &WatchObject{DoneChan: make(chan struct{})}
+	job.watcher.o = append(job.watcher.o, subscription)
+	if !job.mirror(t.Context()) {
+		t.Fatal("expected a destination error")
+	}
+	select {
+	case <-subscription.DoneChan:
+	default:
+		t.Fatal("subscription still active after destination error")
+	}
+}
+
+func TestMirrorRemoveUserAgent(t *testing.T) {
+	// All requests use the same endpoint and credentials. The target bucket
+	// identifies the expected source tag independently of the received header.
+	sources := map[string]string{"first": "east", "second": "west", "local": ""}
+	var removes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		app := filepath.Base(os.Args[0])
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/source/key":
+			w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			alias, ok := sources[strings.Trim(r.URL.Path, "/")]
+			if !ok {
+				t.Errorf("unexpected delete bucket %s", r.URL.Path)
+			}
+			app = uaMirrorAppName
+			if alias != "" {
+				app += ":" + alias
+			}
+			removes.Add(1)
+			io.WriteString(w, "<DeleteResult><Deleted><Key>key</Key></Deleted></DeleteResult>")
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if ua := r.UserAgent(); !strings.HasSuffix(ua, " "+app+"/"+ReleaseTag) {
+			t.Errorf("%s %s User-Agent = %q, want app %q", r.Method, r.URL.Path, ua, app)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("MC_REGION", "us-east-1")
+	t.Setenv("MC_HOST_b4", "http://access:secret@"+strings.TrimPrefix(server.URL, "http://"))
+	ordinary, err := newClient("b4/source/key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := func() {
+		if _, err := ordinary.Stat(t.Context(), StatOptions{headOnly: true}); err != nil {
+			t.Error(err)
+		}
+	}
+	var workers sync.WaitGroup
+	workers.Go(head)
+	job := &mirrorJob{status: &QuietStatus{}}
+	for bucket, alias := range sources {
+		workers.Go(func() {
+			target := newClientURL(server.URL + "/" + bucket + "/key")
+			urls := URLs{SourceAlias: alias, TargetAlias: "b4", TargetContent: &ClientContent{URL: *target}}
+			if result := job.doRemove(t.Context(), urls, EventInfo{}, "key"); result.Error != nil {
+				t.Error(result.Error)
+			}
+		})
+	}
+	workers.Wait()
+	head() // A removal must not retag an already cached ordinary client.
+	if got := removes.Load(); int(got) != len(sources) {
+		t.Errorf("received %d delete requests, want %d", got, len(sources))
+	}
+}
 
 func TestMirrorDeleteChecksCurrentSource(t *testing.T) {
 	for _, tc := range []struct {
@@ -49,11 +172,13 @@ func TestMirrorDeleteChecksCurrentSource(t *testing.T) {
 		cancel      bool
 		clientError bool
 		dryRun      bool
+		watchOnly   bool
 		wantDeleted bool
 		wantError   bool
 	}{
 		{name: "current version exists", status: http.StatusOK},
 		{name: "object deleted", status: http.StatusNotFound, code: "NoSuchKey", wantDeleted: true},
+		{name: "watch without remove", status: http.StatusNotFound, code: "NoSuchKey", watchOnly: true, wantDeleted: true},
 		{name: "current delete marker", status: http.StatusNotFound, code: "NoSuchKey", marker: true, wantDeleted: true},
 		{name: "access denied", status: http.StatusForbidden, code: "AccessDenied", wantError: true},
 		{name: "bucket missing", status: http.StatusNotFound, code: "NoSuchBucket", wantError: true},
@@ -101,7 +226,7 @@ func TestMirrorDeleteChecksCurrentSource(t *testing.T) {
 			event := EventInfo{
 				Type: notification.ObjectRemovedDelete, Path: server.URL + "/bucket/object",
 			}
-			result := runMirrorDeleteEvent(ctx, t, "mirrortest/bucket", target, event, mirrorOptions{isRemove: true, isFake: tc.dryRun})
+			result := runMirrorDeleteEvent(ctx, t, "mirrortest/bucket", target, event, mirrorOptions{isWatch: true, isRemove: !tc.watchOnly, isFake: tc.dryRun})
 			if tc.status == http.StatusOK {
 				// Redelivery of an old-version deletion must also preserve the target.
 				result = runMirrorDeleteEvent(ctx, t, "mirrortest/bucket", target, event, mirrorOptions{isRemove: true})
@@ -127,6 +252,58 @@ func TestMirrorDeleteChecksCurrentSource(t *testing.T) {
 	}
 }
 
+// The target can be saved after the event is dequeued but before S3 confirms
+// absence. A missing target at dequeue time also grants no right to remove
+// a file that first appears during the HEAD.
+func TestMirrorWatchDeleteRacingLocalSave(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			root := t.TempDir()
+			target := filepath.Join(root, "report")
+			saved := filepath.Join(root, "editor-save")
+			if err := os.WriteFile(saved, []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if existing {
+				if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				before, err := os.Stat(target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(saved, before.ModTime(), before.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead || r.URL.Path != "/bucket/report" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(400)
+					return
+				}
+				if err := os.Rename(saved, target); err != nil {
+					t.Error(err)
+					w.WriteHeader(500)
+					return
+				}
+				w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer server.Close()
+			t.Setenv("MC_HOST_mirrortest", "http://access:secret@"+strings.TrimPrefix(server.URL, "http://"))
+			t.Setenv("MC_REGION", "us-east-1")
+			result := runMirrorDeleteEvent(t.Context(), t, "mirrortest/bucket", root, EventInfo{Type: notification.ObjectRemovedDelete, Path: server.URL + "/bucket/report"}, mirrorOptions{isWatch: true})
+			if (result.Error != nil) != existing {
+				t.Errorf("changed target error = %v", result.Error)
+			}
+			if got, err := os.ReadFile(target); err != nil || string(got) != "new" {
+				t.Fatalf("editor save = %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func runMirrorDeleteEvent(ctx context.Context, t *testing.T, source, target string, event EventInfo, opts mirrorOptions) URLs {
 	t.Helper()
 	oldLoad := loadMcConfig
@@ -134,10 +311,20 @@ func runMirrorDeleteEvent(ctx context.Context, t *testing.T, source, target stri
 	defer func() { loadMcConfig = oldLoad }()
 	results := make(chan URLs, 1)
 	parallel := newParallelManager(results, 1)
+	parallel.startWorkers()
 	defer parallel.stopAndWait()
 	status := NewQuietStatus(parallel)
 	defer status.(*QuietStatus).Stat()
-	job := &mirrorJob{sourceURL: source, targetURL: target, opts: opts, parallel: parallel, status: status}
+	_, expandedSource, _ := mustExpandAlias(source)
+	job := &mirrorJob{sourceURL: source, targetURL: target, sourceRoot: *newClientURL(expandedSource), targetRoot: *newClientURL(target), opts: opts, parallel: parallel, status: status}
+	if job.sourceRoot.Type == fileSystem {
+		root, err := os.OpenRoot(job.sourceRoot.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		job.localSource = root
+	}
 	job.watchMirrorEvents(ctx, []EventInfo{event})
 	select {
 	case result := <-results:
@@ -211,16 +398,77 @@ func TestMirrorDeletePreservesExactKeyAndSSE(t *testing.T) {
 }
 
 func TestMirrorDeleteFilesystemSource(t *testing.T) {
-	source, target := t.TempDir(), t.TempDir()
-	file := filepath.Join(target, "object")
-	if err := os.WriteFile(file, []byte("deleted source"), 0o600); err != nil {
+	for _, tc := range []struct {
+		name    string
+		key     string
+		removed bool
+		denied  bool
+	}{
+		{"missing file", "missing", true, false},
+		{"missing parent", "missing/child", true, false},
+		{"recreated file", "recreated", false, false},
+		{"now a directory", "dir", false, false},
+		{"unsearchable parent", "dir/child", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, target := t.TempDir(), t.TempDir()
+			if err := os.WriteFile(filepath.Join(source, "recreated"), []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(source, "dir")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.denied {
+				requireUnreadableMirrorDir(t, dir, filepath.Join(dir, "child"), 0)
+			}
+			file := filepath.Join(target, tc.key)
+			if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte("backup"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			result := runMirrorDeleteEvent(t.Context(), t, source, target, EventInfo{
+				Type: notification.ObjectRemovedDelete, Path: filepath.Join(source, tc.key),
+			}, mirrorOptions{isWatch: true})
+			if tc.denied {
+				if result.Error == nil || !errors.As(result.Error.ToGoError(), &PathInsufficientPermission{}) {
+					t.Fatalf("expected permission error, got %v", result.Error)
+				}
+			} else if result.Error != nil {
+				t.Fatal(result.Error)
+			}
+			got, err := os.ReadFile(file)
+			if tc.removed {
+				if !os.IsNotExist(err) {
+					t.Fatalf("target still exists: %q, %v", got, err)
+				}
+			} else if err != nil || string(got) != "backup" {
+				t.Fatalf("backup changed: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestMirrorWatchSourceRootChanged(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	result := runMirrorDeleteEvent(context.Background(), t, source, target, EventInfo{
-		Type: notification.ObjectRemovedDelete, Path: filepath.Join(source, "object"),
-	}, mirrorOptions{isRemove: true})
-	if _, err := os.Stat(file); !os.IsNotExist(err) || result.Error != nil {
-		t.Fatalf("filesystem delete failed: stat=%v task=%v", err, result.Error)
+	defer root.Close()
+	if err := os.Rename(dir, filepath.Join(t.TempDir(), "original")); err != nil {
+		t.Skipf("cannot move an open directory on this filesystem: %v", err)
+	}
+	if gone, err := mirrorLocalSourceGone(root, "report"); gone || !os.IsNotExist(err) {
+		t.Fatalf("missing source root: gone=%v error=%v", gone, err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if gone, err := mirrorLocalSourceGone(root, "report"); gone || err == nil {
+		t.Fatalf("replaced source root: gone=%v error=%v", gone, err)
 	}
 }
 
@@ -376,9 +624,19 @@ func TestMirrorPermissionFailureCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer os.Chmod(denied, 0o700)
-		result := runCLI(t, "http://localhost", nil, "--json", "mirror", "--summary", source, target)
+		if err := os.Mkdir(filepath.Join(target, "denied"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		backup := filepath.Join(target, "denied", "backup")
+		if err := os.WriteFile(backup, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := runCLI(t, "http://localhost", nil, "--json", "mirror", "--summary", "--remove", source, target)
 		if result.exitCode != 1 || !bytes.Contains(result.stdout, []byte(`"status":"failure"`)) {
 			t.Fatalf("incomplete listing: exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
+		}
+		if data, err := os.ReadFile(backup); err != nil || string(data) != "keep" {
+			t.Fatalf("target data under unreadable source directory: %q, %v", data, err)
 		}
 	})
 	t.Run("remove denied", func(t *testing.T) {
@@ -555,5 +813,964 @@ func TestMirrorRemoveKeepsParentOfIncomingFile(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(target, "parent", "child")); err != nil || string(data) != "data" {
 		t.Fatalf("child after mirror: %q, %v", data, err)
+	}
+}
+
+func TestMirrorAliasRootEmptyBucket(t *testing.T) {
+	const bucket = "app"
+	const sibling = bucket + "-1"
+	var exists, reversed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			buckets := "<Bucket><Name>" + sibling + "</Name></Bucket>"
+			if exists.Load() {
+				first := "<Bucket><Name>" + bucket + "</Name></Bucket>"
+				if reversed.Load() {
+					buckets += first
+				} else {
+					buckets = first + buckets
+				}
+			}
+			_, _ = io.WriteString(w, "<ListAllMyBucketsResult><Buckets>"+buckets+"</Buckets></ListAllMyBucketsResult>")
+		case r.Method == http.MethodPut && strings.Trim(r.URL.Path, "/") == bucket:
+			if exists.Swap(true) {
+				t.Error("attempted to create the existing bucket")
+			}
+		case r.Method == http.MethodGet && r.URL.Query().Has("list-type") &&
+			(strings.Trim(r.URL.Path, "/") == sibling || (strings.Trim(r.URL.Path, "/") == bucket && exists.Load())):
+			_, _ = io.WriteString(w, "<ListBucketResult/>")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	mirror := func(t *testing.T, args ...string) {
+		t.Helper()
+		result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append([]string{"--json", "mirror"}, args...)...)
+		if result.exitCode != 0 {
+			t.Fatalf("mirror %v: exit=%d stdout=%s stderr=%s", args, result.exitCode, result.stdout, result.stderr)
+		}
+	}
+	t.Run("upload", func(t *testing.T) {
+		source := t.TempDir()
+		for _, name := range []string{bucket, sibling} {
+			if err := os.Mkdir(filepath.Join(source, name), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mirror(t, source, "b4")
+		if !exists.Load() {
+			t.Fatal("empty bucket was not created")
+		}
+		mirror(t, "--remove", source, "b4/")
+		reversed.Store(true)
+		mirror(t, "--remove", source, "b4/")
+		reversed.Store(false)
+	})
+	t.Run("download", func(t *testing.T) {
+		exists.Store(true)
+		target := t.TempDir()
+		for _, name := range []string{bucket, "orphan"} {
+			if err := os.Mkdir(filepath.Join(target, name), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := filepath.Join(target, bucket)
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mirror(t, "--remove", "b4", target)
+		if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
+			t.Fatalf("existing bucket directory changed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(target, "orphan")); !os.IsNotExist(err) {
+			t.Fatalf("target-only directory survived --remove: %v", err)
+		}
+		newTarget := filepath.Join(target, "new")
+		result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "b4", newTarget)
+		if result.exitCode == 0 {
+			t.Fatalf("accepted a missing --remove destination: %s", result.stdout)
+		}
+		mirror(t, "--dry-run", "b4/", newTarget)
+		if _, err := os.Stat(newTarget); !os.IsNotExist(err) {
+			t.Fatalf("dry run changed the target: %v", err)
+		}
+		mirror(t, "--exclude-bucket", "*-1", "b4/", newTarget)
+		if info, err := os.Stat(filepath.Join(newTarget, bucket)); err != nil || !info.IsDir() {
+			t.Fatalf("missing directory for empty bucket: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(newTarget, sibling)); !os.IsNotExist(err) {
+			t.Fatalf("excluded bucket directory: %v", err)
+		}
+	})
+	t.Run("conflicting local file", func(t *testing.T) {
+		exists.Store(true)
+		target := t.TempDir()
+		path := filepath.Join(target, bucket)
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--summary", "b4", target)
+		if result.exitCode != 1 || !bytes.Contains(result.stdout, []byte(`"status":"failure"`)) {
+			t.Fatalf("mkdir failure: exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+			t.Fatalf("file in place of local bucket directory: %q, %v", data, err)
+		}
+	})
+	t.Run("bucket spelling on the target volume", func(t *testing.T) {
+		exists.Store(true)
+		target := t.TempDir()
+		upper := filepath.Join(target, strings.ToUpper(bucket))
+		if err := os.Mkdir(upper, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Stat(upper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lower := filepath.Join(target, bucket)
+		_, err = os.Stat(lower)
+		shared := err == nil
+		mirror(t, "--remove", "b4", target)
+		after, err := os.Stat(lower)
+		if err != nil || !after.IsDir() {
+			t.Fatalf("bucket directory missing: %v", err)
+		}
+		if shared {
+			if !os.SameFile(before, after) {
+				t.Fatal("replaced the existing bucket directory")
+			}
+		} else if _, err := os.Stat(upper); !os.IsNotExist(err) {
+			t.Fatalf("distinct target-only directory survived: %v", err)
+		}
+	})
+	t.Run("source file at a remote bucket path", func(t *testing.T) {
+		exists.Store(true)
+		source := t.TempDir()
+		if err := os.WriteFile(filepath.Join(source, bucket), []byte("local"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--summary", "--exclude-bucket", sibling, source, "b4")
+		if result.exitCode != 1 || !bytes.Contains(result.stdout, []byte(`"status":"failure"`)) {
+			t.Fatalf("unreported bucket conflict: exit=%d stdout=%s", result.exitCode, result.stdout)
+		}
+	})
+	t.Run("object and bucket exclusions", func(t *testing.T) {
+		exists.Store(false)
+		source, target := t.TempDir(), t.TempDir()
+		if err := os.Mkdir(filepath.Join(source, bucket), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mirror(t, "--exclude", "*", source, "b4")
+		if !exists.Load() {
+			t.Fatal("object filter suppressed bucket creation on upload")
+		}
+		orphan := filepath.Join(target, "orphan")
+		if err := os.Mkdir(orphan, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mirror(t, "--remove", "--exclude", "*", "--exclude-bucket", sibling, "b4", target)
+		if st, err := os.Stat(filepath.Join(target, bucket)); err != nil || !st.IsDir() {
+			t.Fatalf("object filter suppressed bucket creation on download: %v", err)
+		}
+		for _, missing := range []string{orphan, filepath.Join(target, sibling)} {
+			if _, err := os.Stat(missing); !os.IsNotExist(err) {
+				t.Fatalf("unexpected bucket directory %s: %v", missing, err)
+			}
+		}
+	})
+}
+
+func TestMirrorLostFoundPermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   os.FileMode
+		hidden bool
+	}{
+		{"readable", 0o700, false},
+		{"neither read nor search", 0, true},
+		{"search only", 0o111, true},
+		{"read only", 0o400, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, target := t.TempDir(), t.TempDir()
+			dir := filepath.Join("parent", "nested", lostFoundDir)
+			sourceDir, targetDir := filepath.Join(source, dir), filepath.Join(target, dir)
+			for _, d := range []string{sourceDir, targetDir} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			file := filepath.Join(sourceDir, "recovered")
+			backup := filepath.Join(targetDir, "backup")
+			for path, data := range map[string]string{file: "recovered bytes", backup: "existing backup", filepath.Join(source, "z-keep"): "sibling"} {
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.hidden {
+				requireUnreadableMirrorDir(t, sourceDir, file, tc.mode)
+			}
+			result := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", source, target)
+			if result.exitCode != 0 {
+				t.Fatalf("mirror failed: %s %s", result.stdout, result.stderr)
+			}
+			if data, err := os.ReadFile(filepath.Join(target, "z-keep")); err != nil || string(data) != "sibling" {
+				t.Fatalf("sibling after recovery directory: %q, %v", data, err)
+			}
+			copied, copyErr := os.ReadFile(filepath.Join(targetDir, "recovered"))
+			saved, backupErr := os.ReadFile(backup)
+			if tc.hidden {
+				if !os.IsNotExist(copyErr) || backupErr != nil || string(saved) != "existing backup" {
+					t.Fatalf("unreadable subtree: copied=%q (%v), backup=%q (%v)", copied, copyErr, saved, backupErr)
+				}
+			} else if copyErr != nil || string(copied) != "recovered bytes" || !os.IsNotExist(backupErr) {
+				t.Fatalf("readable subtree: copied=%q (%v), backup=%q (%v)", copied, copyErr, saved, backupErr)
+			}
+		})
+	}
+}
+
+func requireUnreadableMirrorDir(t *testing.T, dir, child string, mode os.FileMode) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX directory permissions")
+	}
+	if err := os.Chmod(dir, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	_, readErr := os.ReadDir(dir)
+	_, searchErr := os.Stat(child)
+	if readErr == nil && searchErr == nil {
+		t.Skip("test user can still enumerate and search this directory")
+	}
+	if !os.IsPermission(readErr) && !os.IsPermission(searchErr) {
+		t.Fatalf("failed to establish denied directory access: %v, %v", readErr, searchErr)
+	}
+}
+
+func TestMirrorRemoveIntoMissingLocalDirectory(t *testing.T) {
+	source, parent := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(source, "file"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(parent, "keep")
+	if err := os.WriteFile(sibling, []byte("out of scope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(parent, "new", "nested")
+	result := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", source, target)
+	if result.exitCode != 0 {
+		t.Fatalf("missing local destination: %s %s", result.stdout, result.stderr)
+	}
+	for path, want := range map[string]string{filepath.Join(target, "file"): "data", sibling: "out of scope"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s: %q, %v", path, got, err)
+		}
+	}
+}
+
+func TestMirrorReadableRecoveryRespectsOverwrite(t *testing.T) {
+	source, target := t.TempDir(), t.TempDir()
+	incoming := filepath.Join(source, "LOST+FOUND", "item")
+	existing := filepath.Join(target, lostFoundDir, "item")
+	for file, contents := range map[string]string{incoming: "incoming bytes", existing: "original"} {
+		if err := os.Mkdir(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upper := filepath.Join(target, "LOST+FOUND", "item")
+	_, statErr := os.Stat(upper)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		t.Fatal(statErr)
+	}
+	for _, overwrite := range []bool{false, true} {
+		args := []string{"--json", "mirror"}
+		if overwrite {
+			args = append(args, "--overwrite")
+		}
+		result := runCLI(t, "http://localhost", nil, append(args, source, target)...)
+		if result.exitCode != 0 {
+			t.Fatalf("overwrite=%t: %s %s", overwrite, result.stdout, result.stderr)
+		}
+		wantLower, wantUpper := "original", "incoming bytes"
+		if statErr == nil {
+			if overwrite {
+				wantLower = wantUpper
+			} else {
+				wantUpper = wantLower
+			}
+		}
+		for file, want := range map[string]string{upper: wantUpper, existing: wantLower} {
+			if got, err := os.ReadFile(file); err != nil || string(got) != want {
+				t.Fatalf("overwrite=%t %s: got %q, want %q (%v)", overwrite, file, got, want, err)
+			}
+		}
+	}
+}
+
+func TestMirrorFinderDirectoryAndFile(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin Finder metadata")
+	}
+	source, target := t.TempDir(), t.TempDir()
+	name := filepath.Join("mine.DS_Store", "rescued")
+	if err := os.Mkdir(filepath.Join(source, "mine.DS_Store"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for file, data := range map[string]string{filepath.Join(source, name): "recovered", filepath.Join(source, ".DS_Store"): "metadata"} {
+		if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := runCLI(t, "http://localhost", nil, "--json", "mirror", source, target)
+	if result.exitCode != 0 {
+		t.Fatalf("mirror: %s %s", result.stdout, result.stderr)
+	}
+	if got, err := os.ReadFile(filepath.Join(target, name)); err != nil || string(got) != "recovered" {
+		t.Fatalf("Finder-named directory content: %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(target, ".DS_Store")); !os.IsNotExist(err) {
+		t.Fatalf("Finder metadata file was copied: %v", err)
+	}
+}
+
+func TestMirrorRemoveProtectsIgnoredSubtree(t *testing.T) {
+	local := t.TempDir()
+	ignored := filepath.Join(local, "dir", "lost+found")
+	if err := os.MkdirAll(ignored, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	localCopy := filepath.Join(ignored, "recovered")
+	if err := os.WriteFile(localCopy, []byte("local copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requireUnreadableMirrorDir(t, ignored, localCopy, 0)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && strings.Trim(r.URL.Path, "/") == "backup" {
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Query().Has("list-type") {
+			_, _ = io.WriteString(w, `<ListBucketResult>
+				<Contents><Key>dir/lost+found/recovered</Key><Size>4</Size></Contents>
+			</ListBucketResult>`)
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}))
+	defer server.Close()
+	for _, paths := range [][2]string{{local, "b4/backup"}, {"b4/backup", local}} {
+		result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", paths[0], paths[1])
+		if result.exitCode != 0 {
+			t.Fatalf("mirror %v: stdout=%s stderr=%s", paths, result.stdout, result.stderr)
+		}
+	}
+	if err := os.Chmod(ignored, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(localCopy); err != nil || string(data) != "local copy" {
+		t.Fatalf("ignored local file changed: %q, %v", data, err)
+	}
+}
+
+func TestMirrorMissingSourceDoesNotRemove(t *testing.T) {
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "saved"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	source, err := fsNew(filepath.Join(t.TempDir(), "gone") + string(filepath.Separator))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := fsNew(target + string(filepath.Separator))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failed bool
+	for diff := range objectDifference(t.Context(), source, dest, mirrorOptions{includeEmptyDirs: true, isRemove: true}) {
+		if diff.Error == nil {
+			t.Fatalf("incomplete source listing produced a difference: %+v", diff)
+		}
+		failed = true
+	}
+	if !failed {
+		t.Fatal("missing source was reported as empty")
+	}
+}
+
+func TestMirrorSkippedEntriesOnVolume(t *testing.T) {
+	dir := t.TempDir()
+	local := *newClientURL(dir)
+	recovery := filepath.Join(dir, lostFoundDir)
+	if err := os.Mkdir(recovery, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(recovery, "item")
+	if err := os.WriteFile(sentinel, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ordinary-file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, statErr := os.Stat(filepath.Join(dir, "LOST+FOUND"))
+	shared := statErr == nil
+	var scan mirrorScan
+	for _, key := range []string{"lost+found/item", "LOST+FOUND/item", "ordinary-file/LOST+FOUND/item", "absent/lost+found/item"} {
+		if got, err := scan.hides(local, key); got || err != nil {
+			t.Fatalf("visible or absent %q: hidden=%t err=%v", key, got, err)
+		}
+	}
+	requireUnreadableMirrorDir(t, recovery, sentinel, 0)
+	client, err := fsNew(dir + string(filepath.Separator))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for entry := range client.List(t.Context(), ListOptions{Recursive: true, IncludeEmptyDirs: true, mirrorScan: &scan}) {
+		if entry.Err != nil {
+			t.Fatal(entry.Err)
+		}
+	}
+	// The scan that missed the subtree must protect it until its diff ends.
+	if hidden, err := new(mirrorScan).hides(local, "LOST+FOUND/item"); err != nil || hidden != shared {
+		t.Fatalf("case variant on this volume: hidden=%t err=%v", hidden, err)
+	}
+	if err := os.Chmod(recovery, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if hidden, err := scan.hides(local, "lost+found/item"); err != nil || !hidden {
+		t.Fatalf("forgot an incomplete listing: hidden=%t err=%v", hidden, err)
+	}
+	if hidden, err := scan.hides(local, "LOST+FOUND/item"); err != nil || hidden != shared {
+		t.Fatalf("forgot volume identity after chmod: hidden=%t err=%v", hidden, err)
+	}
+	if hidden, err := new(mirrorScan).hides(local, "lost+found/item"); err != nil || hidden {
+		t.Fatalf("readable again in next scan: hidden=%t err=%v", hidden, err)
+	}
+}
+
+func TestMirrorOrphanBucketVersionListing(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		configXML   string
+		folder      bool
+		shared      bool
+		denyListing bool
+		denyConfig  bool
+		wantRemove  bool
+	}{
+		{name: "enabled", configXML: "<Status>Enabled</Status>", wantRemove: true},
+		{name: "suspended", configXML: "<Status>Suspended</Status>"},
+		{name: "never versioned", wantRemove: true},
+		{name: "suspended prefix", configXML: "<Status>Enabled</Status><ExcludedPrefixes><Prefix>*/lost+found/</Prefix></ExcludedPrefixes>"},
+		{name: "enabled sibling", configXML: "<Status>Enabled</Status><ExcludedPrefixes><Prefix>*/lost/</Prefix></ExcludedPrefixes>", wantRemove: true},
+		{name: "enabled folder", configXML: "<Status>Enabled</Status>", folder: true},
+		{name: "excluded folder", configXML: "<Status>Enabled</Status><ExcludeFolders>true</ExcludeFolders>", folder: true},
+		{name: "unknown status", configXML: "<Status>Unknown</Status>"},
+		{name: "unreadable config", denyConfig: true},
+		{name: "listing error", denyListing: true},
+		{name: "ordinary removal without versioning permission", shared: true, denyConfig: true, wantRemove: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "archive/lost+found/ordinary"
+			if tc.folder {
+				key += "/"
+			}
+			var versionLists atomic.Int32
+			var removed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/":
+					_, _ = io.WriteString(w, "<ListAllMyBucketsResult><Buckets><Bucket><Name>backup</Name></Bucket></Buckets></ListAllMyBucketsResult>")
+				case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
+					versionLists.Add(1)
+					if tc.denyListing && r.URL.Query().Get("key-marker") == "" {
+						_, _ = io.WriteString(w, "<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>mid</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker><Version><Key>early</Key><VersionId>v1</VersionId></Version></ListVersionsResult>")
+						return
+					}
+					if tc.denyListing {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>version listing denied</Message></Error>")
+						return
+					}
+					if tc.configXML == "" && tc.wantRemove {
+						_, _ = io.WriteString(w, "<ListVersionsResult><Version><Key>keep.txt</Key><VersionId>null</VersionId></Version>"+
+							"<Version><Key>"+key+"</Key><VersionId>null</VersionId></Version></ListVersionsResult>")
+						return
+					}
+					_, _ = io.WriteString(w, `<ListVersionsResult>
+						<Version><Key>archive/lost+found/keep.txt</Key><VersionId>previous</VersionId></Version>
+						<Version><Key>dir.bak/</Key><Size>27</Size><VersionId>old-marker-bytes</VersionId></Version>
+						<DeleteMarker><Key>dir.bak/</Key><VersionId>remove-marker</VersionId></DeleteMarker>
+						<Version><Key>`+key+`</Key><VersionId>current</VersionId><IsLatest>true</IsLatest></Version>
+						<Version><Key>`+key+`</Key><VersionId>null</VersionId></Version>
+						<DeleteMarker><Key>keep.txt</Key><VersionId>marker</VersionId><IsLatest>true</IsLatest></DeleteMarker>
+					</ListVersionsResult>`)
+				case r.Method == http.MethodGet && r.URL.Path == "/backup/" && r.URL.Query().Has("versioning"):
+					if tc.denyConfig {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>versioning denied</Message></Error>")
+						return
+					}
+					_, _ = io.WriteString(w, "<VersioningConfiguration>"+tc.configXML+"</VersioningConfiguration>")
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					var request struct {
+						Objects []struct {
+							Key       string
+							VersionID string `xml:"VersionId"`
+						} `xml:"Object"`
+					}
+					if err := xml.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Objects) != 1 ||
+						request.Objects[0].Key != key || request.Objects[0].VersionID != "" {
+						t.Errorf("unexpected version deletion: %+v, %v", request.Objects, err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					removed.Store(true)
+					_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>`+key+`</Key></Deleted></DeleteResult>`)
+				case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+					_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>"+key+"</Key><Size>3</Size></Contents></ListBucketResult>")
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			source := t.TempDir()
+			if tc.shared {
+				if err := os.Mkdir(filepath.Join(source, "backup"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--exclude", "*/keep.txt", "--exclude", "*.bak", source, "b4")
+			wantLists := int32(1)
+			switch {
+			case tc.denyListing:
+				wantLists = 2 // error on the second page
+			case tc.shared:
+				wantLists = 0 // only orphan buckets need a version inventory
+			}
+			if (result.exitCode == 0) != tc.wantRemove || versionLists.Load() != wantLists || removed.Load() != tc.wantRemove {
+				t.Fatalf("version listing: exit=%d requests=%d removed=%t stdout=%s", result.exitCode, versionLists.Load(), removed.Load(), result.stdout)
+			}
+		})
+	}
+}
+
+// Use the production watch loop and initial scan, injecting notifications at
+// the same channel used by the S3 subscription.
+func startMirrorWatchTestJob(t *testing.T, endpoint, source, target string, opts mirrorOptions) (*mirrorJob, <-chan struct{}) {
+	t.Helper()
+	old := loadMcConfig
+	loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
+	t.Cleanup(func() { loadMcConfig = old })
+	t.Setenv("MC_REGION", "us-east-1")
+	t.Setenv("MC_HOST_b4", "http://access:secret@"+strings.TrimPrefix(endpoint, "http://"))
+	opts.isWatch, opts.isRemove, opts.includeEmptyDirs = true, true, true
+	opts.isSummary, opts.maxWorkers = true, 2
+	job := newMirrorJob(source, target, opts)
+	src, err := newClient(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := newClient(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.sourceRoot, job.targetRoot = src.GetURL(), dst.GetURL()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); job.mirror(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return job, done
+}
+
+func TestMirrorWatchProtectsExcludedAlias(t *testing.T) {
+	dst := t.TempDir()
+	for _, name := range []string{"report", "keep"} {
+		if err := os.WriteFile(filepath.Join(dst, name), []byte("backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dst, "REPORT")); os.IsNotExist(err) {
+		t.Skip("volume distinguishes case")
+	}
+	initial := mirrorObjectServer(t, []string{"report", "keep"})
+	var removed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Path == "/bucket/REPORT" {
+			if removed.Load() {
+				w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+				w.WriteHeader(http.StatusNotFound)
+			} else {
+				w.Header().Set("Last-Modified", time.Unix(3, 0).UTC().Format(http.TimeFormat))
+			}
+			return
+		}
+		initial.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	job, done := startMirrorWatchTestJob(t, server.URL, "b4/bucket/", dst, mirrorOptions{isOverwrite: true, excludeOptions: []string{"REPORT"}})
+	select {
+	case <-job.watchReady:
+	case <-done:
+		t.Fatal("initial download failed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial download did not finish")
+	}
+	// A new excluded key arrives after the initial download. Both a write
+	// and a delete of its selected alias must preserve the local backup.
+	file := filepath.Join(dst, "report")
+	if err := os.WriteFile(file, []byte("backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evt := func(kind notification.EventType, name string) EventInfo {
+		return EventInfo{Type: kind, Path: server.URL + "/bucket/" + name, Size: int64(len("remote-" + name))}
+	}
+	if err := os.Remove(filepath.Join(dst, "keep")); err != nil {
+		t.Fatal(err)
+	}
+	job.watchMirrorEvents(t.Context(), []EventInfo{
+		evt(notification.ObjectCreatedPut, "REPORT"), evt(notification.ObjectRemovedDelete, "REPORT"), evt(notification.ObjectCreatedPut, "report"),
+		evt(notification.ObjectRemovedDelete, "report"), evt(notification.ObjectCreatedPut, "keep"),
+	})
+	job.parallel.barrierSync.Lock()
+	for name, want := range map[string]string{"report": "backup", "keep": "remote-keep"} {
+		if b, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(b) != want {
+			t.Errorf("%s = %q, %v", name, b, err)
+		}
+	}
+	job.parallel.barrierSync.Unlock()
+	// A current deletion of the excluded spelling releases the backup.
+	removed.Store(true)
+	job.watchMirrorEvents(t.Context(), []EventInfo{evt(notification.ObjectRemovedDelete, "REPORT"), evt(notification.ObjectCreatedPut, "report")})
+	job.parallel.barrierSync.Lock()
+	defer job.parallel.barrierSync.Unlock()
+	if b, err := os.ReadFile(file); err != nil || string(b) != "remote-report" {
+		t.Errorf("after exclusion was retired: %q, %v", b, err)
+	}
+}
+
+func TestMirrorWatchExcludedVersionState(t *testing.T) {
+	old := loadMcConfig
+	loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
+	t.Cleanup(func() { loadMcConfig = old })
+	t.Setenv("MC_REGION", "us-east-1")
+	const key, reduced = "REPORT", "REDUCED_REDUNDANCY"
+	byName := mirrorOptions{excludeOptions: []string{key}}
+	byClass := mirrorOptions{excludeStorageClasses: []string{reduced}}
+	for _, tc := range []struct {
+		name          string
+		opts          mirrorOptions
+		event         notification.EventType
+		tracked       bool
+		eventClass    string
+		currentClass  string
+		headError     string
+		wantProtected bool
+		wantCopy      bool
+	}{
+		{name: "removing current marker restores excluded spelling", opts: byName, event: notification.ObjectRemovedDelete, wantProtected: true},
+		{name: "late create after marker", opts: byName, event: notification.ObjectCreatedPut, headError: "DeleteMarker"},
+		{name: "current marker releases spelling", opts: byName, event: notification.ObjectRemovedDeleteMarkerCreated, tracked: true, headError: "DeleteMarker"},
+		{name: "historical delete leaves excluded class visible", opts: byClass, event: notification.ObjectRemovedDelete, tracked: true, currentClass: reduced, wantProtected: true},
+		{name: "historical delete leaves age exclusion in place", opts: mirrorOptions{newerThan: "1d"}, event: notification.ObjectRemovedDelete, tracked: true, wantProtected: true},
+		{name: "marker expiry reveals default STANDARD", opts: mirrorOptions{excludeStorageClasses: []string{"STANDARD"}}, event: notification.ILMDelMarkerExpirationDelete, wantProtected: true},
+		{name: "create without event class", opts: byClass, event: notification.ObjectCreatedPut, currentClass: reduced, wantProtected: true},
+		{name: "create now selected", opts: byClass, event: notification.ObjectCreatedPut, tracked: true, eventClass: reduced, wantCopy: true},
+		{name: "version delete reveals selected class", opts: byClass, event: notification.ObjectRemovedDelete, tracked: true},
+		{name: "last version removed", opts: byClass, event: notification.ObjectRemovedDelete, tracked: true, headError: "NoSuchKey"},
+		{name: "create HEAD denied", opts: byClass, event: notification.ObjectCreatedPut, tracked: true, headError: "AccessDenied", wantProtected: true},
+		{name: "delete HEAD denied", opts: byClass, event: notification.ObjectRemovedDelete, tracked: true, headError: "AccessDenied", wantProtected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead || r.URL.Path != "/bucket/"+key || r.URL.Query().Has("versionId") {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				switch tc.headError {
+				case "AccessDenied":
+					w.Header().Set("X-Minio-Error-Code", tc.headError)
+					w.WriteHeader(http.StatusForbidden)
+				case "NoSuchKey", "DeleteMarker":
+					w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+					if tc.headError == "DeleteMarker" {
+						w.Header().Set("X-Amz-Delete-Marker", "true")
+					}
+					w.WriteHeader(http.StatusNotFound)
+				default:
+					w.Header().Set("Last-Modified", time.Unix(3, 0).UTC().Format(http.TimeFormat))
+					if tc.currentClass != "" {
+						w.Header().Set("X-Amz-Storage-Class", tc.currentClass)
+					}
+				}
+			}))
+			defer server.Close()
+			t.Setenv("MC_HOST_b4", "http://access:secret@"+strings.TrimPrefix(server.URL, "http://"))
+			names := &mirrorExcludedNames{}
+			names.update(key, tc.tracked)
+			results := make(chan URLs, 2)
+			parallel := newParallelManager(results, 1)
+			status := NewQuietStatus(parallel)
+			defer status.(*QuietStatus).Stat()
+			opts := tc.opts
+			opts.isRemove, opts.isOverwrite, opts.isFake = true, true, true
+			job := &mirrorJob{
+				sourceURL: "b4/bucket/", targetURL: t.TempDir(), watchNames: &mirrorNames{watchExcluded: names}, opts: opts,
+				parallel: parallel, status: status, statusCh: results,
+			}
+			event := EventInfo{Type: tc.event, Path: server.URL + "/bucket/" + key}
+			if tc.eventClass != "" {
+				event.UserMetadata = map[string]string{"x-amz-storage-class": tc.eventClass}
+			}
+			parallel.startWorkers()
+			job.watchMirrorEvents(t.Context(), []EventInfo{event})
+			parallel.stopAndWait()
+			close(results)
+			if got := names.keys.Contains(key); got != tc.wantProtected {
+				t.Errorf("protected = %t, want %t", got, tc.wantProtected)
+			}
+			result, reported := <-results
+			switch {
+			case tc.headError == "AccessDenied":
+				if result.Error == nil || !errors.As(result.Error.ToGoError(), &PathInsufficientPermission{}) {
+					t.Errorf("expected HEAD permission error, got %v", result.Error)
+				}
+			case tc.wantCopy:
+				if result.SourceContent == nil || result.Error != nil {
+					t.Errorf("expected copy, got %+v", result)
+				}
+			case reported:
+				t.Errorf("unexpected mirror result: %+v", result)
+			}
+			if len(results) != 0 {
+				t.Error("queued an additional mirror action")
+			}
+		})
+	}
+}
+
+func TestMirrorWatchProtectsUnverifiedAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		event  notification.EventType
+		opts   mirrorOptions
+		status int
+	}{
+		{"first create denied", notification.ObjectCreatedPut, mirrorOptions{excludeOptions: []string{"REPORT"}}, http.StatusForbidden},
+		{"marker removal during outage", notification.ObjectRemovedDelete, mirrorOptions{excludeStorageClasses: []string{"REDUCED_REDUNDANCY"}}, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			initial := mirrorObjectServer(t, []string{"report", "keep"})
+			var gone atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead && r.URL.Path == "/bucket/REPORT" {
+					if gone.Load() {
+						w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+						w.WriteHeader(http.StatusNotFound)
+					} else {
+						w.WriteHeader(tc.status)
+					}
+					return
+				}
+				initial.Config.Handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			opts := tc.opts
+			opts.skipErrors = true
+			opts.isOverwrite = true
+			job, done := startMirrorWatchTestJob(t, server.URL, "b4/bucket/", dst, opts)
+			select {
+			case <-job.watchReady:
+			case <-done:
+				t.Fatal("initial download failed")
+			case <-time.After(5 * time.Second):
+				t.Fatal("initial download did not finish")
+			}
+			if job.watchNames.watchExcluded.keys.Contains("REPORT") {
+				t.Fatal("initial listing already tracked REPORT")
+			}
+			if err := os.WriteFile(filepath.Join(dst, "report"), []byte("backup"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dst, "keep")); err != nil {
+				t.Fatal(err)
+			}
+			wantReport := "backup"
+			if _, err := os.Stat(filepath.Join(dst, "REPORT")); os.IsNotExist(err) {
+				wantReport = "remote-report" // Distinct local files need no alias protection.
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			event := func(kind notification.EventType, key string) EventInfo {
+				return EventInfo{Type: kind, Path: server.URL + "/bucket/" + key, Size: int64(len("remote-" + key))}
+			}
+			check := func(protected bool, report string) {
+				t.Helper()
+				job.parallel.barrierSync.Lock()
+				defer job.parallel.barrierSync.Unlock()
+				if got := job.watchNames.watchExcluded.keys.Contains("REPORT"); got != protected {
+					t.Errorf("REPORT protected = %t, want %t", got, protected)
+				}
+				for key, want := range map[string]string{"report": report, "keep": "remote-keep"} {
+					if got, err := os.ReadFile(filepath.Join(dst, key)); err != nil || string(got) != want {
+						t.Errorf("%s = %q, %v; want %q", key, got, err, want)
+					}
+				}
+			}
+			job.watchMirrorEvents(t.Context(), []EventInfo{
+				event(tc.event, "REPORT"), event(notification.ObjectCreatedPut, "report"), event(notification.ObjectCreatedPut, "keep"),
+			})
+			check(true, wantReport)
+			gone.Store(true)
+			job.watchMirrorEvents(t.Context(), []EventInfo{
+				event(notification.ObjectRemovedDeleteMarkerCreated, "REPORT"), event(notification.ObjectCreatedPut, "report"),
+			})
+			check(false, "remote-report")
+		})
+	}
+}
+
+func TestMirrorWatchDuringListing(t *testing.T) {
+	for _, tc := range []struct {
+		fail, local, overwrite bool
+	}{{overwrite: true}, {fail: true}, {fail: true, local: true}, {local: true}, {local: true, overwrite: true}} {
+		t.Run(fmt.Sprintf("failed-page=%t/local-target=%t/overwrite=%t", tc.fail, tc.local, tc.overwrite), func(t *testing.T) {
+			fail := tc.fail
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			nextPage, resume, copied := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var pruned atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Query().Has("list-type"):
+					switch {
+					case strings.HasPrefix(r.URL.Path, "/target"):
+						io.WriteString(w, "<ListBucketResult><Contents><Key>fresh</Key><Size>3</Size></Contents><Contents><Key>old</Key><Size>1</Size></Contents></ListBucketResult>")
+					case r.URL.Query().Has("continuation-token"):
+						close(nextPage)
+						select {
+						case <-ctx.Done():
+						case <-resume:
+						}
+						if fail {
+							w.WriteHeader(http.StatusForbidden)
+							io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>page unavailable</Message></Error>")
+							return
+						}
+						io.WriteString(w, "<ListBucketResult/>")
+					default:
+						io.WriteString(w, "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken></ListBucketResult>")
+					}
+				case r.Method == http.MethodHead && r.URL.Path == "/source/old":
+					w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+					w.WriteHeader(http.StatusNotFound)
+				case r.Method == http.MethodHead:
+					w.Header().Set("Last-Modified", time.Unix(3, 0).UTC().Format(http.TimeFormat))
+					w.Header().Set("Content-Length", "8")
+				case tc.local && r.Method == http.MethodGet && r.URL.Path == "/source/fresh":
+					if !tc.overwrite {
+						t.Error("download without authorized overwrite")
+					}
+					http.ServeContent(w, r, "fresh", time.Unix(3, 0), strings.NewReader("new data"))
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					body, _ := io.ReadAll(r.Body)
+					if fail || !bytes.Contains(body, []byte("<Key>old</Key>")) || bytes.Contains(body, []byte("<Key>fresh</Key>")) {
+						t.Errorf("invalid initial removal: %s", body)
+					}
+					pruned.Store(true)
+					io.WriteString(w, "<DeleteResult><Deleted><Key>old</Key></Deleted></DeleteResult>")
+				case r.Method == http.MethodPut && r.URL.Path == "/target/fresh":
+					if !pruned.Load() || fail {
+						t.Error("watch copy preceded successful initial replay")
+					}
+					io.WriteString(w, "<CopyObjectResult><ETag>\"0123456789abcdef0123456789abcdef\"</ETag><LastModified>2026-12-01T00:00:00Z</LastModified></CopyObjectResult>")
+					close(copied)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			t.Cleanup(server.Close)
+			target := "b4/target/"
+			if tc.local {
+				target = t.TempDir()
+				if !tc.fail {
+					if err := os.WriteFile(filepath.Join(target, "fresh"), []byte("backup"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(target, "old"), []byte("saved"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			job, done := startMirrorWatchTestJob(t, server.URL, "b4/source/", target, mirrorOptions{isOverwrite: tc.overwrite, skipErrors: true})
+			select {
+			case <-nextPage:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			select {
+			case job.watcher.Events() <- []EventInfo{{Type: notification.ObjectCreatedPut, Path: server.URL + "/source/fresh", Size: 8}}:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			close(resume)
+			if fail {
+				select {
+				case <-done: // return to the outer watch loop for a new comparison
+				case <-ctx.Done():
+					t.Fatal("failed listing did not restart watch")
+				}
+				select {
+				case <-job.watchReady:
+					t.Error("watch accepted an incomplete inventory")
+				default:
+				}
+				if tc.local {
+					entries, err := os.ReadDir(target)
+					data, readErr := os.ReadFile(filepath.Join(target, "old"))
+					if err != nil || readErr != nil || len(entries) != 1 || string(data) != "saved" {
+						t.Fatalf("incomplete local mirror: entries=%v data=%q err=%v/%v", entries, data, err, readErr)
+					}
+				}
+				return
+			}
+			if tc.local {
+				// The watch loop accepts another batch after queueing fresh.
+				select {
+				case job.watcher.Events() <- nil:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				job.parallel.barrierSync.Lock()
+				defer job.parallel.barrierSync.Unlock()
+				want := "backup"
+				if tc.overwrite {
+					want = "new data"
+				}
+				if got, err := os.ReadFile(filepath.Join(target, "fresh")); err != nil || string(got) != want {
+					t.Errorf("fresh = %q, want %q: %v", got, want, err)
+				}
+				if _, err := os.Stat(filepath.Join(target, "old")); !os.IsNotExist(err) {
+					t.Errorf("orphan survived: %v", err)
+				}
+				return
+			}
+			select {
+			case <-copied:
+			case <-ctx.Done():
+				t.Fatal("queued source data was not delivered")
+			}
+		})
 	}
 }

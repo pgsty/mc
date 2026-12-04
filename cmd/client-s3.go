@@ -897,10 +897,14 @@ func (c *S3Client) Watch(ctx context.Context, options WatchOptions) (*WatchObjec
 					} else {
 						perr = probe.NewError(notificationInfo.Err)
 					}
-					wo.Errors() <- perr
-				} else {
-					wo.Events() <- c.notificationToEventsInfo(notificationInfo)
+					if !sendWatchUpdate(listenCtx, wo.DoneChan, wo.Errors(), perr) {
+						return
+					}
+				} else if !sendWatchUpdate(listenCtx, wo.DoneChan, wo.Events(), c.notificationToEventsInfo(notificationInfo)) {
+					return
 				}
+			case <-listenCtx.Done():
+				return
 			case <-wo.DoneChan:
 				return
 			}
@@ -2438,6 +2442,9 @@ func (c *S3Client) listRecursiveInRoutine(ctx context.Context, contentCh chan *C
 		}
 		sortBucketsNameWithSlash(buckets)
 		for _, bucket := range buckets {
+			if opts.skipMirrorBucket != nil && opts.skipMirrorBucket(bucket.Name) {
+				continue
+			}
 			if opts.ShowDir == DirFirst {
 				contentCh <- c.bucketInfo2ClientContent(bucket)
 			}
