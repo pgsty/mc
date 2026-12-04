@@ -173,9 +173,24 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				isOlder(source.Time, opts.olderThan) || isNewer(source.Time, opts.newerThan)
 		}
 		if opts.sourceNames != nil {
+			if diffMsg.Diff == differInSecond {
+				// The walker deliberately omitted this subtree. Do not open it
+				// again to resolve a target-only spelling.
+				hidden, err := opts.scan.hides(sourceRoot, tgtSuffix)
+				if err != nil {
+					URLsCh <- URLs{Error: probe.NewError(err)}
+				}
+				if hidden || err != nil {
+					continue
+				}
+			}
 			if diffMsg.secondContent != nil {
-				if err := opts.sourceNames.observeRemote(tgtSuffix); err != nil {
-					URLsCh <- URLs{Error: probe.NewError(err), ErrorCond: differInUnknown}
+				if err := opts.sourceNames.observeRemote(tgtSuffix, source == nil, opts.localBucketNames); err != nil {
+					cond := differInUnknown
+					if opts.sourceNames.conflict(tgtSuffix) != nil {
+						cond = differInLocalName
+					}
+					URLsCh <- URLs{Error: probe.NewError(err), ErrorCond: cond}
 					continue
 				}
 			}
@@ -199,6 +214,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				side := sourceName
 				if excluded {
 					side = excludedSourceName
+					opts.names.watchExcluded.update(mirrorKey(sourceRoot, srcSuffix), true)
 				}
 				opts.names.observe(mirrorKey(sourceRoot, srcSuffix), side, source.Type.IsDir())
 			}
@@ -229,7 +245,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		case differInSecond:
 			// Local removals and file-to-directory replacements consult the
 			// completed scan. An early observation depends on listing order.
-			if opts.names == nil {
+			if opts.names == nil && opts.sourceNames == nil {
 				hidden, lookupErr = opts.scan.hides(sourceRoot, tgtSuffix)
 			}
 		}

@@ -1033,3 +1033,50 @@ func TestMirrorPlanWithoutTemp(t *testing.T) {
 		}
 	}
 }
+
+func TestMirrorUploadLocalAliases(t *testing.T) {
+	for _, tc := range []struct {
+		local    string
+		keys     []string
+		conflict bool
+	}{
+		{"\u2126.txt", []string{"\u03a9.txt"}, false},
+		{"\u03a9.txt", []string{"\u2126.txt"}, false},
+		{"Report", []string{"report", "Report"}, true},
+		{"\u212a.txt", []string{"K.txt", "k.txt"}, true},
+	} {
+		t.Run(fmt.Sprintf("%+q", tc.local), func(t *testing.T) {
+			src := t.TempDir()
+			if err := os.WriteFile(filepath.Join(src, tc.local), []byte("different length"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range tc.keys {
+				if _, err := os.Stat(filepath.Join(src, key)); os.IsNotExist(err) {
+					t.Skip("source volume distinguishes the spellings")
+				}
+			}
+			listed := mirrorObjectServer(t, tc.keys)
+			if err := os.WriteFile(filepath.Join(src, "new"), []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var uploaded atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut && r.URL.Path == "/bucket/new" {
+					uploaded.Store(true)
+					w.Header().Set("ETag", "\"0123456789abcdef0123456789abcdef\"")
+					return
+				}
+				listed.Config.Handler.ServeHTTP(w, r) // rejects mutations of the existing keys
+			}))
+			defer server.Close()
+			args := []string{"--json", "mirror", "--remove"}
+			if tc.conflict {
+				args = append(args, "--overwrite") // even authorized writes must be unambiguous
+			}
+			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, src, "b4/bucket/")...)
+			if (r.exitCode != 0) != tc.conflict || !uploaded.Load() {
+				t.Fatalf("exit=%d independent upload=%t: %s", r.exitCode, uploaded.Load(), r.stdout)
+			}
+		})
+	}
+}

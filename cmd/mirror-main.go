@@ -738,6 +738,29 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 	return
 }
 
+// A notification or an older list page can describe a key that is visible
+// again. Check the current object, including its exact trailing slash.
+func (mj *mirrorJob) sourceObjectGone(ctx context.Context, alias string, url ClientURL) (bool, *probe.Error) {
+	client, err := newClientFromAlias(alias, url.String())
+	if err != nil {
+		return false, err
+	}
+	source, ok := client.(*S3Client)
+	if !ok {
+		return false, probe.NewError(fmt.Errorf("source alias %s is not S3", alias))
+	}
+	bucket, object := source.url2BucketAndObject()
+	sse := getSSE(alias+url.Path, mj.opts.encKeyDB[alias])
+	_, err = source.getObjectStat(ctx, bucket, object, minio.StatObjectOptions{ServerSideEncryption: sse})
+	if err == nil {
+		return false, nil
+	}
+	if errors.As(err.ToGoError(), &ObjectMissing{}) || errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
+		return true, nil
+	}
+	return false, err
+}
+
 func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) {
 	_, targetRootPath, _ := mustExpandAlias(mj.targetURL)
 	targetRoot := newClientURL(targetRootPath)
@@ -793,27 +816,45 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		if !strings.HasSuffix(mirrorKey(*sourceURL, sourceURLFull), "/") {
 			objectKey = strings.TrimPrefix(objectKey, "/")
 		}
-		if !bucketEvent && matchExcludeOptions(mj.opts.excludeOptions, objectKey, sourceURL.Type) {
-			continue
-		}
-		// Skip the bucket, if it matches the Exclude options provided
 		if mj.opts.excludesBucket(sourceSuffix) {
 			continue
 		}
-
-		sc, ok := event.UserMetadata["x-amz-storage-class"]
-		if ok {
-			var found bool
-			if slices.Contains(mj.opts.excludeStorageClasses, sc) {
-				found = true
+		deleteEvent := event.Type == notification.ObjectRemovedDelete ||
+			event.Type == notification.ObjectRemovedDeleteMarkerCreated ||
+			event.Type == notification.ILMDelMarkerExpirationDelete
+		created := strings.HasPrefix(string(event.Type), "s3:ObjectCreated:")
+		excluded := !bucketEvent && matchExcludeOptions(mj.opts.excludeOptions, objectKey, sourceURL.Type)
+		if sc, ok := event.UserMetadata["x-amz-storage-class"]; ok {
+			excluded = excluded || slices.Contains(mj.opts.excludeStorageClasses, sc)
+		}
+		if mj.watchNames != nil && mj.watchNames.watchExcluded != nil {
+			names := mj.watchNames.watchExcluded
+			tracked := names.keys.Contains(objectKey)
+			if deleteEvent && tracked {
+				// A historical version deletion does not retire the visible alias.
+				if sourceAlias != "" {
+					gone, err := mj.sourceObjectGone(ctx, sourceAlias, *sourceURL)
+					if err != nil {
+						mj.statusCh <- URLs{Error: err}
+					}
+					if !gone {
+						continue
+					}
+				}
+				excluded = true
 			}
-			if found {
-				continue
+			if (created || deleteEvent) && tracked != (created && excluded) {
+				mj.parallel.barrierSync.Lock()
+				names.update(objectKey, created && excluded)
+				mj.parallel.barrierSync.Unlock()
 			}
+		}
+		if excluded {
+			continue
 		}
 
 		targetPath := urlJoinPath(mj.targetURL, sourceSuffix)
-		if targetRoot.Type == objectStorage && len(watchNorm) != 0 {
+		if targetRoot.Type == objectStorage && mj.watchNames != nil {
 			remote := watchNorm.mappedKey(mj.sourceRoot.Path, objectKey, false)
 			if err := mj.watchNames.conflict(remote); err != nil {
 				mj.statusCh <- URLs{Error: probe.NewError(err), ErrorCond: differInLocalName}
@@ -841,14 +882,8 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		if hidden {
 			continue
 		}
-		deleteEvent := event.Type == notification.ObjectRemovedDelete ||
-			event.Type == notification.ObjectRemovedDeleteMarkerCreated ||
-			event.Type == notification.ILMDelMarkerExpirationDelete
 		if targetRoot.Type == fileSystem && len(watchNorm) > 0 &&
 			matchExcludeOptions(mj.opts.excludeOptions, watchNorm.mappedKey(targetRoot.Path, objectKey, true), fileSystem) {
-			continue
-		}
-		if (deleteEvent || event.Type == notification.BucketRemovedAll) && mj.watchNames.keepsTarget(objectKey) {
 			continue
 		}
 		guard := func() *probe.Error {
@@ -859,16 +894,25 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			if err := mj.watchNames.conflict(key); err != nil {
 				return probe.NewError(err)
 			}
-			if !deleteEvent && event.Type != notification.BucketRemovedAll {
-				if err := mj.watchNames.checkCopy(targetRoot.Path, key); err != nil {
+			if mj.watchNames != nil {
+				protected, err := mj.watchNames.watchExcluded.protects(targetRoot.Path, key)
+				if err != nil {
 					return probe.NewError(err)
+				}
+				if protected {
+					if deleteEvent || event.Type == notification.BucketRemovedAll {
+						return probe.NewError(fmt.Errorf("%s is protected by an excluded source name", targetURL.Path))
+					}
+					if err := checkExcludedMirrorCopy(targetRoot.Path, strings.TrimSuffix(key, "/")); err != nil {
+						return probe.NewError(err)
+					}
 				}
 			}
 			return probe.NewError(checkMirrorEventName(targetRoot.Path, key, mj.opts.localBucketNames, watchNorm))
 		}
 		tgtSSE := getSSE(targetPath, mj.opts.encKeyDB[targetAlias])
 
-		if strings.HasPrefix(string(event.Type), "s3:ObjectCreated:") {
+		if created {
 			sourceModTime, _ := time.Parse(time.RFC3339Nano, event.Time)
 			mirrorURL := URLs{
 				SourceAlias: sourceAlias,
@@ -928,22 +972,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 						return mirrorURL.WithError(err)
 					}
 					if sourceAlias != "" && !mj.opts.isFake {
-						client, err := newClientFromAlias(sourceAlias, sourceURL.String())
-						if err != nil {
-							return mirrorURL.WithError(err)
-						}
-						source, ok := client.(*S3Client)
-						if !ok {
-							return mirrorURL.WithError(probe.NewError(fmt.Errorf("source alias %s is not S3", sourceAlias)))
-						}
-						bucket, object := source.url2BucketAndObject()
-						sse := getSSE(sourceAlias+sourceURL.Path, mj.opts.encKeyDB[sourceAlias])
-						// A deletion event may concern an older version of a still-visible object.
-						_, err = source.getObjectStat(ctx, bucket, object, minio.StatObjectOptions{ServerSideEncryption: sse})
-						if err == nil {
-							return mirrorURL.WithError(nil)
-						}
-						if !errors.As(err.ToGoError(), &ObjectMissing{}) && !errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
+						if gone, err := mj.sourceObjectGone(ctx, sourceAlias, *sourceURL); !gone {
 							return mirrorURL.WithError(err)
 						}
 					}
@@ -1036,6 +1065,9 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 		return
 	}
 	err := opts.names.conflict(key)
+	if err == nil {
+		err = opts.sourceNames.conflict(key)
+	}
 	if err == nil && u.SourceContent != nil {
 		err = opts.names.checkCopy(mj.targetRoot.Path, key)
 	}
@@ -1097,6 +1129,10 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 			return result
 		}, u.SourceContent.Size)
 	} else if opts.isRemove {
+		// A key created after its source page was listed can still appear in
+		// the target listing. Keep its backup until the queued notification
+		// can deliver the new data, including when overwrites are disabled.
+		checkSource := opts.scan == nil && (opts.isWatch || opts.activeActive)
 		remove := func() URLs {
 			if ctx.Err() != nil {
 				return u.WithError(probe.NewError(ctx.Err()))
@@ -1115,6 +1151,18 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 					}
 				}
 			}
+			if checkSource && !opts.isFake {
+				alias, _, _ := mustExpandAlias(mj.sourceURL)
+				source := mj.sourceRoot
+				source.Path = strings.TrimSuffix(source.Path, "/") + "/" + key
+				gone, err := mj.sourceObjectGone(ctx, alias, source)
+				// In an alias-root inventory a target-only bucket can be
+				// retained by exclusions. It has no source bucket to HEAD.
+				absentBucket := mj.sourceRoot.Path == "/" && err != nil && errors.As(err.ToGoError(), &BucketDoesNotExist{})
+				if !gone && !absentBucket {
+					return u.WithError(err)
+				}
+			}
 			return mj.doRemove(ctx, u, EventInfo{})
 		}
 		if p.deferDeletes && u.TargetContent.URL.Type == fileSystem && u.TargetContent.Type.IsDir() {
@@ -1126,22 +1174,8 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 }
 
 // Fetch urls that need to be mirrored
-func (mj *mirrorJob) startMirror(ctx context.Context) {
+func (mj *mirrorJob) startMirror(ctx context.Context) bool {
 	opts := mj.opts
-	if mj.watchReady != nil {
-		defer func() {
-			// Subscription starts before listing. Let events use the completed
-			// spelling inventory and apply them after queued initial changes.
-			mj.parallel.barrierSync.Lock()
-			defer mj.parallel.barrierSync.Unlock()
-			names := opts.names
-			if opts.sourceNames != nil {
-				names = opts.sourceNames
-			}
-			mj.watchNames = &mirrorNames{blocked: names.blocked, keepTargets: names.keepTargets, remap: opts.normNames}
-			close(mj.watchReady)
-		}()
-	}
 
 	if mj.sourceRoot.Type == fileSystem || mj.targetRoot.Type == fileSystem {
 		opts.scan = &mirrorScan{}
@@ -1154,12 +1188,30 @@ func (mj *mirrorJob) startMirror(ctx context.Context) {
 				blocked: make(map[string]error), fileDirs: set.NewStringSet(), keepTargets: set.NewStringSet(),
 				discoverNorm: opts.normNames == nil, aligned: opts.normNames,
 			}
+			if mj.watchReady != nil {
+				opts.names.watchExcluded = &mirrorExcludedNames{}
+			}
 		} else if deferDeletes && mj.sourceRoot.Type == fileSystem {
 			opts.sourceNames = &mirrorNames{root: filepath.Clean(mj.sourceRoot.Path), discoverNorm: opts.normNames == nil, aligned: opts.normNames, blocked: make(map[string]error)}
 		}
 
-		if !mj.runMirrorPass(ctx, opts, deferDeletes) {
-			return
+		relist, complete := mj.runMirrorPass(ctx, opts, deferDeletes)
+		if !relist {
+			if complete && mj.watchReady != nil {
+				// A subscription starts before listing. Release its notifications
+				// only after all initial mutations and spelling checks have finished.
+				mj.parallel.barrierSync.Lock()
+				names := opts.names
+				if opts.sourceNames != nil {
+					names = opts.sourceNames
+				}
+				if names != nil {
+					mj.watchNames = &mirrorNames{blocked: names.blocked, watchExcluded: names.watchExcluded, remap: opts.normNames}
+				}
+				close(mj.watchReady)
+				mj.parallel.barrierSync.Unlock()
+			}
+			return complete
 		}
 		if opts.sourceNames != nil {
 			opts.normNames = opts.sourceNames.remap
@@ -1169,7 +1221,7 @@ func (mj *mirrorJob) startMirror(ctx context.Context) {
 	}
 }
 
-func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, deferDeletes bool) bool {
+func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, deferDeletes bool) (relist, complete bool) {
 	var copies, deletes mirrorQueue
 	defer copies.close()
 	defer deletes.close()
@@ -1227,12 +1279,12 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 			opts.names.collectNormalization(mirrorRelative(mj.sourceRoot, u.SourceContent.URL))
 		})
 		if planErr == nil && len(opts.names.remap) != 0 {
-			return true
+			return true, false
 		}
 	}
 	if !incomplete && planErr == nil && ctx.Err() == nil {
 		if opts.sourceNames != nil && len(opts.sourceNames.remap) != 0 {
-			return true
+			return true, false
 		}
 		if opts.names != nil && opts.isOverwrite && len(opts.names.fileDirs) > 0 {
 			opts.names.protectReplacements(mj.sourceRoot, opts.scan)
@@ -1267,8 +1319,9 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 		for _, err := range opts.scan.errs {
 			mj.statusCh <- URLs{Error: err}
 		}
+		incomplete = incomplete || len(opts.scan.errs) != 0
 	}
-	return false
+	return false, !incomplete && planErr == nil && ctx.Err() == nil
 }
 
 // when using a struct for copying, we could save a lot of passing of variables
@@ -1291,8 +1344,11 @@ func (mj *mirrorJob) mirror(ctx context.Context) bool {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		// startMirror locks and blocks itself.
-		mj.startMirror(ctx)
+		if !mj.startMirror(ctx) && mj.watchReady != nil {
+			// Even with --skip-errors, watch needs a complete baseline. The
+			// outer watch loop establishes a new subscription and retries.
+			cancel()
+		}
 	}()
 
 	// Close statusCh when both watch & mirror quits
@@ -1317,6 +1373,9 @@ func newMirrorJob(srcURL, dstURL string, opts mirrorOptions) *mirrorJob {
 		watcher:   NewWatcher(UTCNow()),
 	}
 
+	if opts.isRemove && (opts.isWatch || opts.activeActive) {
+		mj.watchReady = make(chan struct{})
+	}
 	mj.parallel = newParallelManager(mj.statusCh, opts.maxWorkers)
 
 	// we'll define the status to use here,
@@ -1483,9 +1542,6 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 
 	srcRoot, dstRoot := srcClt.GetURL(), dstClt.GetURL()
 	mj.sourceRoot, mj.targetRoot = srcRoot, dstRoot
-	if (dstRoot.Type == fileSystem || srcRoot.Type == fileSystem) && isRemove && (isWatch || isActiveActive) {
-		mj.watchReady = make(chan struct{})
-	}
 	createDstBuckets := dstRoot.Type == objectStorage && dstRoot.Path == string(dstRoot.Separator)
 	mirrorSrcBuckets := srcRoot.Type == objectStorage && srcRoot.Path == string(srcRoot.Separator)
 	mirrorBucketsToBuckets := mirrorSrcBuckets && createDstBuckets

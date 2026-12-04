@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1067,6 +1068,204 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--exclude", "*/keep.txt", "--exclude", "*.bak", t.TempDir(), "b4")
 			if (result.exitCode != 0) != tc.denied || versionLists.Load() == 0 || (tc.denied && versionLists.Load() < 2) || removed.Load() == tc.denied {
 				t.Fatalf("version listing: exit=%d requests=%d removed=%t stdout=%s", result.exitCode, versionLists.Load(), removed.Load(), result.stdout)
+			}
+		})
+	}
+}
+
+// Use the production watch loop and initial scan, injecting notifications at
+// the same channel used by the S3 subscription.
+func startMirrorWatchTestJob(t *testing.T, endpoint, source, target string, opts mirrorOptions) (*mirrorJob, <-chan struct{}) {
+	t.Helper()
+	old := loadMcConfig
+	loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
+	t.Cleanup(func() { loadMcConfig = old })
+	t.Setenv("MC_REGION", "us-east-1")
+	t.Setenv("MC_HOST_b4", "http://access:secret@"+strings.TrimPrefix(endpoint, "http://"))
+	opts.isWatch, opts.isRemove, opts.isOverwrite, opts.includeEmptyDirs = true, true, true, true
+	opts.isSummary, opts.maxWorkers = true, 2
+	job := newMirrorJob(source, target, opts)
+	src, err := newClient(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := newClient(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.sourceRoot, job.targetRoot = src.GetURL(), dst.GetURL()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); job.mirror(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return job, done
+}
+
+func TestMirrorWatchProtectsExcludedAlias(t *testing.T) {
+	dst := t.TempDir()
+	for _, name := range []string{"report", "keep"} {
+		if err := os.WriteFile(filepath.Join(dst, name), []byte("backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dst, "REPORT")); os.IsNotExist(err) {
+		t.Skip("volume distinguishes case")
+	}
+	initial := mirrorObjectServer(t, []string{"report", "keep"})
+	var removed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Path == "/bucket/REPORT" {
+			if removed.Load() {
+				w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+				w.WriteHeader(http.StatusNotFound)
+			} else {
+				w.Header().Set("Last-Modified", time.Unix(3, 0).UTC().Format(http.TimeFormat))
+			}
+			return
+		}
+		initial.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	job, done := startMirrorWatchTestJob(t, server.URL, "b4/bucket/", dst, mirrorOptions{excludeOptions: []string{"REPORT"}})
+	select {
+	case <-job.watchReady:
+	case <-done:
+		t.Fatal("initial download failed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial download did not finish")
+	}
+	// A new excluded key arrives after the initial download. Both a write
+	// and a delete of its selected alias must preserve the local backup.
+	file := filepath.Join(dst, "report")
+	if err := os.WriteFile(file, []byte("backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evt := func(kind notification.EventType, name string) EventInfo {
+		return EventInfo{Type: kind, Path: server.URL + "/bucket/" + name, Size: int64(len("remote-" + name))}
+	}
+	if err := os.Remove(filepath.Join(dst, "keep")); err != nil {
+		t.Fatal(err)
+	}
+	job.watchMirrorEvents(t.Context(), []EventInfo{
+		evt(notification.ObjectCreatedPut, "REPORT"), evt(notification.ObjectRemovedDelete, "REPORT"), evt(notification.ObjectCreatedPut, "report"),
+		evt(notification.ObjectRemovedDelete, "report"), evt(notification.ObjectCreatedPut, "keep"),
+	})
+	job.parallel.barrierSync.Lock()
+	job.parallel.barrierSync.Unlock()
+	for name, want := range map[string]string{"report": "backup", "keep": "remote-keep"} {
+		if b, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(b) != want {
+			t.Errorf("%s = %q, %v", name, b, err)
+		}
+	}
+	// A current deletion of the excluded spelling releases the backup.
+	removed.Store(true)
+	job.watchMirrorEvents(t.Context(), []EventInfo{evt(notification.ObjectRemovedDelete, "REPORT"), evt(notification.ObjectCreatedPut, "report")})
+	job.parallel.barrierSync.Lock()
+	defer job.parallel.barrierSync.Unlock()
+	if b, err := os.ReadFile(file); err != nil || string(b) != "remote-report" {
+		t.Errorf("after exclusion was retired: %q, %v", b, err)
+	}
+}
+
+func TestMirrorWatchDuringListing(t *testing.T) {
+	for _, tc := range []struct {
+		fail, local bool
+	}{{}, {fail: true}, {fail: true, local: true}} {
+		t.Run(fmt.Sprintf("failed-page=%t/local-target=%t", tc.fail, tc.local), func(t *testing.T) {
+			fail := tc.fail
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			nextPage, resume, copied := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var pruned atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Query().Has("list-type"):
+					switch {
+					case strings.HasPrefix(r.URL.Path, "/target"):
+						io.WriteString(w, "<ListBucketResult><Contents><Key>fresh</Key><Size>3</Size></Contents><Contents><Key>old</Key><Size>1</Size></Contents></ListBucketResult>")
+					case r.URL.Query().Has("continuation-token"):
+						close(nextPage)
+						select {
+						case <-ctx.Done():
+						case <-resume:
+						}
+						if fail {
+							w.WriteHeader(http.StatusForbidden)
+							io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>page unavailable</Message></Error>")
+							return
+						}
+						io.WriteString(w, "<ListBucketResult/>")
+					default:
+						io.WriteString(w, "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken></ListBucketResult>")
+					}
+				case r.Method == http.MethodHead && r.URL.Path == "/source/old":
+					w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+					w.WriteHeader(http.StatusNotFound)
+				case r.Method == http.MethodHead:
+					w.Header().Set("Last-Modified", time.Unix(3, 0).UTC().Format(http.TimeFormat))
+					w.Header().Set("Content-Length", "8")
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					body, _ := io.ReadAll(r.Body)
+					if fail || !bytes.Contains(body, []byte("<Key>old</Key>")) || bytes.Contains(body, []byte("<Key>fresh</Key>")) {
+						t.Errorf("invalid initial removal: %s", body)
+					}
+					pruned.Store(true)
+					io.WriteString(w, "<DeleteResult><Deleted><Key>old</Key></Deleted></DeleteResult>")
+				case r.Method == http.MethodPut && r.URL.Path == "/target/fresh":
+					if !pruned.Load() || fail {
+						t.Error("watch copy preceded successful initial replay")
+					}
+					io.WriteString(w, "<CopyObjectResult><ETag>\"0123456789abcdef0123456789abcdef\"</ETag><LastModified>2026-12-01T00:00:00Z</LastModified></CopyObjectResult>")
+					close(copied)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			t.Cleanup(server.Close)
+			target := "b4/target/"
+			if tc.local {
+				target = t.TempDir()
+				if err := os.WriteFile(filepath.Join(target, "old"), []byte("saved"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			job, done := startMirrorWatchTestJob(t, server.URL, "b4/source/", target, mirrorOptions{skipErrors: true})
+			select {
+			case <-nextPage:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			select {
+			case job.watcher.Events() <- []EventInfo{{Type: notification.ObjectCreatedPut, Path: server.URL + "/source/fresh", Size: 8}}:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			close(resume)
+			if fail {
+				select {
+				case <-done: // return to the outer watch loop for a new comparison
+				case <-ctx.Done():
+					t.Fatal("failed listing did not restart watch")
+				}
+				select {
+				case <-job.watchReady:
+					t.Error("watch accepted an incomplete inventory")
+				default:
+				}
+				if tc.local {
+					entries, err := os.ReadDir(target)
+					data, readErr := os.ReadFile(filepath.Join(target, "old"))
+					if err != nil || readErr != nil || len(entries) != 1 || string(data) != "saved" {
+						t.Fatalf("incomplete local mirror: entries=%v data=%q err=%v/%v", entries, data, err, readErr)
+					}
+				}
+				return
+			}
+			select {
+			case <-copied:
+			case <-ctx.Done():
+				t.Fatal("queued source data was not delivered")
 			}
 		})
 	}

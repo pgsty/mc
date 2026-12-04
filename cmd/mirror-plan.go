@@ -122,12 +122,13 @@ func (q *mirrorQueue) replay(ctx context.Context, visit func(URLs)) error {
 // sibling spellings only for directories on that traversal stack. Consult the
 // actual target volume only when two spellings could refer to the same entry.
 type mirrorNames struct {
-	root        string
-	dryRun      bool
-	dirs        []mirrorNameDir
-	blocked     map[string]error
-	fileDirs    set.StringSet
-	keepTargets set.StringSet
+	root          string
+	dryRun        bool
+	dirs          []mirrorNameDir
+	blocked       map[string]error
+	fileDirs      set.StringSet
+	keepTargets   set.StringSet
+	watchExcluded *mirrorExcludedNames
 	// Collect only normalization aliases that actually exist on the destination.
 	normRoots    set.StringSet
 	remap        mirrorNormNames
@@ -139,7 +140,7 @@ type mirrorNames struct {
 type mirrorNameDir struct {
 	path      string
 	names     map[string][]mirrorSpelling
-	localNorm map[string]string
+	localFold map[string][]string
 }
 
 type mirrorSpelling struct {
@@ -261,45 +262,47 @@ func (n *mirrorNames) collectNormalization(key string) {
 			n.dirs = append(n.dirs[:i], mirrorNameDir{path: parent})
 		}
 		if within {
-			n.noteNormalization(&n.dirs[i], name)
+			local, err := n.dirs[i].localAlias(name)
+			if err == nil && local != "" && norm.NFC.String(local) == norm.NFC.String(name) {
+				n.noteNormalization(parent, local, name)
+			}
 		}
 		parent = child
 	}
 }
 
-func (n *mirrorNames) noteNormalization(d *mirrorNameDir, name string) {
-	if d.localNorm == nil {
-		d.localNorm = make(map[string]string)
+// Consult the volume before treating two byte-distinct names as aliases.
+func (d *mirrorNameDir) localAlias(name string) (string, error) {
+	if d.localFold == nil {
 		entries, err := os.ReadDir(d.path)
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+			return "", nil
+		}
 		if err != nil {
-			return
-		} // the raw comparison will retain its conflict
+			return "", err
+		}
+		d.localFold = make(map[string][]string, len(entries))
 		for _, entry := range entries {
-			form := norm.NFC.String(entry.Name())
-			if _, exists := d.localNorm[form]; exists {
-				d.localNorm[form] = "" // distinct entries, including hard links
-			} else {
-				d.localNorm[form] = entry.Name()
-			}
+			fold := mirrorFoldName(entry.Name())
+			d.localFold[fold] = append(d.localFold[fold], entry.Name())
 		}
 	}
+	candidates := d.localFold[mirrorFoldName(name)]
+	if slices.Contains(candidates, name) {
+		return "", nil
+	}
+	for _, local := range candidates {
+		same, err := mirrorNamesAlias(d.path, name, local, true)
+		if same || err != nil {
+			return local, err
+		}
+	}
+	return "", nil
+}
+
+func (n *mirrorNames) noteNormalization(parent, local, name string) {
+	parent = norm.NFC.String(parent)
 	form := norm.NFC.String(name)
-	local := d.localNorm[form]
-	if local == "" || local == name {
-		return
-	}
-	parent := norm.NFC.String(d.path)
-	if n.remap[parent][form].source == name {
-		return
-	}
-	one, err := os.Lstat(filepath.Join(d.path, name))
-	if err != nil {
-		return
-	}
-	two, err := os.Lstat(filepath.Join(d.path, local))
-	if err != nil || !os.SameFile(one, two) {
-		return
-	}
 	if n.remap == nil {
 		n.remap = make(mirrorNormNames)
 	}
@@ -312,26 +315,42 @@ func (n *mirrorNames) noteNormalization(d *mirrorNameDir, name string) {
 // A local source may list an NFD name before ASCII siblings while S3 lists
 // the corresponding NFC key after them. Align only spellings which actually
 // address one local directory entry. S3 itself orders keys by their bytes.
-func (n *mirrorNames) observeRemote(key string) error {
+func (n *mirrorNames) observeRemote(key string, unmatched bool, buckets set.StringSet) error {
 	key = strings.TrimSuffix(key, "/")
-	if (norm.NFC.IsNormalString(key) && norm.NFD.IsNormalString(key)) || !validMirrorLocalKey(key) {
+	if !validMirrorLocalKey(key) {
 		return nil
 	}
 	parent := n.root
 	parts := strings.Split(key, "/")
 	for i, name := range parts {
+		form := norm.NFC.String(name)
+		choice := n.aligned[norm.NFC.String(parent)][form]
 		if i == len(n.dirs) || n.dirs[i].path != parent {
 			n.dirs = append(n.dirs[:i], mirrorNameDir{path: parent})
 		}
-		form := norm.NFC.String(name)
-		if !norm.NFD.IsNormalString(form) {
-			if n.discoverNorm {
-				n.noteNormalization(&n.dirs[i], name)
-			} else if choice := n.aligned[norm.NFC.String(parent)][form]; choice.source != "" && choice.source != name {
-				err := fmt.Errorf("target names %+q and %+q resolve to the same local source entry in %s", choice.source, name, parent)
-				n.blocked[strings.Join(append(slices.Clone(parts[:i]), choice.source), "/")] = err
+		other := choice.source
+		// Exact matches already use the right spelling. Top-level bucket
+		// names have been checked and aligned by bucket reconciliation.
+		if unmatched && other == "" && !(i == 0 && buckets.Contains(name)) {
+			local, err := n.dirs[i].localAlias(name)
+			if err != nil {
 				return err
 			}
+			if n.discoverNorm && local != "" && norm.NFC.String(local) == form {
+				n.noteNormalization(parent, local, name)
+			} else {
+				other = local
+			}
+		}
+		if other != "" && other != name {
+			err := fmt.Errorf("names %+q and %+q resolve to the same local source entry in %s", other, name, parent)
+			n.blocked[strings.Join(parts[:i+1], "/")] = err
+			local := strings.Join(append(slices.Clone(parts[:i]), other), "/")
+			n.blocked[local] = err
+			// The second listing may be presenting this local entry under a
+			// third, canonically equivalent spelling already present in S3.
+			n.blocked[n.aligned.mappedKey(n.root, local, false)] = err
+			return err
 		}
 		parent = filepath.Join(parent, name)
 	}
@@ -457,6 +476,64 @@ func (n *mirrorNames) keepsExcludedTarget(key string) bool {
 	return false
 }
 
+// Keep the spelling of each excluded source key while watching. Counts let
+// one child disappear without unprotecting a directory shared by its siblings.
+type mirrorExcludedNames struct {
+	keys     set.StringSet
+	prefixes map[string]map[string]int
+}
+
+func (e *mirrorExcludedNames) update(key string, present bool) {
+	if e == nil || e.keys.Contains(key) == present || !validMirrorLocalKey(strings.TrimSuffix(key, "/")) {
+		return
+	}
+	if e.keys == nil {
+		e.keys = set.NewStringSet()
+		e.prefixes = make(map[string]map[string]int)
+	}
+	if present {
+		e.keys.Add(key)
+	} else {
+		delete(e.keys, key)
+	}
+	for prefix := strings.TrimSuffix(key, "/"); prefix != ""; prefix = mirrorParent(prefix) {
+		fold := mirrorFoldName(prefix)
+		if present {
+			if e.prefixes[fold] == nil {
+				e.prefixes[fold] = make(map[string]int)
+			}
+			e.prefixes[fold][prefix]++
+		} else {
+			e.prefixes[fold][prefix]--
+			if e.prefixes[fold][prefix] == 0 {
+				delete(e.prefixes[fold], prefix)
+			}
+			if len(e.prefixes[fold]) == 0 {
+				delete(e.prefixes, fold)
+			}
+		}
+	}
+}
+
+func (e *mirrorExcludedNames) protects(root, key string) (bool, error) {
+	if e == nil || len(e.keys) == 0 {
+		return false, nil
+	}
+	for prefix := strings.TrimSuffix(key, "/"); prefix != ""; prefix = mirrorParent(prefix) {
+		parent := mirrorParent(prefix)
+		for other := range e.prefixes[mirrorFoldName(prefix)] {
+			if other == prefix || mirrorParent(other) != parent {
+				continue
+			}
+			alias, err := mirrorNamesAlias(filepath.Join(root, parent), filepath.Base(prefix), filepath.Base(other), true)
+			if alias || err != nil {
+				return alias, err
+			}
+		}
+	}
+	return false, nil
+}
+
 // A selected key may have the target's exact spelling while a differently
 // spelled, excluded source key also denotes that file on this volume.
 func (n *mirrorNames) checkCopy(root, key string) error {
@@ -464,6 +541,10 @@ func (n *mirrorNames) checkCopy(root, key string) error {
 	if !n.keepsExcludedTarget(key) {
 		return nil
 	}
+	return checkExcludedMirrorCopy(root, key)
+}
+
+func checkExcludedMirrorCopy(root, key string) error {
 	for key != "" {
 		name := filepath.Join(root, filepath.FromSlash(key))
 		info, err := os.Lstat(name)
