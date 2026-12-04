@@ -40,6 +40,19 @@
   that intend to remove contents must pass `--force`. Removing an entire S3
   alias also requires `--dangerous`.
 
+- `mirror --remove` finishes its object comparison before applying the queued
+  copies and deletions. A truncated object listing discards that comparison.
+  Large plans use temporary disk space. When mirroring an alias root, mcli
+  reconciles buckets first. A bucket retained by an exclusion keeps its
+  historical versions and delete markers. When purging a whole orphan bucket,
+  mcli can remove unlocked versions before returning an Object Lock error.
+- With `--remove`, if an excluded name and a selected name refer to the same
+  local backup, mcli preserves it and returns 1 on a conflicting overwrite or
+  file-to-directory replacement.
+  Repeated uploads from a normalization-insensitive filesystem reuse an
+  equivalent Unicode spelling already present in S3. Distinct S3 keys that
+  would map to one local source entry cause a conflict.
+
 ## RELEASE.2026-11-12T00-00-00Z — 2026-11-12
 
 Package version: `20261112000000.0.0`. Publication status and artifacts are

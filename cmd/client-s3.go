@@ -2438,6 +2438,9 @@ func (c *S3Client) listRecursiveInRoutine(ctx context.Context, contentCh chan *C
 		}
 		sortBucketsNameWithSlash(buckets)
 		for _, bucket := range buckets {
+			if opts.skipMirrorBucket != nil && opts.skipMirrorBucket(bucket.Name) {
+				continue
+			}
 			if opts.ShowDir == DirFirst {
 				contentCh <- c.bucketInfo2ClientContent(bucket)
 			}

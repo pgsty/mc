@@ -19,6 +19,8 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -41,10 +43,13 @@ const (
 	differInFirst                    // only in source (FIRST)
 	differInSecond                   // only in target (SECOND)
 	differInAASourceMTime            // differs in active-active source modtime
+	differInLocalName                // ambiguous local destination
 )
 
 func (d differType) String() string {
 	switch d {
+	case differInLocalName:
+		return "local path"
 	case differInNone:
 		return ""
 	case differInSize:
@@ -167,61 +172,67 @@ func bucketObjectDifference(ctx context.Context, sourceClnt, targetClnt Client) 
 }
 
 func objectDifference(ctx context.Context, sourceClnt, targetClnt Client, opts mirrorOptions) (diffCh chan diffMessage) {
-	listOpts := ListOptions{Recursive: true, WithMetadata: opts.isMetadata, IncludeEmptyDirs: opts.includeEmptyDirs}
+	ctx, cancel := context.WithCancel(ctx)
+	listOpts := ListOptions{Recursive: true, WithMetadata: opts.isMetadata, IncludeEmptyDirs: opts.includeEmptyDirs, mirrorScan: opts.scan, skipMirrorErrors: opts.skipErrors && opts.scan != nil}
+	if len(opts.failedBuckets) > 0 || len(opts.excludeBuckets) > 0 {
+		listOpts.skipMirrorBucket = opts.excludesBucket
+	}
 	sourceURL := sourceClnt.GetURL().String()
+	if opts.sourceNames != nil {
+		listOpts.mirrorNormNames = opts.sourceNames.aligned
+	}
 	sourceCh := sourceClnt.List(ctx, listOpts)
 
 	targetURL := targetClnt.GetURL().String()
+	// An ordinary local destination may be created by the first copy. Root
+	// bucket reconciliation with --remove requires an existing destination.
+	listOpts.allowMissingRoot = !opts.isRemove || opts.localBucketNames == nil
+	listOpts.localBucketNames = opts.localBucketNames
+	listOpts.mirrorNormNames = opts.normNames
+	listOpts.listMirrorParents = opts.includeEmptyDirs && opts.isRemove
 	targetCh := targetClnt.List(ctx, listOpts)
 
-	return difference(sourceURL, sourceCh, targetURL, targetCh, opts, false)
+	return difference(sourceURL, sourceCh, targetURL, targetCh, opts, opts.names != nil || opts.sourceNames != nil, cancel)
 }
 
 func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts mirrorOptions) (diffCh chan diffMessage) {
-	sourceURL := sourceClnt.GetURL().String()
-	sourceCh := make(chan *ClientContent)
-
-	go func() {
-		defer close(sourceCh)
-		buckets, err := sourceClnt.ListBuckets(ctx)
-		if err != nil {
-			select {
-			case <-ctx.Done():
-			case sourceCh <- &ClientContent{Err: err}:
-			}
-			return
-		}
-		for _, b := range buckets {
-			select {
-			case <-ctx.Done():
+	ctx, cancel := context.WithCancel(ctx)
+	list := func(client Client, allowMissing bool) <-chan *ClientContent {
+		ch := make(chan *ClientContent)
+		go func() {
+			defer close(ch)
+			buckets, err := client.ListBuckets(ctx)
+			if err != nil {
+				if allowMissing && errors.As(err.ToGoError(), &PathNotFound{}) {
+					return // A new local mirror destination has no bucket directories yet.
+				}
+				select {
+				case <-ctx.Done():
+				case ch <- &ClientContent{Err: err}:
+				}
 				return
-			case sourceCh <- b:
 			}
-		}
-	}()
-
-	targetURL := targetClnt.GetURL().String()
-	targetCh := make(chan *ClientContent)
-	go func() {
-		defer close(targetCh)
-		buckets, err := targetClnt.ListBuckets(ctx)
-		if err != nil {
-			select {
-			case <-ctx.Done():
-			case targetCh <- &ClientContent{Err: err}:
+			// The bucket diff compares bare names. A recursive filesystem listing
+			// sorts directory keys with a trailing slash (e.g. a.b/ before a/).
+			slices.SortFunc(buckets, func(a, b *ClientContent) int {
+				return strings.Compare(a.URL.Path, b.URL.Path)
+			})
+			for _, b := range buckets {
+				select {
+				case <-ctx.Done():
+					return
+				case ch <- b:
+				}
 			}
-			return
-		}
-		for _, b := range buckets {
-			select {
-			case <-ctx.Done():
-				return
-			case targetCh <- b:
-			}
-		}
-	}()
-
-	return difference(sourceURL, sourceCh, targetURL, targetCh, opts, false)
+		}()
+		return ch
+	}
+	opts.includeEmptyDirs = false // Bucket names form a flat namespace.
+	sourceURL, targetURL := sourceClnt.GetURL(), targetClnt.GetURL()
+	sourceCh := list(sourceClnt, false)
+	targetCh := list(targetClnt, targetURL.Type == fileSystem && !opts.isRemove)
+	// The object scan also needs the names of buckets already present on both sides.
+	return difference(sourceURL.String(), sourceCh, targetURL.String(), targetCh, opts, opts.localBucketNames != nil, cancel)
 }
 
 func differenceInternal(sourceURL string,
@@ -242,6 +253,14 @@ func differenceInternal(sourceURL string,
 		srcEOF = !srcOk
 		tgtEOF = !tgtOk
 
+		if !srcEOF && srcCtnt.Err != nil {
+			return srcCtnt.Err.Trace(sourceURL, targetURL)
+		}
+
+		if !tgtEOF && tgtCtnt.Err != nil {
+			return tgtCtnt.Err.Trace(sourceURL, targetURL)
+		}
+
 		// No objects from source AND target: Finish
 		if opts.sourceListingOnly {
 			if srcEOF {
@@ -251,14 +270,6 @@ func differenceInternal(sourceURL string,
 			if srcEOF && tgtEOF {
 				break
 			}
-		}
-
-		if !srcEOF && srcCtnt.Err != nil {
-			return srcCtnt.Err.Trace(sourceURL, targetURL)
-		}
-
-		if !tgtEOF && tgtCtnt.Err != nil {
-			return tgtCtnt.Err.Trace(sourceURL, targetURL)
 		}
 
 		// If source doesn't have objects anymore, comparison becomes obvious
@@ -302,12 +313,12 @@ func differenceInternal(sourceURL string,
 			continue
 		}
 
-		// Normalize to avoid situations where multiple byte representations are possible.
-		// e.g. 'ä' can be represented as precomposed U+00E4 (UTF-8 0xc3a4) or decomposed
-		// U+0061 U+0308 (UTF-8 0x61cc88).
-		normalizedCurrent := norm.NFC.String(current)
-		normalizedExpected := norm.NFC.String(expected)
-
+		normalizedCurrent, normalizedExpected := current, expected
+		// A removal pass merges byte-ordered listings. Rewriting a comparison
+		// key here can move it past other entries in its own input stream.
+		if !opts.isRemove {
+			normalizedCurrent, normalizedExpected = norm.NFC.String(current), norm.NFC.String(expected)
+		}
 		if normalizedExpected > normalizedCurrent {
 			diffCh <- diffMessage{
 				FirstURL:     srcCtnt.URL.String(),
@@ -330,9 +341,7 @@ func differenceInternal(sourceURL string,
 					firstContent:  srcCtnt,
 					secondContent: tgtCtnt,
 				}
-				continue
-			}
-			if srcSize != tgtSize {
+			} else if srcSize != tgtSize {
 				// Regular files differing in size.
 				diffCh <- diffMessage{
 					FirstURL:      srcCtnt.URL.String(),
@@ -361,10 +370,7 @@ func differenceInternal(sourceURL string,
 					firstContent:  srcCtnt,
 					secondContent: tgtCtnt,
 				}
-			}
-
-			// No differ
-			if returnSimilar {
+			} else if returnSimilar {
 				diffCh <- diffMessage{
 					FirstURL:      srcCtnt.URL.String(),
 					SecondURL:     tgtCtnt.URL.String(),
@@ -382,6 +388,11 @@ func differenceInternal(sourceURL string,
 		// or race the copy. S3 directory markers are independent objects.
 		if opts.includeEmptyDirs && tgtCtnt.URL.Type == fileSystem && tgtCtnt.Type.IsDir() &&
 			strings.HasPrefix(normalizedCurrent, normalizedExpected) {
+			if opts.names != nil {
+				// The directory stays in place even if this particular source
+				// child is excluded. Its actual spelling still occupies the path.
+				diffCh <- diffMessage{SecondURL: tgtCtnt.URL.String(), secondContent: tgtCtnt, Diff: differInNone}
+			}
 			tgtCtnt, tgtOk = <-tgtCh
 			continue
 		}
@@ -400,7 +411,7 @@ func differenceInternal(sourceURL string,
 
 // objectDifference function finds the difference between all objects
 // recursively in sorted order from source and target.
-func difference(sourceURL string, sourceCh <-chan *ClientContent, targetURL string, targetCh <-chan *ClientContent, opts mirrorOptions, returnSimilar bool) (diffCh chan diffMessage) {
+func difference(sourceURL string, sourceCh <-chan *ClientContent, targetURL string, targetCh <-chan *ClientContent, opts mirrorOptions, returnSimilar bool, cancel context.CancelFunc) (diffCh chan diffMessage) {
 	diffCh = make(chan diffMessage, 10000)
 
 	go func() {
@@ -409,6 +420,11 @@ func difference(sourceURL string, sourceCh <-chan *ClientContent, targetURL stri
 		err := differenceInternal(sourceURL, sourceCh, targetURL, targetCh, opts, returnSimilar, diffCh)
 		if err != nil {
 			diffCh <- diffMessage{Error: err}
+		}
+		cancel()
+		for range sourceCh {
+		}
+		for range targetCh {
 		}
 	}()
 

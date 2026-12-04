@@ -27,7 +27,9 @@ import (
 	"time"
 
 	"github.com/minio/cli"
+	"github.com/minio/mc/pkg/probe"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/pgsty/silo-pkg/v3/wildcard"
 )
 
@@ -93,35 +95,24 @@ func checkMirrorSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[st
 }
 
 func matchExcludeOptions(excludeOptions []string, srcSuffix string, typ ClientURLType) bool {
-	// if type is file system, remove leading slash
 	if typ == fileSystem {
-		if strings.HasPrefix(srcSuffix, "/") {
-			srcSuffix = srcSuffix[1:]
-		} else if runtime.GOOS == "windows" && strings.HasPrefix(srcSuffix, `\`) {
-			srcSuffix = srcSuffix[1:]
-		}
+		srcSuffix = strings.TrimPrefix(filepath.ToSlash(srcSuffix), "/")
 	}
+	name := strings.TrimSuffix(srcSuffix, "/")
 	for _, pattern := range excludeOptions {
-		if wildcard.Match(pattern, srcSuffix) {
+		if wildcard.Match(pattern, srcSuffix) || (name != srcSuffix && wildcard.Match(pattern, name)) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchExcludeBucketOptions(excludeBuckets []string, srcSuffix string) bool {
-	if strings.HasPrefix(srcSuffix, "/") {
-		srcSuffix = srcSuffix[1:]
-	} else if runtime.GOOS == "windows" && strings.HasPrefix(srcSuffix, `\`) {
-		srcSuffix = srcSuffix[1:]
+func (opts mirrorOptions) excludesBucket(srcSuffix string) bool {
+	bucketName, _, _ := strings.Cut(strings.TrimPrefix(filepath.ToSlash(srcSuffix), "/"), "/")
+	if opts.failedBuckets.Contains(bucketName) {
+		return true
 	}
-	var bucketName string
-	if runtime.GOOS == "windows" {
-		bucketName = strings.Split(srcSuffix, `\`)[0]
-	} else {
-		bucketName = strings.Split(srcSuffix, "/")[0]
-	}
-	for _, pattern := range excludeBuckets {
+	for _, pattern := range opts.excludeBuckets {
 		if wildcard.Match(pattern, bucketName) {
 			return true
 		}
@@ -158,8 +149,11 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 	}
 
 	// Use the same canonical roots as the listing when trimming relative keys.
-	sourceURL = sourceClnt.GetURL().String()
-	targetURL = targetClnt.GetURL().String()
+	sourceRoot, targetRoot := sourceClnt.GetURL(), targetClnt.GetURL()
+	sourceURL, targetURL = sourceRoot.String(), targetRoot.String()
+	if opts.scan == nil && (sourceRoot.Type == fileSystem || targetRoot.Type == fileSystem) {
+		opts.scan = &mirrorScan{}
+	}
 
 	// List both source and target, compare and return values through channel.
 	for diffMsg := range objectDifference(ctx, sourceClnt, targetClnt, opts) {
@@ -170,35 +164,81 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		}
 
 		srcSuffix := strings.TrimPrefix(diffMsg.FirstURL, sourceURL)
-		// Skip the source object if it matches the Exclude options provided
-		if matchExcludeOptions(opts.excludeOptions, srcSuffix, newClientURL(sourceURL).Type) {
-			continue
-		}
-
-		// Skip the source bucket if it matches the Exclude options provided
-		if matchExcludeBucketOptions(opts.excludeBuckets, srcSuffix) {
-			continue
-		}
-
 		tgtSuffix := strings.TrimPrefix(diffMsg.SecondURL, targetURL)
-		// Skip the target object if it matches the Exclude options provided
-		if matchExcludeOptions(opts.excludeOptions, tgtSuffix, newClientURL(targetURL).Type) {
+		source := diffMsg.firstContent
+		excluded := opts.excludesBucket(srcSuffix) || opts.excludesBucket(tgtSuffix)
+		if source != nil {
+			excluded = excluded || matchExcludeOptions(opts.excludeOptions, srcSuffix, sourceRoot.Type) ||
+				slices.Contains(opts.excludeStorageClasses, source.StorageClass) ||
+				isOlder(source.Time, opts.olderThan) || isNewer(source.Time, opts.newerThan)
+		}
+		if opts.sourceNames != nil {
+			if diffMsg.secondContent != nil {
+				if err := opts.sourceNames.observeRemote(tgtSuffix); err != nil {
+					URLsCh <- URLs{Error: probe.NewError(err), ErrorCond: differInUnknown}
+					continue
+				}
+			}
+			if source != nil && len(opts.normNames) != 0 {
+				key := mirrorKey(sourceRoot, srcSuffix)
+				if err := opts.sourceNames.checkSource(key); err != nil {
+					URLsCh <- URLs{Error: probe.NewError(err), ErrorCond: differInUnknown}
+					continue
+				}
+				local := opts.normNames.mappedKey(sourceRoot.Path, key, true)
+				excluded = excluded || matchExcludeOptions(opts.excludeOptions, local, fileSystem)
+			}
+		}
+		if opts.names != nil {
+			// Even an excluded target occupies its local path. An included
+			// source must not overwrite it through another spelling.
+			if target := diffMsg.secondContent; target != nil {
+				opts.names.observe(mirrorKey(targetRoot, tgtSuffix), targetName, target.Type.IsDir())
+			}
+			if source != nil {
+				side := sourceName
+				if excluded {
+					side = excludedSourceName
+				}
+				opts.names.observe(mirrorKey(sourceRoot, srcSuffix), side, source.Type.IsDir())
+			}
+		}
+		if excluded {
 			continue
 		}
-
-		// Skip the target bucket if it matches the Exclude options provided
-		if matchExcludeBucketOptions(opts.excludeBuckets, tgtSuffix) {
+		// The bucket pass owns these top-level paths, including a conflicting
+		// local file for which mkdir failed. Leave that file in place on --remove.
+		if opts.isLocalBucketPath(diffMsg.firstContent, srcSuffix) || opts.isLocalBucketPath(diffMsg.secondContent, tgtSuffix) {
 			continue
 		}
-
-		if diffMsg.firstContent != nil {
-			var found bool
-			if slices.Contains(opts.excludeStorageClasses, diffMsg.firstContent.StorageClass) {
-				found = true
+		// At an alias root, a top-level local directory represents a bucket.
+		// Only --exclude-bucket filters that directory itself.
+		localBucketDir := opts.localBucketNames != nil && targetRoot.Type == fileSystem && diffMsg.secondContent != nil &&
+			diffMsg.secondContent.Type.IsDir() && !strings.Contains(strings.TrimSuffix(filepath.ToSlash(tgtSuffix), "/"), "/")
+		if diffMsg.secondContent != nil && !localBucketDir && (matchExcludeOptions(opts.excludeOptions, tgtSuffix, targetRoot.Type) ||
+			(opts.names != nil && len(opts.normNames) != 0 && matchExcludeOptions(opts.excludeOptions, opts.normNames.mappedKey(targetRoot.Path, mirrorKey(targetRoot, tgtSuffix), true), targetRoot.Type))) {
+			continue
+		}
+		// A one-sided difference can also mean that the opposite filesystem
+		// listing skipped the local entry. It must not trigger a copy or delete.
+		var hidden bool
+		var lookupErr error
+		switch diffMsg.Diff {
+		case differInFirst:
+			hidden, lookupErr = opts.scan.hides(targetRoot, srcSuffix)
+		case differInSecond:
+			// Local removals and file-to-directory replacements consult the
+			// completed scan. An early observation depends on listing order.
+			if opts.names == nil {
+				hidden, lookupErr = opts.scan.hides(sourceRoot, tgtSuffix)
 			}
-			if found {
-				continue
-			}
+		}
+		if lookupErr != nil {
+			URLsCh <- URLs{Error: probe.NewError(lookupErr)}
+			continue
+		}
+		if hidden {
+			continue
 		}
 
 		switch diffMsg.Diff {
@@ -228,7 +268,6 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				TargetContent: targetContent,
 			}
 		case differInFirst:
-			// Only in first, always copy.
 			sourceSuffix := strings.TrimPrefix(diffMsg.FirstURL, sourceURL)
 			targetPath := urlJoinPath(targetURL, sourceSuffix)
 			sourceContent := diffMsg.firstContent
@@ -258,6 +297,12 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 
 type mirrorOptions struct {
 	includeEmptyDirs                                      bool
+	scan                                                  *mirrorScan
+	names                                                 *mirrorNames
+	sourceNames                                           *mirrorNames
+	normNames                                             mirrorNormNames
+	localBucketNames                                      set.StringSet
+	failedBuckets                                         set.StringSet
 	isFake, isOverwrite, activeActive                     bool
 	isWatch, isRemove, isMetadata                         bool
 	isRetriable                                           bool
@@ -272,6 +317,11 @@ type mirrorOptions struct {
 	checksum                                              minio.ChecksumType
 	sourceListingOnly                                     bool
 	maxWorkers                                            int
+}
+
+func (opts *mirrorOptions) isLocalBucketPath(content *ClientContent, suffix string) bool {
+	return opts.localBucketNames != nil && content != nil && content.URL.Type == fileSystem &&
+		opts.localBucketNames.Contains(strings.TrimSuffix(filepath.ToSlash(suffix), "/"))
 }
 
 // Prepares urls that need to be copied or removed based on requested options.
