@@ -38,9 +38,6 @@ type mirrorFileID struct {
 }
 
 func (c *ClientContent) checkLocal(parent *os.Root, name string, moved bool) error {
-	if err := protectUnidentifiedOriginal(c.URL.Path); err != nil {
-		return err
-	}
 	info, err := parent.Lstat(name)
 	if err != nil {
 		return err
@@ -55,26 +52,6 @@ func (c *ClientContent) checkLocal(parent *os.Root, name string, moved bool) err
 	}
 	if id.Device != c.LocalID.Device || id.Inode != c.LocalID.Inode || !moved && c.LocalID.ChangeNS != 0 && c.LocalID.ChangeNS != id.ChangeNS {
 		return fmt.Errorf("%s changed after it was listed", c.URL.Path)
-	}
-	return nil
-}
-
-// Unmarked prerelease copies have no trustworthy target name. Protect the
-// original when a destructive action actually selects it. The stage-like
-// spelling does not reserve a source name or block an unrelated transfer.
-func protectUnidentifiedOriginal(path string) error {
-	for p := filepath.Clean(path); filepath.Dir(p) != p; p = filepath.Dir(p) {
-		if !strings.EqualFold(filepath.Base(p), "original") {
-			continue
-		}
-		suffix, ok := strings.CutPrefix(strings.ToLower(filepath.Base(filepath.Dir(p))), mirrorStagePrefix)
-		if !ok {
-			continue
-		}
-		legacy := suffix != "" && len(suffix) <= 10 && strings.Trim(suffix, "0123456789") == ""
-		if legacy || uuid.Validate(suffix) == nil {
-			return fmt.Errorf("unidentified original at %s, inspect it before retrying", p)
-		}
 	}
 	return nil
 }

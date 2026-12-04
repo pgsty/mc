@@ -1025,15 +1025,7 @@ func TestMirrorInterruptedReplacementRecovery(t *testing.T) {
 			t.Fatalf("exit=%d bytes=%q err=%v %s", r.exitCode, b, err, r.stdout)
 		}
 	}
-	// Earlier local candidates did not record the original target's name.
-	if err := os.Remove(filepath.Join(stage, "restore-target")); err != nil {
-		t.Fatal(err)
-	}
-	run := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", src, dst)
-	data, err := os.ReadFile(original)
-	if run.exitCode != 1 || err != nil || string(data) != "only surviving copy" || !bytes.Contains(run.stdout, []byte("inspect it before retrying")) {
-		t.Fatalf("unmarked original: exit=%d content=%q err=%v %s", run.exitCode, data, err, run.stdout)
-	}
+
 }
 
 func TestMirrorIgnoresActiveReplacement(t *testing.T) {

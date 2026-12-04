@@ -198,19 +198,29 @@ func TestMirrorAbandonedStage(t *testing.T) {
 	}
 }
 
-func TestMirrorLegacyStageSource(t *testing.T) {
+func TestMirrorOrdinaryStageLikeDirectory(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	dir := filepath.Join(src, ".mcli-replace-12345")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "original"), []byte("archive"), 0o600); err != nil {
+	source := filepath.Join(dir, "original")
+	target := filepath.Join(dst, filepath.Base(dir), "original")
+	for _, contents := range []string{"archive", "updated archive"} {
+		if err := os.WriteFile(source, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := runCLI(t, "http://localhost", nil, "--json", "mirror", "--overwrite", src, dst)
+		if got, err := os.ReadFile(target); err != nil || string(got) != contents || r.exitCode != 0 {
+			t.Fatalf("archive=%q exit=%d err=%v %s", got, r.exitCode, err, r.stdout)
+		}
+	}
+	if err := os.Remove(source); err != nil {
 		t.Fatal(err)
 	}
-	r := runCLI(t, "http://localhost", nil, "--json", "mirror", src, dst)
-	b, err := os.ReadFile(filepath.Join(dst, filepath.Base(dir), "original"))
-	if err != nil || string(b) != "archive" || r.exitCode != 0 {
-		t.Fatalf("archive=%q exit=%d err=%v %s", b, r.exitCode, err, r.stdout)
+	r := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", src, dst)
+	if _, err := os.Stat(target); !os.IsNotExist(err) || r.exitCode != 0 {
+		t.Fatalf("archive removal: exit=%d err=%v %s", r.exitCode, err, r.stdout)
 	}
 }
 
