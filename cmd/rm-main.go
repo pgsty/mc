@@ -445,26 +445,30 @@ func listAndRemove(url string, opts removeOpts) error {
 	atLeastOneObjectFound := false
 
 	ctx, cancelRemove := context.WithCancel(globalContext)
-	resultCh := clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, false, contentCh)
+	var resultCh <-chan RemoveResult
+	if s3, ok := clnt.(interface {
+		remove(context.Context, s3RemoveOptions, <-chan *ClientContent) <-chan RemoveResult
+	}); ok && !opts.isIncomplete {
+		resultCh = s3.remove(ctx, s3RemoveOptions{bypass: opts.isBypass, stopOnRequestError: true}, contentCh)
+	} else {
+		resultCh = clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, false, contentCh)
+	}
+	listCh := clnt.List(ctx, listOpts)
 
 	var removeErr error
 	report := func(result RemoveResult, afterAbort bool) bool {
 		if result.Err != nil {
 			removeErr = exitStatus(globalErrorExitStatus)
 			target, version := url, ""
-			var item bool
-			switch cause := result.Err.ToGoError().(type) {
-			case PathInsufficientPermission:
+			item := result.isObjectRejection()
+			if cause, ok := result.Err.ToGoError().(PathInsufficientPermission); ok {
 				target, item = cause.Path, true
-			case minio.ErrorResponse:
-				// The SDK sets only Code and Message for an <Error> inside
-				// DeleteResult. A failed HTTP request has a status and may
-				// also be repeated by the SDK with every key in the batch.
-				item = result.ObjectName != "" && cause.Code != "" && cause.StatusCode == 0
-				if item {
-					target = targetAlias + "/" + result.BucketName + "/" + result.ObjectName
-					version = result.ObjectVersionID
-				}
+			} else if item || result.singleDelete {
+				target = targetAlias + "/" + result.BucketName + "/" + result.ObjectName
+				version = result.ObjectVersionID
+			}
+			if !item {
+				cancelRemove()
 			}
 			if item || !afterAbort {
 				reportRmError(result.Err, target, version)
@@ -493,18 +497,24 @@ func listAndRemove(url string, opts removeOpts) error {
 		for result := range resultCh {
 			report(result, true)
 		}
+		// Some list producers can already be waiting on an unbuffered send.
+		for range listCh {
+		}
 	}()
+	receive := func(result RemoveResult, open bool) bool {
+		if !open {
+			errorIf(probe.NewError(io.ErrUnexpectedEOF), "Removal stream closed while queuing `%s`.", url)
+			return false
+		}
+		return report(result, false)
+	}
 	send := func(content *ClientContent) bool {
 		for {
 			select {
 			case contentCh <- content:
 				return true
 			case result, ok := <-resultCh:
-				if !ok {
-					errorIf(probe.NewError(io.ErrUnexpectedEOF), "Removal stream closed while queuing `%s`.", url)
-					return false
-				}
-				if !report(result, false) {
+				if !receive(result, ok) {
 					return false
 				}
 			}
@@ -512,15 +522,32 @@ func listAndRemove(url string, opts removeOpts) error {
 	}
 	var lastPath string
 	var perObjectVersions []*ClientContent
-	for content := range clnt.List(ctx, listOpts) {
+listing:
+	for {
+		var content *ClientContent
+		select {
+		case entry, ok := <-listCh:
+			if !ok {
+				break listing
+			}
+			content = entry
+		case result, ok := <-resultCh:
+			if !receive(result, ok) {
+				return exitStatus(globalErrorExitStatus)
+			}
+			continue
+		}
 		if content.Err != nil {
+			_, denied := content.Err.ToGoError().(PathInsufficientPermission)
+			if !denied {
+				cancelRemove()
+			}
 			errorIf(content.Err.Trace(url), "Failed to remove `%s` recursively.", url)
-			switch content.Err.ToGoError().(type) {
-			case PathInsufficientPermission:
-				removeErr = exitStatus(globalErrorExitStatus)
+			removeErr = exitStatus(globalErrorExitStatus)
+			if denied {
 				continue
 			}
-			return exitStatus(globalErrorExitStatus)
+			return removeErr
 		}
 
 		urlString := content.URL.Path

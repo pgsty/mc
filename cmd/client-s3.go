@@ -1223,24 +1223,6 @@ func (c *S3Client) PutPart(ctx context.Context, reader io.Reader, size int64, pr
 	return c.Put(ctx, reader, size, progress, putOpts)
 }
 
-// Remove incomplete uploads.
-func (c *S3Client) removeIncompleteObjects(ctx context.Context, bucket string, objectsCh <-chan minio.ObjectInfo) <-chan minio.RemoveObjectResult {
-	removeObjectErrorCh := make(chan minio.RemoveObjectResult)
-
-	// Goroutine reads from objectsCh and sends error to removeObjectErrorCh if any.
-	go func() {
-		defer close(removeObjectErrorCh)
-
-		for info := range objectsCh {
-			if err := c.api.RemoveIncompleteUpload(ctx, bucket, info.Key); err != nil {
-				removeObjectErrorCh <- minio.RemoveObjectResult{ObjectName: info.Key, Err: err}
-			}
-		}
-	}()
-
-	return removeObjectErrorCh
-}
-
 // AddUserAgent - add custom user agent.
 func (c *S3Client) AddUserAgent(app, version string) {
 	c.api.SetAppInfo(app, version)
@@ -1249,40 +1231,60 @@ func (c *S3Client) AddUserAgent(app, version string) {
 // RemoveResult returns the error or result of the removed objects.
 type RemoveResult struct {
 	minio.RemoveObjectResult
-	BucketName string
-	Err        *probe.Error
+	BucketName   string
+	Err          *probe.Error
+	singleDelete bool
 }
 
 func s3RemoveResult(bucket string, status minio.RemoveObjectResult) RemoveResult {
 	return RemoveResult{BucketName: bucket, RemoveObjectResult: status, Err: probe.NewError(status.Err)}
 }
 
-// Remove - remove object or bucket(s).
-func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isBypass, isForceDel bool, contentCh <-chan *ClientContent) <-chan RemoveResult {
-	resultCh := make(chan RemoveResult)
-
-	prevBucket := ""
-	// Maintain objectsCh, statusCh for each bucket
-	var objectsCh chan minio.ObjectInfo
-	var statusCh <-chan minio.RemoveObjectResult
-	opts := minio.RemoveObjectsOptions{
-		GovernanceBypass: isBypass,
+func (r RemoveResult) isObjectRejection() bool {
+	cause, ok := r.Err.ToGoError().(minio.ErrorResponse)
+	if !ok || r.ObjectName == "" || cause.Code == "" {
+		return false
 	}
+	if r.singleDelete {
+		// SILO returns InvalidRequest for Object Lock. S3 can also deny
+		// DeleteObject on a particular key. Credential and I/O errors stop rm.
+		return (cause.StatusCode == http.StatusBadRequest && cause.Code == "InvalidRequest") ||
+			(cause.StatusCode == http.StatusForbidden && cause.Code == "AccessDenied")
+	}
+	// An <Error> inside DeleteResult has only Code and Message. A failed
+	// request can carry every key in the batch, along with its HTTP status.
+	return cause.StatusCode == 0
+}
 
+type s3RemoveOptions struct {
+	incomplete, removeBucket, bypass, forceDelete bool
+	stopOnRequestError                            bool
+}
+
+// Remove - remove object or bucket(s).
+func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isBypass, isForceDel bool, contents <-chan *ClientContent) <-chan RemoveResult {
+	return c.remove(ctx, s3RemoveOptions{
+		incomplete: isIncomplete, removeBucket: isRemoveBucket, bypass: isBypass, forceDelete: isForceDel,
+	}, contents)
+}
+
+// remove submits one S3 request at a time. A fatal response must reach rm
+// before another batch can start, even if the input was already closed.
+func (c *S3Client) remove(ctx context.Context, opts s3RemoveOptions, contents <-chan *ClientContent) <-chan RemoveResult {
+	results := make(chan RemoveResult)
 	go func() {
-		defer close(resultCh)
-
-		if isForceDel {
+		defer close(results)
+		if opts.forceDelete {
 			bucket, object := c.url2BucketAndObject()
 			if e := c.api.RemoveObject(ctx, bucket, object, minio.RemoveObjectOptions{
-				ForceDelete: isForceDel,
+				ForceDelete: opts.forceDelete,
 			}); e != nil {
-				resultCh <- RemoveResult{
+				results <- RemoveResult{
 					Err: probe.NewError(e),
 				}
 				return
 			}
-			resultCh <- RemoveResult{
+			results <- RemoveResult{
 				BucketName: bucket,
 				RemoveObjectResult: minio.RemoveObjectResult{
 					ObjectName: object,
@@ -1292,8 +1294,8 @@ func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isB
 		}
 
 		_, object := c.url2BucketAndObject()
-		if isRemoveBucket && object != "" {
-			resultCh <- RemoveResult{
+		if opts.removeBucket && object != "" {
+			results <- RemoveResult{
 				Err: probe.NewError(errors.New(
 					"use `mcli rm` command to delete prefixes, or point your" +
 						" bucket directly, `mcli rb <alias>/<bucket-name>/`"),
@@ -1302,121 +1304,111 @@ func (c *S3Client) Remove(ctx context.Context, isIncomplete, isRemoveBucket, isB
 			return
 		}
 
+		const maxDeleteObjects = 1000
+		var batch []minio.ObjectInfo
+		var bucket string
+		submit := func(objects []minio.ObjectInfo, single bool) bool {
+			if err := ctx.Err(); err != nil {
+				results <- RemoveResult{Err: probe.NewError(err)}
+				return false
+			}
+			if len(objects) == 0 {
+				return true
+			}
+			input := make(chan minio.ObjectInfo, len(objects))
+			for _, obj := range objects {
+				input <- obj
+			}
+			close(input)
+			proceed := true
+			for status := range c.api.RemoveObjectsWithResult(ctx, bucket, input, minio.RemoveObjectsOptions{GovernanceBypass: opts.bypass}) {
+				result := s3RemoveResult(bucket, status)
+				if single && status.Err != nil {
+					// The SDK omits both fields on a failed individual DELETE.
+					result.ObjectName, result.ObjectVersionID = objects[0].Key, objects[0].VersionID
+					result.singleDelete = true
+				}
+				if opts.stopOnRequestError && status.Err != nil && !result.isObjectRejection() {
+					if !proceed {
+						continue // The SDK repeats a request failure for each input.
+					}
+					proceed = false
+				}
+				results <- result
+			}
+			return proceed
+		}
+		finishBucket := func() bool {
+			if !submit(batch, false) {
+				return false
+			}
+			batch = batch[:0]
+			if opts.removeBucket && !opts.incomplete && bucket != "" && ctx.Err() == nil {
+				if err := c.api.RemoveBucket(ctx, bucket); err != nil {
+					results <- RemoveResult{BucketName: bucket, Err: probe.NewError(err)}
+					return false
+				}
+			}
+			return true
+		}
+		google := s3utils.IsGoogleEndpoint(*c.api.EndpointURL())
 		for {
 			select {
 			case <-ctx.Done():
-				resultCh <- RemoveResult{Err: probe.NewError(ctx.Err())}
-				goto breakout // Drain any acknowledgements already received by the SDK.
-			case content, ok := <-contentCh:
+				results <- RemoveResult{Err: probe.NewError(ctx.Err())}
+				return
+			case content, ok := <-contents:
 				if !ok {
-					goto breakout
+					finishBucket()
+					return
 				}
-
-				// Convert content.URL.Path to objectName for objectsCh.
-				bucket, objectName := c.splitPath(content.URL.Path)
-				objectVersionID := content.VersionID
-
-				// We don't treat path when bucket is
-				// empty, just skip it when it happens.
-				if bucket == "" {
+				b, key := c.splitPath(content.URL.Path)
+				if b == "" {
 					continue
 				}
-
-				// Init objectsCh the first time.
-				if prevBucket == "" {
-					objectsCh = make(chan minio.ObjectInfo)
-					prevBucket = bucket
-					if isIncomplete {
-						statusCh = c.removeIncompleteObjects(ctx, bucket, objectsCh)
-					} else {
-						statusCh = c.api.RemoveObjectsWithResult(ctx, bucket, objectsCh, opts)
+				if b != bucket {
+					if !finishBucket() {
+						return
 					}
+					bucket = b
 				}
-
-				if prevBucket != bucket {
-					if objectsCh != nil {
-						close(objectsCh)
+				if key == "" {
+					// An end-of-bucket entry also flushes pending objects for
+					// callers that keep their input stream open.
+					if !submit(batch, false) {
+						return
 					}
-
-					for removeStatus := range statusCh {
-						resultCh <- s3RemoveResult(prevBucket, removeStatus)
-					}
-
-					// Remove bucket if it qualifies.
-					if isRemoveBucket && !isIncomplete {
-						if e := c.api.RemoveBucket(ctx, prevBucket); e != nil {
-							resultCh <- RemoveResult{
-								BucketName: prevBucket,
-								Err:        probe.NewError(e),
-							}
-							return
-						}
-					}
-					// Re-init objectsCh for next bucket
-					objectsCh = make(chan minio.ObjectInfo)
-					if isIncomplete {
-						statusCh = c.removeIncompleteObjects(ctx, bucket, objectsCh)
-					} else {
-						statusCh = c.api.RemoveObjectsWithResult(ctx, bucket, objectsCh, opts)
-					}
-					prevBucket = bucket
+					batch = batch[:0]
+					continue
 				}
-
-				if objectName != "" {
-					// Send object name once but continuously checks for pending
-					// errors in parallel, the reason is that minio-go RemoveObjects
-					// can block if there is any pending error not received yet.
-					sent := false
-					for !sent {
-						select {
-						case objectsCh <- minio.ObjectInfo{
-							Key:       objectName,
-							VersionID: objectVersionID,
-						}:
-							sent = true
-						case removeStatus, ok := <-statusCh:
-							if !ok {
-								if objectsCh != nil {
-									close(objectsCh)
-								}
-								return
-							}
-							resultCh <- s3RemoveResult(bucket, removeStatus)
-						}
+				if opts.incomplete {
+					if err := c.api.RemoveIncompleteUpload(ctx, bucket, key); err != nil {
+						results <- s3RemoveResult(bucket, minio.RemoveObjectResult{ObjectName: key, Err: err})
 					}
-				} else {
-					// end of bucket - close the objectsCh
-					if objectsCh != nil {
-						close(objectsCh)
+					continue
+				}
+				obj := minio.ObjectInfo{Key: key, VersionID: content.VersionID}
+				// Match the SDK's single DELETE paths: Google endpoints and
+				// keys containing characters outside XML 1.0's Char production.
+				if google || strings.ContainsFunc(key, func(r rune) bool {
+					return r < 0x20 && r != '\t' && r != '\n' && r != '\r' || r == 0xfffe || r == 0xffff
+				}) {
+					if !submit([]minio.ObjectInfo{obj}, true) {
+						return
 					}
-					objectsCh = nil
+					continue
 				}
-			}
-		}
-
-	breakout:
-		// Close objectsCh at end of contentCh
-		if objectsCh != nil {
-			close(objectsCh)
-		}
-		// Write remove objects status to resultCh
-		if statusCh != nil {
-			for removeStatus := range statusCh {
-				resultCh <- s3RemoveResult(prevBucket, removeStatus)
-			}
-		}
-		// Remove last bucket if it qualifies.
-		if ctx.Err() == nil && isRemoveBucket && prevBucket != "" && !isIncomplete {
-			if e := c.api.RemoveBucket(ctx, prevBucket); e != nil {
-				resultCh <- RemoveResult{
-					BucketName: prevBucket,
-					Err:        probe.NewError(e),
+				batch = append(batch, obj)
+				if len(batch) == maxDeleteObjects {
+					if !submit(batch, false) {
+						return
+					}
+					batch = batch[:0]
 				}
-				return
 			}
 		}
 	}()
-	return resultCh
+	return results
 }
 
 // MakeBucket - make a new bucket.

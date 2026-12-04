@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/minio/mc/pkg/probe"
 )
@@ -254,11 +255,112 @@ func TestRmForceMissingPrefixStillSucceeds(t *testing.T) {
 	}
 }
 
+func TestRmSingleDeleteCLI(t *testing.T) {
+	const key = "report\f2026"
+	const target = "b4/bucket/" + key
+	for _, mode := range []string{"text", "json", "credentials", "truncated"} {
+		t.Run(mode, func(t *testing.T) {
+			var singles, batches atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
+					io.WriteString(w, "<ListVersionsResult><EncodingType>url</EncodingType>")
+					for _, obj := range [][2]string{{"a", "v1"}, {"report%0C2026", "held"}, {"report%0C2026", "free"}} {
+						fmt.Fprintf(w, "<Version><Key>%s</Key><VersionId>%s</VersionId><LastModified>2026-11-01T00:00:00Z</LastModified></Version>", obj[0], obj[1])
+					}
+					io.WriteString(w, "</ListVersionsResult>")
+				case r.Method == http.MethodDelete && r.URL.Path == "/bucket/"+key:
+					singles.Add(1)
+					switch r.URL.Query().Get("versionId") {
+					case "held":
+						switch mode {
+						case "credentials":
+							w.WriteHeader(http.StatusForbidden)
+							io.WriteString(w, "<Error><Code>InvalidAccessKeyId</Code><Message>bad credentials</Message></Error>")
+						case "truncated":
+							w.Header().Set("Content-Length", "100")
+							w.WriteHeader(http.StatusBadRequest)
+							io.WriteString(w, "<Error>")
+						default:
+							w.WriteHeader(http.StatusBadRequest)
+							io.WriteString(w, "<Error><Code>InvalidRequest</Code><Message>version held</Message></Error>")
+						}
+					case "free":
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						t.Errorf("unexpected DELETE version %s", r.URL)
+					}
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					batches.Add(1)
+					body, err := io.ReadAll(r.Body)
+					if err != nil || !bytes.Contains(body, []byte("<Object><Key>a</Key><VersionId>v1</VersionId></Object>")) || bytes.Count(body, []byte("<Object>")) != 1 {
+						t.Errorf("unexpected batch %q (%v)", body, err)
+					}
+					io.WriteString(w, "<DeleteResult><Deleted><Key>a</Key><VersionId>v1</VersionId></Deleted></DeleteResult>")
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			args := []string{"rm", "--recursive", "--force", "--versions", "b4/bucket/"}
+			if mode == "json" {
+				args = append([]string{"--json"}, args...)
+			}
+			got := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
+			if got.exitCode != 1 {
+				t.Fatalf("exit=%d stdout=%s stderr=%s", got.exitCode, got.stdout, got.stderr)
+			}
+			wantError := "Failed to remove `" + target + "` (versionId=held)."
+			if mode == "json" {
+				dec := json.NewDecoder(bytes.NewReader(got.stdout))
+				want := map[string]string{target: "free", "b4/bucket/a": "v1"}
+				var failures int
+				for dec.More() {
+					var row struct {
+						rmMessage
+						Error struct{ Message string }
+					}
+					if err := dec.Decode(&row); err != nil {
+						t.Fatal(err)
+					}
+					switch {
+					case row.Status == "error" && row.Error.Message == wantError:
+						failures++
+					case row.Status == "success" && row.VersionID != "" && want[row.Key] == row.VersionID:
+						delete(want, row.Key)
+					default:
+						t.Fatalf("unexpected result %+v", row)
+					}
+				}
+				if len(want) != 0 || failures != 1 {
+					t.Fatalf("missing successes=%v errors=%d", want, failures)
+				}
+			} else if !bytes.Contains(got.stderr, []byte(wantError)) {
+				t.Fatalf("missing rejected key/version in %q", got.stderr)
+			}
+			if mode == "truncated" || mode == "credentials" {
+				if singles.Load() != 1 || batches.Load() != 0 || len(got.stdout) != 0 {
+					t.Fatalf("fatal DELETE: singles=%d batches=%d stdout=%q", singles.Load(), batches.Load(), got.stdout)
+				}
+				return
+			}
+			if singles.Load() != 2 || batches.Load() != 1 {
+				t.Errorf("singles=%d batches=%d", singles.Load(), batches.Load())
+			}
+			if mode == "text" && (!bytes.Contains(got.stdout, []byte("Removed `"+target+"` (versionId=free).")) ||
+				!bytes.Contains(got.stdout, []byte("Removed `b4/bucket/a` (versionId=v1).")) || bytes.Count(got.stdout, []byte("Removed `")) != 2) {
+				t.Errorf("unexpected success messages %q", got.stdout)
+			}
+		})
+	}
+}
+
 func TestRmWORMFailureCLI(t *testing.T) {
 	const wormMessage = "Object is WORM protected and cannot be overwritten"
-	// With exactly 1001 inputs the CLI has closed its input by the time it
-	// reads the first batch's results. Two rejections exceed the SDK result
-	// channel's single slot, forcing one through S3Client's send loop.
+	// The 1001-version case leaves one eligible tail after two rejections in
+	// the first request, including when --non-current drains the final key.
 	for _, tc := range []struct {
 		name        string
 		count, held int
@@ -424,8 +526,8 @@ func TestRmWORMFailureCLI(t *testing.T) {
 	}
 }
 
-// Before the adapter can accept key 1002, the SDK must have received the
-// first batch's results and accepted key 1001 into its next, partial batch.
+// Before rm can queue key 1002, the SDK must have received the first batch's
+// results. A later LIST failure must discard the queued partial batch.
 func TestRmLateListingFailure(t *testing.T) {
 	var posts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -466,6 +568,58 @@ func TestRmLateListingFailure(t *testing.T) {
 	reports := bytes.Count(result.stdout, []byte("Removed `"))
 	if result.exitCode != 1 || posts.Load() != 1 || reports != 1000 || !bytes.Contains(result.stderr, []byte("listing stopped")) {
 		t.Fatalf("exit=%d posts=%d reports=%d stderr=%s", result.exitCode, posts.Load(), reports, result.stderr)
+	}
+}
+
+type rmWaitingListingClient struct {
+	*S3Client
+	done chan struct{}
+}
+
+func (c *rmWaitingListingClient) List(ctx context.Context, _ ListOptions) <-chan *ClientContent {
+	out := make(chan *ClientContent)
+	go func() {
+		defer close(out)
+		defer close(c.done)
+		// One XML-incompatible key initiates a DELETE while the next page waits.
+		out <- &ClientContent{URL: *newClientURL(c.targetURL.String() + "a\fb"), Time: time.Now()}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+		// S3 List can already be committed to sending its terminal result.
+		out <- &ClientContent{Err: probe.NewError(io.ErrUnexpectedEOF)}
+	}()
+	return out
+}
+
+func TestRmFatalDeleteReleasesListing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+		}
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, "<Error><Code>InvalidAccessKeyId</Code><Message>bad credentials</Message></Error>")
+	}))
+	defer server.Close()
+	c := &rmWaitingListingClient{newSDKRegressionClient(t, server), make(chan struct{})}
+	c.targetURL = newClientURL(server.URL + "/bucket/")
+	oldNew, oldLoad := S3New, loadMcConfig
+	defer func() { S3New, loadMcConfig = oldNew, oldLoad }()
+	loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
+	t.Setenv("MC_HOST_rmlist", server.URL)
+	S3New = func(*Config) (Client, *probe.Error) { return c, nil }
+	var err error
+	out := captureCommandJSON(t, func() {
+		err = listAndRemove("rmlist/bucket/", removeOpts{isForce: true, isRecursive: true})
+	})
+	if err == nil || !strings.Contains(out, "bad credentials") {
+		t.Fatalf("status=%v output=%s", err, out)
+	}
+	select {
+	case <-c.done:
+	default:
+		t.Fatal("LIST still blocked after rm returned")
 	}
 }
 
