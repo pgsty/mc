@@ -409,7 +409,7 @@ func TestConfiguredIAMDebugRedaction(t *testing.T) {
 		_, _ = io.WriteString(w, `{"servers":[]}`)
 	}))
 	defer server.Close()
-	result := runChecksumVerifyCLI(t, server.URL, []string{
+	result := runCLI(t, server.URL, []string{
 		"MC_STS_ENDPOINT_b4=" + sts.URL, "MC_WEB_IDENTITY_TOKEN_FILE_b4=" + tokenPath,
 	}, "--debug", "--json", "admin", "info", "b4")
 	if result.exitCode != 0 {

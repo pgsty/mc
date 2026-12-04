@@ -19,12 +19,20 @@ package cmd
 
 import (
 	"archive/zip"
+	"context"
 	gojson "encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	humanize "github.com/dustin/go-humanize"
 	"github.com/minio/cli"
 	json "github.com/minio/colorjson"
@@ -45,7 +53,7 @@ var supportPerfFlags = append([]cli.Flag{
 	},
 	cli.StringFlag{
 		Name:   "duration",
-		Usage:  "maximum duration each perf tests are run",
+		Usage:  "requested measurement interval for net, site-replication, object and client tests",
 		Value:  "10s",
 		Hidden: true,
 	},
@@ -87,7 +95,7 @@ var supportPerfFlags = append([]cli.Flag{
 
 var supportPerfCmd = cli.Command{
 	Name:            "perf",
-	Usage:           "run object, network and drive performance analysis",
+	Usage:           "run performance tests against a SILO deployment",
 	Action:          mainSupportPerf,
 	OnUsageError:    onUsageError,
 	Before:          setGlobalsFromContext,
@@ -97,14 +105,35 @@ var supportPerfCmd = cli.Command{
   {{.HelpName}} - {{.Usage}}
 
 USAGE:
-  {{.HelpName}} [COMMAND] [FLAGS] TARGET
+  {{.HelpName}} [FLAGS] ALIAS
+  {{.HelpName}} [FLAGS] TEST ALIAS
+
+TESTS:
+  The default suite runs net, drive, object and client in that order.
+  It skips net when the server reports NotImplemented and drive when every
+  drive reports "not implemented" with no throughput. Selecting either test
+  explicitly makes that result an error. Other failures exit 1, including
+  partial failures. Measurements already received are included in the report.
+  Select site-replication explicitly to measure throughput between replicated sites.
+  Incoming S3 requests wait during drive, object and distributed net measurements.
+
+OUTPUT:
+  --json writes one JSON document per test to stdout, in test order.
+  Text mode saves a ZIP with a combined JSON report. Its optional "skipped"
+  string lists all skipped tests in order, separated by "; ".
 
 FLAGS:
   {{range .VisibleFlags}}{{.}}
   {{end}}
 EXAMPLES:
-  1. Run object storage, network, and drive performance tests on cluster with alias 'mysilo' and save the results locally
+  1. Run the default suite on 'mysilo' and save a local ZIP
      {{.Prompt}} {{.HelpName}} mysilo
+
+  2. Run only the upload test on an alias named 'client' and write JSON to stdout
+     {{.Prompt}} {{.HelpName}} client client --json
+
+  3. Run the default suite on that same alias
+     {{.Prompt}} {{.HelpName}} client/
 `,
 }
 
@@ -116,6 +145,7 @@ type PerfTestOutput struct {
 	DriveResults           *DriveTestResults           `json:"drive,omitempty"`
 	ClientResults          *ClientResult               `json:"client,omitempty"`
 	Error                  string                      `json:"error,omitempty"`
+	Skipped                string                      `json:"skipped,omitempty"`
 }
 
 // DriveTestResult - result of the drive performance test on a given endpoint
@@ -265,38 +295,26 @@ func (p PerfTestOutput) JSON() string {
 	return string(JSONBytes)
 }
 
-var globalPerfTestVerbose bool
+var errNoPerfSamples = errors.New("no measurements received")
 
 func mainSupportPerf(ctx *cli.Context) error {
-	if !subnetServicesEnabled() {
-		// SUBNET uploads are disabled in this build; always operate in
-		// local (airgap) mode so results are saved to disk.
-		globalAirgapped = true
-	}
 	args := ctx.Args()
-
-	// the alias parameter from cli
-	aliasedURL := ""
-	perfType := ""
-	switch len(args) {
-	case 1:
-		// cannot use alias by the name 'drive' or 'net'
-		if args[0] == "drive" || args[0] == "net" || args[0] == "object" || args[0] == "site-replication" {
-			showCommandHelpAndExit(ctx, 1)
-		}
-		aliasedURL = args[0]
-
-	case 2:
-		perfType = args[0]
-		aliasedURL = args[1]
+	kind, isSubcommand := map[string]PerfTestType{
+		"net":              NetPerfTest,
+		"drive":            DrivePerfTest,
+		"object":           ObjectPerfTest,
+		"client":           ClientPerfTest,
+		"site-replication": SiteReplicationPerfTest,
+	}[args.First()]
+	switch {
+	case len(args) == 1 && !isSubcommand:
+		return execSupportPerf(ctx, args[0], 0)
+	case len(args) == 2 && isSubcommand:
+		return execSupportPerf(ctx, args[1], kind)
 	default:
-		showCommandHelpAndExit(ctx, 1) // last argument is exit code
+		showCommandHelpAndExit(ctx, 1)
+		return nil
 	}
-
-	// Main execution
-	execSupportPerf(ctx, aliasedURL, perfType)
-
-	return nil
 }
 
 func convertDriveTestResult(dr madmin.DriveSpeedTestResult) DriveTestResult {
@@ -432,19 +450,37 @@ func convertObjTestResults(objResult *madmin.SpeedTestResult) *ObjTestResults {
 }
 
 func updatePerfOutput(r PerfTestResult, out *PerfTestOutput) {
+	var name string
 	switch r.Type {
 	case DrivePerfTest:
+		name = "drive"
 		out.DriveResults = convertDriveTestResults(r.DriveResult)
 	case ObjectPerfTest:
+		name = "object"
 		out.ObjectResults = convertObjTestResults(r.ObjectResult)
 	case NetPerfTest:
+		name = "network"
 		out.NetResults = convertNetTestResults(r.NetResult)
 	case SiteReplicationPerfTest:
+		name = "siteReplication"
 		out.SiteReplicationResults = convertSiteReplicationTestResults(r.SiteReplicationResult)
 	case ClientPerfTest:
+		name = "client"
 		out.ClientResults = convertClientResult(r.ClientResult)
 	default:
 		fatalIf(errDummy().Trace(), fmt.Sprintf("Invalid test type %d", r.Type))
+	}
+	if r.Skipped != "" {
+		if out.Skipped != "" {
+			out.Skipped += "; "
+		}
+		out.Skipped += r.Skipped
+	}
+	if r.Err != "" {
+		if out.Error != "" {
+			out.Error += "; "
+		}
+		out.Error += name + ": " + scrubSecretsFromOutput(r.Err)
 	}
 }
 
@@ -462,129 +498,258 @@ func convertPerfResults(results []PerfTestResult) PerfTestOutput {
 	return out
 }
 
-func execSupportPerf(ctx *cli.Context, aliasedURL, perfType string) {
-	alias, apiKey := initSubnetConnectivity(ctx, aliasedURL, true)
-	if len(apiKey) == 0 {
-		// api key not passed as flag. Check that the cluster is registered.
-		apiKey = validateClusterRegistered(alias, true)
-	}
-
-	results := runPerfTests(ctx, aliasedURL, perfType)
-	if globalJSON {
-		// No file to be saved or uploaded to SUBNET in case of `--json`
-		return
-	}
-
-	// If results still not available, don't write anything
-	if len(results) == 0 {
-		console.Fatalln("No performance reports were captured, please report this issue")
-	} else {
-		resultFileNamePfx := fmt.Sprintf("%s-perf_%s", filepath.Clean(alias), UTCNow().Format("20060102150405"))
-		resultFileName := resultFileNamePfx + ".json"
-
-		regInfo := GetClusterRegInfo(getAdminInfo(aliasedURL), alias)
-		tmpFileName, e := zipPerfResult(convertPerfResults(results), resultFileName, regInfo)
-		fatalIf(probe.NewError(e), "Unable to generate zip file from performance results")
-
-		if globalAirgapped {
-			console.Infoln()
-			savePerfResultFile(tmpFileName, resultFileNamePfx)
-			return
-		}
-
-		uploadURL := SubnetUploadURL("perf")
-		reqURL, headers := prepareSubnetUploadURL(uploadURL, alias, apiKey)
-
-		_, e = (&SubnetFileUploader{
-			alias:             alias,
-			FilePath:          tmpFileName,
-			ReqURL:            reqURL,
-			Headers:           headers,
-			DeleteAfterUpload: true,
-		}).UploadFileToSubnet()
-		if e != nil {
-			errorIf(probe.NewError(e), "Unable to upload performance results to SUBNET portal")
-			savePerfResultFile(tmpFileName, resultFileNamePfx)
-			return
-		}
-
-		console.Infoln("Uploaded performance report to SUBNET successfully")
-	}
+type perfTest struct {
+	kind     PerfTestType
+	query    url.Values
+	duration time.Duration
 }
 
-func savePerfResultFile(tmpFileName, resultFileNamePfx string) {
-	zipFileName := resultFileNamePfx + ".zip"
-	e := moveFile(tmpFileName, zipFileName)
-	fatalIf(probe.NewError(e), fmt.Sprintf("Unable to move %s -> %s", tmpFileName, zipFileName))
-	console.Infof("Performance report saved at %s\n", zipFileName)
+func newPerfTest(cliCtx *cli.Context, kind PerfTestType) (perfTest, error) {
+	t := perfTest{kind: kind, query: make(url.Values)}
+	byteFlag := func(flag string) (uint64, error) {
+		n, err := humanize.ParseBytes(cliCtx.String(flag))
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", flag, err)
+		}
+		if n == 0 {
+			return 0, fmt.Errorf("%s must be positive", flag)
+		}
+		return n, nil
+	}
+	if kind == DrivePerfTest {
+		for _, flag := range []string{"blocksize", "filesize"} {
+			n, err := byteFlag(flag)
+			if err != nil {
+				return t, err
+			}
+			t.query.Set(flag, strconv.FormatUint(n, 10))
+		}
+		if cliCtx.Bool("serial") {
+			t.query.Set("serial", "true")
+		}
+		return t, nil
+	}
+	dur, err := time.ParseDuration(cliCtx.String("duration"))
+	if err != nil {
+		return t, fmt.Errorf("duration: %w", err)
+	}
+	if dur <= 0 {
+		return t, errors.New("duration must be positive")
+	}
+	t.duration = dur
+	t.query.Set("duration", dur.String())
+	if kind == ObjectPerfTest {
+		size, err := byteFlag("size")
+		if err != nil {
+			return t, err
+		}
+		if size > math.MaxInt {
+			return t, errors.New("object size is too large")
+		}
+		concurrent := cliCtx.Int("concurrent")
+		if concurrent <= 0 {
+			return t, errors.New("concurrency must be positive")
+		}
+		t.query.Set("size", strconv.FormatUint(size, 10))
+		t.query.Set("concurrent", strconv.Itoa(concurrent))
+		if !cliCtx.IsSet("concurrent") {
+			t.query.Set("autotune", "true")
+		} else if dur <= time.Second {
+			return t, errors.New("fixed concurrency requires duration greater than one second")
+		}
+		if bucket := cliCtx.String("bucket"); bucket != "" {
+			t.query.Set("bucket", bucket)
+		}
+		if cliCtx.Bool("noclear") {
+			t.query.Set("noclear", "true")
+		}
+	}
+	return t, nil
 }
 
-func runPerfTests(ctx *cli.Context, aliasedURL, perfType string) []PerfTestResult {
-	resultCh := make(chan PerfTestResult)
-	results := []PerfTestResult{}
-	defer close(resultCh)
-
-	tests := []string{perfType}
-	if len(perfType) == 0 {
-		// by default run all tests
-		tests = []string{"net", "drive", "object", "client"}
-	}
-
-	for _, t := range tests {
-		switch t {
-		case "drive":
-			mainAdminSpeedTestDrive(ctx, aliasedURL, resultCh)
-		case "object":
-			mainAdminSpeedTestObject(ctx, aliasedURL, resultCh)
-		case "net":
-			mainAdminSpeedTestNetperf(ctx, aliasedURL, resultCh)
-		case "site-replication":
-			mainAdminSpeedTestSiteReplication(ctx, aliasedURL, resultCh)
-		case "client":
-			mainAdminSpeedTestClientPerf(ctx, aliasedURL, resultCh)
-		default:
-			showCommandHelpAndExit(ctx, 1) // last argument is exit code
-		}
-
-		if !globalJSON {
-			results = append(results, <-resultCh)
+func (s *perfSession) collect(ctx context.Context, test perfTest, defaultRun bool, progress func(PerfTestResult)) PerfTestResult {
+	m := perfMeasurement{result: PerfTestResult{Type: test.kind}, progress: progress}
+	err := ctx.Err()
+	if err == nil {
+		switch test.kind {
+		case NetPerfTest:
+			err = s.net(ctx, test.query, defaultRun, &m)
+		case DrivePerfTest:
+			err = s.drive(ctx, test.query, defaultRun, &m)
+		case ObjectPerfTest:
+			err = s.object(ctx, test.query, &m)
+		case SiteReplicationPerfTest:
+			err = s.site(ctx, test.query, &m)
+		case ClientPerfTest:
+			err = s.client(ctx, test.duration, &m)
 		}
 	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		m.problem("", perfErrorText(err, test.kind.Name()))
+	}
+	m.result.Err = strings.Join(m.reasons, "; ")
+	m.result.Final = true
+	return m.result
+}
 
-	return results
+func (s *perfSession) interactive(ctx context.Context, cancel context.CancelFunc, test perfTest, defaultRun, verbose bool) PerfTestResult {
+	workerCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	events := make(chan PerfTestResult)
+	done := make(chan PerfTestResult, 1)
+	send := func(r PerfTestResult) {
+		select {
+		case events <- r:
+		case <-workerCtx.Done():
+		}
+	}
+	ui := initSpeedTestUI()
+	ui.result.Type = test.kind
+	ui.cancel, ui.verbose = cancel, verbose
+	ui.next = func() tea.Msg {
+		select {
+		case r := <-events:
+			return r
+		case <-workerCtx.Done():
+			return nil
+		}
+	}
+	p := tea.NewProgram(ui, tea.WithContext(ctx), tea.WithoutSignalHandler())
+	go func() {
+		r := s.collect(workerCtx, test, defaultRun, send)
+		send(r)
+		done <- r
+	}()
+	_, err := p.Run()
+	stop()
+	r := <-done
+	if err != nil && ctx.Err() == nil {
+		r.Err = strings.TrimSpace(r.Err + " " + scrubSecretsFromOutput(err.Error()))
+	}
+	return r
+}
+
+func execSupportPerf(cliCtx *cli.Context, target string, selected PerfTestType) error {
+	kinds := []PerfTestType{NetPerfTest, DrivePerfTest, ObjectPerfTest, ClientPerfTest}
+	defaultRun := selected == 0
+	if !defaultRun {
+		kinds = []PerfTestType{selected}
+	}
+	tests := make([]perfTest, 0, len(kinds))
+	for _, kind := range kinds {
+		test, err := newPerfTest(cliCtx, kind)
+		fatalIf(probe.NewError(err), "Invalid performance test options")
+		tests = append(tests, test)
+	}
+	session, err := newPerfSession(target)
+	fatalIf(probe.NewError(err), "Unable to initialize admin client")
+	ctx, cancel := context.WithCancel(globalContext)
+	defer cancel()
+	interactive, verbose := isInteractiveUI(), cliCtx.Bool("verbose")
+	quiet := cliBoolFlag(cliCtx, "quiet")
+	var results []PerfTestResult
+	for _, test := range tests {
+		if ctx.Err() != nil {
+			return exitStatus(globalCancelExitStatus)
+		}
+		var r PerfTestResult
+		if interactive {
+			r = session.interactive(ctx, cancel, test, defaultRun, verbose)
+		} else {
+			r = session.collect(ctx, test, defaultRun, nil)
+		}
+		if ctx.Err() != nil {
+			return exitStatus(globalCancelExitStatus)
+		}
+		results = append(results, r)
+		switch {
+		case globalJSON:
+			printMsg(convertPerfResult(r))
+		case !interactive && !quiet:
+			ui := speedTestUI{result: r, verbose: verbose}
+			console.Print(ui.View())
+		case quiet && r.Skipped != "":
+			fmt.Fprintln(os.Stderr, "Skipped:", r.Skipped)
+		case quiet && r.Err != "":
+			fmt.Fprintf(os.Stderr, "%s: %s\n", r.Type.Name(), r.Err)
+		}
+	}
+	report := convertPerfResults(results)
+	if !globalJSON {
+		if ctx.Err() != nil {
+			return exitStatus(globalCancelExitStatus)
+		}
+		alias, _ := url2Alias(target)
+		info, err := session.clusterInfo(ctx, alias)
+		if ctx.Err() != nil {
+			return exitStatus(globalCancelExitStatus)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: omitting cluster.info: %s\n", scrubSecretsFromOutput(perfErrorText(err, "ServerInfo")))
+		}
+		name := fmt.Sprintf("%s-perf_%s", filepath.Clean(alias), UTCNow().Format("20060102150405"))
+		if err := savePerfReport(report, name, info); err != nil {
+			fmt.Fprintln(os.Stderr, scrubSecretsFromOutput(err.Error()))
+			return exitStatus(globalErrorExitStatus)
+		}
+		console.Infof("Performance report saved at %s.zip\n", name)
+	}
+	if report.Error != "" {
+		return exitStatus(globalErrorExitStatus)
+	}
+	return nil
+}
+
+func (s *perfSession) clusterInfo(parent context.Context, alias string) (*ClusterRegistrationInfo, error) {
+	ctx, cancel := context.WithTimeout(parent, perfPhaseGrace)
+	defer cancel()
+	s.identity.ctx = ctx
+	info, err := s.admin.ServerInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if len(info.Servers) == 0 {
+		return nil, errors.New("ServerInfo returned no servers")
+	}
+	reg := GetClusterRegInfo(info, alias)
+	return &reg, nil
 }
 
 func writeJSONObjToZip(zipWriter *zip.Writer, obj any, filename string) error {
-	writer, e := zipWriter.Create(filename)
-	if e != nil {
-		return e
+	writer, err := zipWriter.Create(filename)
+	if err != nil {
+		return err
 	}
-
 	return gojson.NewEncoder(writer).Encode(obj)
 }
 
-// compress MinIO performance output
-func zipPerfResult(perfOutput PerfTestOutput, resultFilename string, regInfo ClusterRegistrationInfo) (string, error) {
-	// Create perf results zip file
-	tmpArchive, e := os.CreateTemp("", "mc-perf-*.zip")
-
-	if e != nil {
-		return "", e
+func writePerfArchive(dst io.WriteCloser, report PerfTestOutput, name string, info *ClusterRegistrationInfo) error {
+	z := zip.NewWriter(dst)
+	err := writeJSONObjToZip(z, report, name+".json")
+	if err == nil && info != nil {
+		err = writeJSONObjToZip(z, info, "cluster.info")
 	}
-	defer tmpArchive.Close()
+	return errors.Join(err, z.Close(), dst.Close())
+}
 
-	zipWriter := zip.NewWriter(tmpArchive)
-	defer zipWriter.Close()
-
-	e = writeJSONObjToZip(zipWriter, perfOutput, resultFilename)
-	if e != nil {
-		return "", e
+func savePerfReport(report PerfTestOutput, name string, info *ClusterRegistrationInfo) error {
+	tmp, err := os.CreateTemp("", "mc-perf-*.zip")
+	if err != nil {
+		return err
 	}
-
-	e = writeJSONObjToZip(zipWriter, regInfo, "cluster.info")
-	if e != nil {
-		return "", e
+	if err = writePerfArchive(tmp, report, filepath.Base(name), info); err != nil {
+		_ = os.Remove(tmp.Name())
+		return fmt.Errorf("writing performance report: %w", err)
 	}
-
-	return tmpArchive.Name(), nil
+	dest := name + ".zip"
+	if err = moveFileWithFlags(tmp.Name(), dest, os.O_EXCL); err != nil {
+		return fmt.Errorf("unable to move %s to %s: %w", tmp.Name(), dest, err)
+	}
+	return nil
 }

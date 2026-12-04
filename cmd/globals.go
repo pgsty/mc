@@ -25,7 +25,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -77,7 +76,6 @@ var (
 	globalNoColor      = false               // No Color flag set via command line
 	globalInsecure     = false               // Insecure flag set via command line
 	globalResolvers    map[string]netip.Addr // Custom mappings from HOST[:PORT] to IP
-	globalAirgapped    = false               // Airgapped flag set via command line
 	globalSubnetConfig []madmin.SubsysConfig // Subnet config
 
 	// GlobalDevMode is set to true if the program is running in development mode
@@ -85,9 +83,6 @@ var (
 
 	// GlobalTrapSignals is set to true if need to trap the registered signals and cancel the global context.
 	GlobalTrapSignals = true
-
-	// GlobalSubnetProxyURL is the proxy to be used for communication with subnet
-	GlobalSubnetProxyURL *url.URL
 
 	globalConnReadDeadline  time.Duration
 	globalConnWriteDeadline time.Duration
@@ -134,24 +129,35 @@ func setGlobalsFromContext(ctx *cli.Context) error {
 	return nil
 }
 
+// cliBoolFlag reports whether a boolean flag is set on ctx or any ancestor
+// command; cli.Context.GlobalBool only checks the immediate parent.
+func cliBoolFlag(ctx *cli.Context, name string) bool {
+	for ; ctx != nil; ctx = ctx.Parent() {
+		if ctx.Bool(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // Set global states. NOTE: It is deliberately kept monolithic to ensure we dont miss out any flags.
 func applyGlobalsFromContext(ctx *cli.Context) error {
-	quiet := ctx.Bool("quiet") || ctx.GlobalBool("quiet")
-	debug := ctx.Bool("debug") || ctx.GlobalBool("debug")
-	json := ctx.Bool("json") || ctx.GlobalBool("json")
-	noColor := ctx.Bool("no-color") || ctx.GlobalBool("no-color")
-	insecure := ctx.Bool("insecure") || ctx.GlobalBool("insecure")
-	devMode := ctx.Bool("dev") || ctx.GlobalBool("dev")
-	airgapped := ctx.Bool("airgap") || ctx.GlobalBool("airgap")
+	// The offline compatibility flag can still appear in diagnostics.
+	registerSecretFlags(ctx, "api-key")
+	quiet := cliBoolFlag(ctx, "quiet")
+	debug := cliBoolFlag(ctx, "debug")
+	json := cliBoolFlag(ctx, "json")
+	noColor := cliBoolFlag(ctx, "no-color")
+	insecure := cliBoolFlag(ctx, "insecure")
+	devMode := cliBoolFlag(ctx, "dev")
 
 	globalQuiet = globalQuiet || quiet
 	globalDebug = globalDebug || debug
-	globalJSONLine = !isTerminal() && json
 	globalJSON = globalJSON || json
+	globalJSONLine = !isTerminal() && globalJSON
 	globalNoColor = globalNoColor || noColor || globalJSONLine
 	globalInsecure = globalInsecure || insecure
 	GlobalDevMode = GlobalDevMode || devMode
-	globalAirgapped = globalAirgapped || airgapped
 
 	// Disable colorified messages if requested.
 	if globalNoColor || globalQuiet {

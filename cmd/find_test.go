@@ -45,7 +45,7 @@ func TestFindInvalidRegexCLI(t *testing.T) {
 		{"valid", dir, `.*match\.txt$`, 0, "match.txt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "find", tc.target, "--regex", tc.regex)
+			result := runCLI(t, "http://localhost", nil, "--json", "find", tc.target, "--regex", tc.regex)
 			if result.exitCode != tc.wantExit || !bytes.Contains(result.stdout, []byte(tc.want)) || bytes.Contains(result.stderr, []byte("panic")) {
 				t.Fatalf("exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 			}

@@ -58,7 +58,7 @@ func TestAdminInfoExitStatus(t *testing.T) {
 			if tc.json {
 				args = append([]string{"--json"}, args...)
 			}
-			result := runChecksumVerifyCLI(t, server.URL, nil, args...)
+			result := runCLI(t, server.URL, nil, args...)
 			if result.exitCode != tc.wantExit {
 				t.Fatalf("exit=%d, want %d; stdout=%s stderr=%s", result.exitCode, tc.wantExit, result.stdout, result.stderr)
 			}

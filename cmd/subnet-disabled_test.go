@@ -19,9 +19,17 @@
 package cmd
 
 import (
-	"io"
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"strings"
 	"testing"
+
+	"github.com/minio/cli"
 )
 
 // The Silo fork ships permanently offline: no code path may contact MinIO
@@ -34,19 +42,49 @@ func TestSubnetServicesDisabled(t *testing.T) {
 	}
 }
 
-func TestSubnetRequestsReturnDisabledError(t *testing.T) {
-	// The URL must never be contacted; using an unroutable address makes an
-	// accidental regression fail loudly instead of silently succeeding.
-	const unroutable = "http://192.0.2.1/api/test"
+func TestSubnetDisabledCommandsReturnExitError(t *testing.T) {
+	tests := []struct {
+		name   string
+		action func(*cli.Context) error
+		args   []string
+	}{
+		{name: "license register", action: mainLicenseRegister, args: []string{"mysilo"}},
+		{name: "license update renew", action: mainLicenseUpdate, args: []string{"mysilo"}},
+		{name: "support upload", action: mainSupportUpload, args: []string{"mysilo", "diag.gz"}},
+		{name: "support proxy set", action: mainSupportProxySet, args: []string{"mysilo", "http://127.0.0.1:8080"}},
+		{name: "support callhome enable", action: mainCallhome, args: []string{"enable", "mysilo"}},
+	}
 
-	if _, e := subnetGetReq(unroutable, nil); e == nil || e.Error() != subnetDisabledMessage {
-		t.Fatalf("subnetGetReq error = %v, want %q", e, subnetDisabledMessage)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			set := flag.NewFlagSet(tc.name, flag.ContinueOnError)
+			if err := set.Parse(tc.args); err != nil {
+				t.Fatalf("parse args: %v", err)
+			}
+			ctx := cli.NewContext(cli.NewApp(), set, nil)
+			err := tc.action(ctx)
+			if err == nil {
+				t.Fatalf("%s unexpectedly succeeded", tc.name)
+			}
+			exitErr, ok := err.(cli.ExitCoder)
+			if !ok {
+				t.Fatalf("%s returned %T, want cli.ExitCoder", tc.name, err)
+			}
+			if exitErr.ExitCode() != globalErrorExitStatus {
+				t.Fatalf("%s exit code = %d, want %d", tc.name, exitErr.ExitCode(), globalErrorExitStatus)
+			}
+		})
 	}
-	if _, e := subnetHeadReq(unroutable, nil); e == nil || e.Error() != subnetDisabledMessage {
-		t.Fatalf("subnetHeadReq error = %v, want %q", e, subnetDisabledMessage)
+
+	var msg disabledUpdateMessage
+	if err := json.Unmarshal([]byte((disabledUpdateMessage{
+		Status:  "error",
+		Message: subnetDisabledMessage,
+	}).JSON()), &msg); err != nil {
+		t.Fatalf("disabled SUBNET JSON is invalid: %v", err)
 	}
-	if _, e := SubnetPostReq(unroutable, nil, nil); e == nil || e.Error() != subnetDisabledMessage {
-		t.Fatalf("SubnetPostReq error = %v, want %q", e, subnetDisabledMessage)
+	if msg.Status != "error" || msg.Message != subnetDisabledMessage {
+		t.Fatalf("disabled SUBNET JSON = %#v", msg)
 	}
 }
 
@@ -68,25 +106,39 @@ func TestFreshConfigHasNoThirdPartyDemoAlias(t *testing.T) {
 	}
 }
 
-func TestEncryptedUploadRequiresAnExplicitKey(t *testing.T) {
-	// Encryption must never fall back to a vendor key: data the operator
-	// cannot decrypt is not a local artifact. With no PubKey configured the
-	// encrypted path has no recipient and must fail closed.
-	up := &SubnetFileUploader{AutoEncrypt: true, FilePath: "testdata/undelivered.txt"}
-	req, e := up.subnetUploadReq()
-	if e != nil {
-		t.Fatalf("subnetUploadReq() = %v, want a request whose body fails closed", e)
-	}
-	if _, e = io.ReadAll(req.Body); e == nil {
-		t.Fatal("encrypted upload body succeeded without a public key; it must fail closed")
-	}
-}
-
 func TestAGPLMessageHasNoCommercialPitch(t *testing.T) {
 	msg := getAGPLMessage()
 	for _, needle := range []string{"min.io", "commercial", "subscription"} {
 		if strings.Contains(strings.ToLower(msg), needle) {
 			t.Fatalf("getAGPLMessage() contains %q; commercial upsell text must not appear: %q", needle, msg)
+		}
+	}
+}
+
+func TestOfflineAPIKeyScrubbingCLI(t *testing.T) {
+	const fixture = "local-fixture-value"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request, err := httputil.DumpRequest(r, true)
+		if err != nil || bytes.Contains(request, []byte(fixture)) || r.URL.Path != perfBase+"/drive" {
+			t.Error("unexpected request or compatibility value on wire")
+		}
+		fmt.Fprintf(w, `{"endpoint":"node","string":"disk failure %s"}`, fixture)
+	}))
+	defer server.Close()
+	for _, viaEnv := range []bool{false, true} {
+		args := []string{"--json", "support", "perf", "drive", "b4", "--debug"}
+		var env []string
+		if viaEnv {
+			env = []string{"_MC_SUBNET_API_KEY=" + fixture}
+		} else {
+			args = append(args, "--api-key", fixture)
+		}
+		r := runCLI(t, server.URL, env, args...)
+		if r.exitCode != 1 || bytes.Contains(r.stdout, []byte(fixture)) || bytes.Contains(r.stderr, []byte(fixture)) {
+			t.Fatalf("compatibility key scrubbing failed (environment=%t)", viaEnv)
+		}
+		if docs := perfDocuments(t, r.stdout); len(docs) != 1 || !strings.Contains(docs[0].Error, "disk failure "+redactedMarker) {
+			t.Fatal("missing redacted drive diagnostic")
 		}
 	}
 }

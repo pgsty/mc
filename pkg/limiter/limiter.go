@@ -19,77 +19,80 @@
 package limiter
 
 import (
+	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 
-	"github.com/juju/ratelimit"
+	"golang.org/x/time/rate"
 )
 
 type limiter struct {
-	upload    *ratelimit.Bucket
-	download  *ratelimit.Bucket
-	transport http.RoundTripper // HTTP transport that needs to be intercepted
+	upload, download *rate.Limiter
+	transport        http.RoundTripper
 }
 
-func (l limiter) limitReader(r io.Reader, b *ratelimit.Bucket) io.Reader {
-	if b == nil {
-		return r
+type limitedBody struct {
+	io.ReadCloser
+	ctx    context.Context
+	cancel context.CancelFunc
+	bucket *rate.Limiter
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
 	}
-	return ratelimit.Reader(r, b)
+	n, err := b.ReadCloser.Read(p[:min(len(p), b.bucket.Burst())])
+	if n > 0 && b.bucket.WaitN(b.ctx, n) != nil {
+		// Reads fit the burst, so WaitN either saw cancellation or refused
+		// a wait that would miss the deadline. Returning before cancellation
+		// would let the HTTP client retry the same request.
+		<-b.ctx.Done()
+		return 0, b.ctx.Err()
+	}
+	return n, err
 }
 
-// RoundTrip executes user provided request and response hooks for each HTTP call.
-func (l limiter) RoundTrip(req *http.Request) (res *http.Response, err error) {
+func (b *limitedBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
+func limitBody(ctx context.Context, body io.ReadCloser, bucket *rate.Limiter) io.ReadCloser {
+	ctx, cancel := context.WithCancel(ctx)
+	return &limitedBody{ReadCloser: body, ctx: ctx, cancel: cancel, bucket: bucket}
+}
+
+func (l limiter) RoundTrip(req *http.Request) (*http.Response, error) {
 	if l.transport == nil {
-		return nil, errors.New("Invalid Argument")
+		return nil, errors.New("missing transport")
 	}
-
-	type readCloser struct {
-		io.Reader
-		io.Closer
+	if l.upload != nil && req.Body != nil && req.Body != http.NoBody {
+		// Copy only the request struct. Its body may fill in the original
+		// Trailer map while streaming the last bytes.
+		out := *req
+		out.Body = limitBody(req.Context(), req.Body, l.upload)
+		req = &out
 	}
-
-	if req.Body != nil {
-		req.Body = &readCloser{
-			Reader: l.limitReader(req.Body, l.upload),
-			Closer: req.Body,
-		}
+	res, err := l.transport.RoundTrip(req)
+	if l.download != nil && res != nil && res.Body != nil && res.Body != http.NoBody {
+		res.Body = limitBody(req.Context(), res.Body, l.download)
 	}
-
-	res, err = l.transport.RoundTrip(req)
-	if res != nil && res.Body != nil {
-		res.Body = &readCloser{
-			Reader: l.limitReader(res.Body, l.download),
-			Closer: res.Body,
-		}
-	}
-
 	return res, err
 }
 
-// New return a ratelimited transport
+// New shares a one-second burst for each direction across requests.
 func New(uploadLimit, downloadLimit int64, transport http.RoundTripper) http.RoundTripper {
-	if uploadLimit == 0 && downloadLimit == 0 {
+	if uploadLimit <= 0 && downloadLimit <= 0 {
 		return transport
 	}
-
-	var (
-		uploadBucket   *ratelimit.Bucket
-		downloadBucket *ratelimit.Bucket
-	)
-
-	if uploadLimit > 0 {
-		uploadBucket = ratelimit.NewBucketWithRate(float64(uploadLimit), uploadLimit)
+	newBucket := func(n int64) *rate.Limiter {
+		if n <= 0 {
+			return nil
+		}
+		return rate.NewLimiter(rate.Limit(n), int(min(n, int64(math.MaxInt))))
 	}
-
-	if downloadLimit > 0 {
-		downloadBucket = ratelimit.NewBucketWithRate(float64(downloadLimit), downloadLimit)
-	}
-
-	return &limiter{
-		upload:    uploadBucket,
-		download:  downloadBucket,
-		transport: transport,
-	}
+	return &limiter{upload: newBucket(uploadLimit), download: newBucket(downloadLimit), transport: transport}
 }

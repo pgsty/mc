@@ -121,7 +121,7 @@ func TestAccesskeyEditPolicyCLI(t *testing.T) {
 					args = append(args, "--policy", filename)
 				}
 				args = append(args, "b4", "test-access-key")
-				result := runChecksumVerifyCLI(t, server.URL, nil, args...)
+				result := runCLI(t, server.URL, nil, args...)
 				if tc.wantError != "" {
 					output := string(result.stdout) + string(result.stderr)
 					if result.exitCode != 1 || requests.Load() != 0 || !strings.Contains(output, tc.wantError) {
@@ -172,7 +172,7 @@ func TestNamedPolicyWriteCLI(t *testing.T) {
 			if err := os.WriteFile(filename, []byte(tc.document), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			result := runChecksumVerifyCLI(t, server.URL, nil, "admin", "policy", "create", "b4", "test-policy", filename)
+			result := runCLI(t, server.URL, nil, "admin", "policy", "create", "b4", "test-policy", filename)
 			if tc.wantError != "" {
 				output := string(result.stdout) + string(result.stderr)
 				if result.exitCode != 1 || requests.Load() != 0 || !strings.Contains(output, tc.wantError) {

@@ -19,126 +19,56 @@ package cmd
 
 import (
 	"context"
-	"os"
+	"net/url"
+	"slices"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/dustin/go-humanize"
-	"github.com/minio/cli"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/mc/pkg/probe"
 )
 
-func mainAdminSpeedTestDrive(ctx *cli.Context, aliasedURL string, outCh chan<- PerfTestResult) error {
-	client, perr := newAdminClient(aliasedURL)
-	if perr != nil {
-		fatalIf(perr.Trace(aliasedURL), "Unable to initialize admin client.")
-		return nil
+func (s *perfSession) drive(ctx context.Context, q url.Values, defaultRun bool, m *perfMeasurement) error {
+	resp, err := s.post(ctx, "/drive", q)
+	if err != nil {
+		return err
 	}
-
-	ctxt, cancel := context.WithCancel(globalContext)
-	defer cancel()
-
-	blocksize, e := humanize.ParseBytes(ctx.String("blocksize"))
-	if e != nil {
-		fatalIf(probe.NewError(e), "Unable to parse blocksize")
-		return nil
-	}
-	if blocksize <= 0 {
-		fatalIf(errInvalidArgument(), "blocksize cannot be <= 0")
-		return nil
-	}
-
-	filesize, e := humanize.ParseBytes(ctx.String("filesize"))
-	if e != nil {
-		fatalIf(probe.NewError(e), "Unable to parse filesize")
-		return nil
-	}
-	if filesize <= 0 {
-		fatalIf(errInvalidArgument(), "filesize cannot be <= 0")
-		return nil
-	}
-
-	serial := ctx.Bool("serial")
-
-	resultCh, e := client.DriveSpeedtest(ctxt, madmin.DriveSpeedTestOpts{
-		Serial:    serial,
-		BlockSize: blocksize,
-		FileSize:  filesize,
-	})
-
-	if globalJSON {
-		if e != nil {
-			printMsg(convertPerfResult(PerfTestResult{
-				Type:  DrivePerfTest,
-				Err:   e.Error(),
-				Final: true,
-			}))
-
-			return nil
-		}
-
-		var results []madmin.DriveSpeedTestResult
-		for result := range resultCh {
-			if result.Version != "" {
-				results = append(results, result)
-			}
-		}
-		printMsg(convertPerfResult(PerfTestResult{
-			Type:        DrivePerfTest,
-			DriveResult: results,
-			Final:       true,
-		}))
-
-		return nil
-	}
-
-	done := make(chan struct{})
-
-	p := tea.NewProgram(initSpeedTestUI())
-	go func() {
-		if _, e := p.Run(); e != nil {
-			os.Exit(1)
-		}
-		close(done)
-	}()
-
-	go func() {
-		if e != nil {
-			r := PerfTestResult{
-				Type:  DrivePerfTest,
-				Err:   e.Error(),
-				Final: true,
-			}
-			p.Send(r)
-			if outCh != nil {
-				outCh <- r
-			}
+	defer resp.Body.Close()
+	// SILO reports dperf's unsupported-platform result on each drive in a
+	// successful HTTP stream. Decide only after every node and the final EOF.
+	onlyUnsupported := defaultRun
+	err = readPerfFrames(resp.Body, false, func(node *madmin.DriveSpeedTestResult) {
+		node.DrivePerf = slices.DeleteFunc(node.DrivePerf, func(d madmin.DrivePerf) bool { return d == (madmin.DrivePerf{}) })
+		if node.Version == "" && node.Endpoint == "" && node.Error == "" && len(node.DrivePerf) == 0 {
 			return
 		}
-
-		var results []madmin.DriveSpeedTestResult
-		for result := range resultCh {
-			if result.Version != "" {
-				results = append(results, result)
-			} else {
-				p.Send(PerfTestResult{
-					Type:        DrivePerfTest,
-					DriveResult: []madmin.DriveSpeedTestResult{},
-				})
+		if node.Error != "" || len(node.DrivePerf) == 0 {
+			onlyUnsupported = false
+		}
+		node.Endpoint = scrubSecretsFromOutput(node.Endpoint)
+		node.Error = scrubSecretsFromOutput(node.Error)
+		if len(node.DrivePerf) == 0 && node.Error == "" {
+			node.Error = "no drive measurements"
+		}
+		m.problem(node.Endpoint, node.Error)
+		for i := range node.DrivePerf {
+			d := &node.DrivePerf[i]
+			if d.Error != "not implemented" || d.Path == "" || d.ReadThroughput != 0 || d.WriteThroughput != 0 {
+				onlyUnsupported = false
 			}
+			d.Path = scrubSecretsFromOutput(d.Path)
+			d.Error = scrubSecretsFromOutput(d.Error)
+			m.problem(d.Path, d.Error)
 		}
-		r := PerfTestResult{
-			Type:        DrivePerfTest,
-			DriveResult: results,
-			Final:       true,
-		}
-		p.Send(r)
-		if outCh != nil {
-			outCh <- r
-		}
-	}()
-
-	<-done
-
+		m.result.DriveResult = append(m.result.DriveResult, *node)
+		m.snapshot()
+	})
+	if err != nil {
+		return err
+	}
+	if len(m.result.DriveResult) == 0 {
+		return errNoPerfSamples
+	}
+	if onlyUnsupported {
+		m.result.Skipped = "drive: not implemented"
+		m.reasons = nil
+	}
 	return nil
 }

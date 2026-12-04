@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/minio/mc/pkg/probe"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -55,7 +56,7 @@ type transportCacheKey struct {
 	rootCAs                     *x509.CertPool
 	proxy                       httpproxy.Config
 	tls, insecure, notify       bool
-	trace                       string
+	trace                       bool
 	readDeadline, writeDeadline time.Duration
 	uploadLimit, downloadLimit  int64
 }
@@ -98,9 +99,7 @@ func snapshotTransport(config *Config, useTLS bool) transportSettings {
 		customHeader: globalCustomHeader,
 		resolvers:    globalResolvers,
 	}
-	if config.Debug && (strings.EqualFold(config.Signature, "s3v4") || strings.EqualFold(config.Signature, "s3v2")) {
-		settings.key.trace = strings.ToLower(config.Signature)
-	}
+	settings.key.trace = config.Debug && (strings.EqualFold(config.Signature, "s3v4") || strings.EqualFold(config.Signature, "s3v2"))
 	return settings
 }
 
@@ -149,27 +148,28 @@ func snapshotClient(config *Config, endpoint string, secure bool) (clientSetting
 }
 
 func (s *clientSettings) transportAndCredentials() (http.RoundTripper, *credentials.Credentials) {
-	s.transport = s.transport.clone()
-	var credentialTransport http.RoundTripper
-	if s.config.Transport == nil && s.config.Debug && s.key.provider.mode != "" {
-		// STS error bodies can reflect tokens from POST bodies, which the
-		// generic header/query trace redactor cannot recognize.
-		c := s.config
-		c.Debug = false
-		settings := s.transport
-		settings.key.notify = false
-		c.initTransportWithSettings(false, settings)
-		credentialTransport = c.Transport
-	}
-	if s.config.Transport == nil {
-		s.config.initTransportWithSettings(true, s.transport)
-	}
-	transport := s.config.Transport
-	if credentialTransport == nil {
-		credentialTransport = transport
-	}
-	providers := s.key.provider.providers(s.key, credentialTransport)
+	transport, providers := s.transportAndProviders()
 	return transport, credentials.NewChainCredentials(providers)
+}
+
+func (s *clientSettings) transportAndProviders() (http.RoundTripper, []credentials.Provider) {
+	s.transport = s.transport.clone()
+	transport := s.config.Transport
+	credentialTransport := transport
+	if transport == nil {
+		base := s.config.buildBaseTransport(s.transport)
+		transport = s.config.wrapTransport(base, s.transport)
+		s.config.Transport = transport
+		if s.config.Debug && s.key.provider.mode != "" {
+			// STS error bodies can reflect tokens from POST bodies, which the
+			// generic header/query trace redactor cannot recognize. Share the
+			// underlying connection pool without the debug tracer wrapper.
+			credentialTransport = gzhttp.Transport(base)
+		} else {
+			credentialTransport = transport
+		}
+	}
+	return transport, s.key.provider.providers(s.key, credentialTransport)
 }
 
 type cachedClient[T any] struct {

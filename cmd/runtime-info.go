@@ -38,6 +38,11 @@ var isTerminal = func() bool {
 	return isatty.IsTerminal(os.Stdout.Fd()) && isatty.IsTerminal(os.Stderr.Fd())
 }
 
+// isInteractiveUI reports whether an interactive BubbleTea UI should run.
+func isInteractiveUI() bool {
+	return !globalJSON && !globalQuiet && isTerminal() && isatty.IsTerminal(os.Stdin.Fd())
+}
+
 // mcVersionToReleaseTime - parses a standard official release
 // mc --version string.
 //

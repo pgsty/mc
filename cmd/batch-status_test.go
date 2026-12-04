@@ -22,7 +22,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,7 +39,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 type batchStatusFixture struct {
@@ -127,13 +128,13 @@ func batchStatusTestSample(status string) madmin.RealtimeMetrics {
 	return sample
 }
 
-func runBatchStatusCLI(t *testing.T, endpoint string, jsonMode bool) checksumVerifyCLIResult {
+func runBatchStatusCLI(t *testing.T, endpoint string, jsonMode bool) cliResult {
 	t.Helper()
 	args := []string{"batch", "status", "b4", "job"}
 	if jsonMode {
 		args = append([]string{"--json"}, args...)
 	}
-	command := checksumVerifyCLICommand(t, endpoint, nil, args...)
+	command := cliCommand(t, endpoint, nil, args...)
 	var stdout, stderr bytes.Buffer
 	command.Stdout, command.Stderr = &stdout, &stderr
 	if err := command.Start(); err != nil {
@@ -157,7 +158,7 @@ func runBatchStatusCLI(t *testing.T, endpoint string, jsonMode bool) checksumVer
 		}
 		code = exit.ExitCode()
 	}
-	return checksumVerifyCLIResult{exitCode: code, stdout: stdout.Bytes(), stderr: stderr.Bytes()}
+	return cliResult{exitCode: code, stdout: stdout.Bytes(), stderr: stderr.Bytes()}
 }
 
 func batchStatusRecords(t *testing.T, output []byte) []batchJobStatusMessage {
@@ -235,7 +236,7 @@ func TestBatchStatusCLIWaitsForMetrics(t *testing.T) {
 	}
 }
 
-func assertBatchStatusResult(t *testing.T, result checksumVerifyCLIResult, jsonMode bool, wantExit int, wantStatus, wantCause string) {
+func assertBatchStatusResult(t *testing.T, result cliResult, jsonMode bool, wantExit int, wantStatus, wantCause string) {
 	t.Helper()
 	if result.exitCode != wantExit {
 		t.Fatalf("exit=%d want=%d stdout=%s stderr=%s", result.exitCode, wantExit, result.stdout, result.stderr)
@@ -557,16 +558,11 @@ func TestBatchStatusMissingMetricsDeadline(t *testing.T) {
 					}
 				},
 			})
-			client, err := madmin.NewWithOptions(strings.TrimPrefix(server.URL, "http://"), &madmin.Options{
-				Creds: credentials.NewStaticV4("access", "secret", ""),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			client := newTestAdminClient(t, server.URL)
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			var records []batchJobStatusMessage
-			err = watchBatchJobStatus(ctx, client, "job", 100*time.Millisecond, func(msg batchJobStatusMessage) {
+			err := watchBatchJobStatus(ctx, client, "job", 100*time.Millisecond, func(msg batchJobStatusMessage) {
 				records = append(records, msg)
 			})
 			if tc.wantStatus != "" {
@@ -626,7 +622,7 @@ func TestBatchStatusCLICancel(t *testing.T) {
 				if jsonMode {
 					args = append(args, "--json") // Also exercise the leaf flag.
 				}
-				command := checksumVerifyCLICommand(t, server.URL, nil, args...)
+				command := cliCommand(t, server.URL, nil, args...)
 				var stdout, stderr bytes.Buffer
 				command.Stdout, command.Stderr = &stdout, &stderr
 				if err := command.Start(); err != nil {
@@ -684,13 +680,8 @@ func TestBatchStatusContextCancellation(t *testing.T) {
 				fixture.describe, fixture.status = batchStatusNoSuchJob, block
 			}
 			server := newBatchStatusServer(t, fixture)
-			client, err := madmin.NewWithOptions(strings.TrimPrefix(server.URL, "http://"), &madmin.Options{
-				Creds: credentials.NewStaticV4("access", "secret", ""),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = watchBatchJobStatus(ctx, client, "job", time.Second, func(msg batchJobStatusMessage) {
+			client := newTestAdminClient(t, server.URL)
+			err := watchBatchJobStatus(ctx, client, "job", time.Second, func(msg batchJobStatusMessage) {
 				t.Errorf("unexpected output after cancellation: %+v", msg)
 			})
 			if !errors.Is(err, context.Canceled) {
@@ -778,7 +769,7 @@ func TestBatchStatusUIMissingDetails(t *testing.T) {
 		if view := model.View(); !strings.Contains(view, "pending") || !strings.Contains(view, "queued") {
 			t.Errorf("missing pending explanation: %q", view)
 		}
-		_, quit := model.Update(batchStatusMessage(madmin.JobMetric{JobID: "job", JobType: jobType, Failed: true}))
+		_, quit := model.Update(newBatchStatusMessage(madmin.JobMetric{JobID: "job", JobType: jobType, Failed: true}, nil))
 		if view := model.View(); !strings.Contains(view, "failed") || quit == nil {
 			t.Errorf("missing failed state or quit command: %q", view)
 		}
@@ -792,5 +783,617 @@ func TestBatchStatusUIMissingDetails(t *testing.T) {
 	_, quit = model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	if !model.canceled || quit == nil {
 		t.Error("UI must stop on user cancellation")
+	}
+}
+
+func TestBatchStatusPausedResumesWithoutStaleDetails(t *testing.T) {
+	var phase atomic.Int32
+	base := batchStatusTestMetric("in-progress")
+	metric := func(state int32) madmin.JobMetric {
+		job := base
+		job.LastUpdate = base.LastUpdate.Add(time.Duration(state) * time.Second)
+		job.Complete = state == 2
+		return job
+	}
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: func(w http.ResponseWriter, r *http.Request) {
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				sample := batchStatusTestSample("in-progress")
+				sample.Aggregated.BatchJobs.Jobs["job"] = metric(phase.Load())
+				_ = json.NewEncoder(w).Encode(sample)
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		},
+		status: func(w http.ResponseWriter, _ *http.Request) {
+			state := phase.Load()
+			status := map[string]any{"jobID": "job", "lastUpdate": metric(state).LastUpdate, "complete": state == 2}
+			if state == 0 {
+				status["pausedReason"] = "authorization plugin unavailable"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"LastMetric": status})
+		},
+	})
+	client := newTestAdminClient(t, server.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
+	defer cancel()
+	paused, resumed, finished := 0, false, false
+	err := watchBatchJobStatus(ctx, client, "job", batchStatusIdleTimeout, func(msg batchJobStatusMessage) {
+		switch msg.Status {
+		case "paused":
+			paused++
+			if msg.Metric.Complete || msg.Metric.Failed || msg.Details == nil || msg.Details.PausedReason == "" {
+				t.Errorf("pause became terminal or lost reason: %+v", msg)
+			}
+			// The next live sample with the same timestamp must retain the
+			// pause. Only fresh progress permits clearing it.
+			if paused == 2 {
+				phase.Store(1)
+			}
+		case "in-progress":
+			if paused == 1 {
+				t.Error("unchanged live metric cleared the pause")
+			}
+			if paused >= 2 {
+				resumed = true
+				if msg.Details != nil && msg.Details.PausedReason != "" {
+					t.Error("stale pause attached to resumed progress")
+				}
+				phase.Store(2)
+			}
+		case "complete":
+			finished = true
+		}
+	})
+	if err != nil || paused < 2 || !resumed || !finished {
+		t.Fatalf("err=%v paused=%d resumed=%t finished=%t", err, paused, resumed, finished)
+	}
+}
+
+func TestBatchStatusPersistedPausedAndFailedReasons(t *testing.T) {
+	for _, state := range []string{"paused", "failed"} {
+		t.Run(state, func(t *testing.T) {
+			server := newBatchStatusServer(t, batchStatusFixture{
+				describe: batchStatusNoSuchJob,
+				status: func(w http.ResponseWriter, _ *http.Request) {
+					field := "pausedReason"
+					if state == "failed" {
+						field = "failureReason"
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"LastMetric": map[string]any{
+						"jobID": "job", "failed": state == "failed", field: "test reason",
+					}})
+				},
+			})
+			result := runBatchStatusCLI(t, server.URL, true)
+			records := batchStatusRecords(t, result.stdout)
+			if len(records) == 0 || records[0].Status != state || records[0].Details == nil {
+				t.Fatalf("missing %s: %s", state, result.stdout)
+			}
+			if state == "paused" && (result.exitCode == 0 || records[0].Metric.Failed || !strings.Contains(string(result.stdout), "persisted status is still paused")) {
+				t.Fatalf("pause reported as a terminal result: %s", result.stdout)
+			}
+			if state == "failed" && result.exitCode != 0 {
+				t.Fatalf("failed result was not retrieved: %s", result.stdout)
+			}
+			model := initBatchJobMetricsUI("job")
+			_, quit := model.Update(records[0])
+			if (quit != nil) != (state == "failed") || !strings.Contains(model.View(), "test reason") || !strings.Contains(model.View(), state) {
+				t.Errorf("UI lost state or reason: %s", model.View())
+			}
+		})
+	}
+}
+
+func TestBatchStatusTerminalRejectsStaleDetails(t *testing.T) {
+	for _, body := range []string{
+		`{"LastMetric":{"jobID":"other","complete":true,"keysRefused":10}}`,
+		`{"LastMetric":{"jobID":"job","complete":true,"lastUpdate":"1970-01-01T00:01:41Z","keysRefused":10}}`,
+		`{"LastMetric":{"jobID":"job","complete":false,"lastUpdate":"1970-01-01T00:01:42Z","pausedReason":"stale pause"}}`,
+		`{"LastMetric":{"jobID":"job","complete":true,"failed":true,"lastUpdate":"1970-01-01T00:01:42Z","keysRefused":10}}`,
+	} {
+		server := newBatchStatusServer(t, batchStatusFixture{
+			metrics: func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(batchStatusTestSample("complete"))
+			},
+			status: func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) },
+		})
+		result := runBatchStatusCLI(t, server.URL, true)
+		records := batchStatusRecords(t, result.stdout)
+		if result.exitCode != 0 || len(records) != 1 || records[0].Status != "complete" || records[0].Details != nil || records[0].DetailsUnavailable == "" {
+			t.Errorf("stale details changed terminal result: %s", result.stdout)
+		}
+	}
+}
+
+func TestBatchStatusTerminalDetailsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(batchStatusTestSample("complete"))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		},
+		status: func(_ http.ResponseWriter, r *http.Request) {
+			cancel()
+			<-r.Context().Done()
+		},
+	})
+	client := newTestAdminClient(t, server.URL)
+	if err := watchBatchJobStatus(ctx, client, "job", time.Second, func(msg batchJobStatusMessage) {
+		t.Errorf("emitted after canceled details request: %+v", msg)
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want cancellation", err)
+	}
+}
+
+func TestBatchStatusFallbackRejectsOlderTerminal(t *testing.T) {
+	for _, jsonMode := range []bool{false, true} {
+		for _, terminal := range []string{"complete", "failed"} {
+			t.Run(terminal+"/json="+fmt.Sprint(jsonMode), func(t *testing.T) {
+				server := newBatchStatusServer(t, batchStatusFixture{
+					metrics: func(w http.ResponseWriter, r *http.Request) {
+						sample := batchStatusTestSample("in-progress")
+						sample.Final = true
+						_ = json.NewEncoder(w).Encode(sample)
+						w.(http.Flusher).Flush()
+						<-r.Context().Done()
+					},
+					status: func(w http.ResponseWriter, _ *http.Request) {
+						job := batchStatusTestMetric(terminal)
+						job.LastUpdate = job.LastUpdate.Add(-time.Second)
+						_ = json.NewEncoder(w).Encode(madmin.BatchJobStatus{LastMetric: job})
+					},
+				})
+				result := runBatchStatusCLI(t, server.URL, jsonMode)
+				assertBatchStatusResult(t, result, jsonMode, 1, "", "persisted status is older than observed progress")
+			})
+		}
+	}
+}
+
+func TestBatchStatusIgnoresOlderLiveTerminal(t *testing.T) {
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(batchStatusTestSample("in-progress"))
+			sample := batchStatusTestSample("complete")
+			job := sample.Aggregated.BatchJobs.Jobs["job"]
+			job.LastUpdate = job.LastUpdate.Add(-time.Second)
+			sample.Aggregated.BatchJobs.Jobs["job"] = job
+			sample.Final = true
+			_ = json.NewEncoder(w).Encode(sample)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		},
+		status: func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(madmin.BatchJobStatus{LastMetric: batchStatusTestMetric("in-progress")})
+		},
+	})
+	result := runBatchStatusCLI(t, server.URL, true)
+	assertBatchStatusResult(t, result, true, 1, "", "persisted status is still in-progress")
+}
+
+func TestBatchStatusFallbackRejectsContradictoryTerminal(t *testing.T) {
+	server := newBatchStatusServer(t, batchStatusFixture{
+		describe: batchStatusNoSuchJob,
+		status: func(w http.ResponseWriter, _ *http.Request) {
+			job := batchStatusTestMetric("complete")
+			job.Failed = true
+			_ = json.NewEncoder(w).Encode(madmin.BatchJobStatus{LastMetric: job})
+		},
+	})
+	result := runBatchStatusCLI(t, server.URL, true)
+	assertBatchStatusResult(t, result, true, 1, "", "persisted status reports both complete and failed")
+}
+
+// The server publishes live metrics from a copy it saves before it stamps and
+// persists the job, so a live sample's lastUpdate is never later than the
+// saved status and usually lags it. These tests model that ordering, which the
+// other fixtures leave out by giving both sources the same timestamp.
+
+// batchStatusLiveStream pushes metric() every 50ms until the client leaves.
+func batchStatusLiveStream(metric func() madmin.JobMetric) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			sample := batchStatusTestSample("in-progress")
+			sample.Aggregated.BatchJobs.Jobs["job"] = metric()
+			_ = json.NewEncoder(w).Encode(sample)
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}
+}
+
+func batchStatusPersisted(metric madmin.JobMetric, extra map[string]any) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		body, _ := json.Marshal(metric)
+		fields := make(map[string]any)
+		_ = json.Unmarshal(body, &fields)
+		for k, v := range extra {
+			fields[k] = v
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"LastMetric": fields})
+	}
+}
+
+// A healthy job whose saved status is newer than its live samples keeps
+// streaming after the status poll; the poll must not start the idle timeout.
+func TestBatchStatusLiveSamplesContinueAfterNewerPersistedPoll(t *testing.T) {
+	base := batchStatusTestMetric("in-progress")
+	var objects atomic.Int64
+	live := func() madmin.JobMetric {
+		m := base
+		m.Replicate = &madmin.ReplicateInfo{Objects: objects.Add(1)}
+		return m
+	}
+	persisted := base
+	persisted.LastUpdate = base.LastUpdate.Add(time.Second)
+	persisted.Replicate = &madmin.ReplicateInfo{Objects: 1}
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: batchStatusLiveStream(live),
+		status:  batchStatusPersisted(persisted, nil),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), batchStatusDetailsPollInterval+3*time.Second)
+	defer cancel()
+	start := time.Now()
+	var afterPoll int
+	var last int64
+	err := watchBatchJobStatus(ctx, newTestAdminClient(t, server.URL), "job", 2*time.Second, func(msg batchJobStatusMessage) {
+		if msg.Status != "in-progress" || msg.Metric.Replicate == nil {
+			t.Errorf("unexpected message: %+v", msg)
+			return
+		}
+		if msg.Metric.Replicate.Objects < last {
+			t.Errorf("progress went backwards: %d after %d", msg.Metric.Replicate.Objects, last)
+		}
+		last = msg.Metric.Replicate.Objects
+		if time.Since(start) > batchStatusDetailsPollInterval+time.Second {
+			afterPoll++
+		}
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a healthy job ended the observation: %v", err)
+	}
+	if afterPoll < 10 {
+		t.Fatalf("live samples stopped after the status poll: %d messages after it", afterPoll)
+	}
+}
+
+// A paused job with a newer saved status stays observable as paused after the
+// poll instead of being reported as having no live metrics.
+func TestBatchStatusPausedRemainsObservedAfterPoll(t *testing.T) {
+	base := batchStatusTestMetric("in-progress")
+	persisted := base
+	persisted.LastUpdate = base.LastUpdate.Add(time.Second)
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: batchStatusLiveStream(func() madmin.JobMetric { return base }),
+		status:  batchStatusPersisted(persisted, map[string]any{"pausedReason": "authorization plugin unavailable"}),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), batchStatusDetailsPollInterval+3*time.Second)
+	defer cancel()
+	start := time.Now()
+	var pausedLate int
+	err := watchBatchJobStatus(ctx, newTestAdminClient(t, server.URL), "job", 2*time.Second, func(msg batchJobStatusMessage) {
+		if msg.Status == "paused" && time.Since(start) > batchStatusDetailsPollInterval+time.Second {
+			pausedLate++
+			if msg.Details == nil || msg.Details.PausedReason == "" || msg.Metric.Complete || msg.Metric.Failed {
+				t.Errorf("pause lost its reason or became terminal: %+v", msg)
+			}
+		}
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a paused job ended the observation: %v", err)
+	}
+	if pausedLate < 10 {
+		t.Fatalf("paused status stopped after the status poll: %d messages after it", pausedLate)
+	}
+}
+
+// A completion that the status poll sees before the live stream does is
+// reported at once, also without details, not after the idle timeout.
+func TestBatchStatusPollReportsCompletionBeforeLiveStream(t *testing.T) {
+	base := batchStatusTestMetric("in-progress")
+	done := base
+	done.Complete = true
+	done.LastUpdate = base.LastUpdate.Add(time.Second)
+	start := time.Now()
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: batchStatusLiveStream(func() madmin.JobMetric { return base }),
+		status: func(w http.ResponseWriter, r *http.Request) {
+			if time.Since(start) < batchStatusDetailsPollInterval-time.Second {
+				batchStatusPersisted(base, nil)(w, r)
+				return
+			}
+			batchStatusPersisted(done, nil)(w, r)
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), batchStatusDetailsPollInterval+10*time.Second)
+	defer cancel()
+	var completed time.Duration
+	err := watchBatchJobStatus(ctx, newTestAdminClient(t, server.URL), "job", batchStatusIdleTimeout, func(msg batchJobStatusMessage) {
+		if msg.Status == "complete" && completed == 0 {
+			completed = time.Since(start)
+		}
+	})
+	if err != nil {
+		t.Fatalf("completion was not returned: %v", err)
+	}
+	if completed == 0 || completed > batchStatusDetailsPollInterval+2*time.Second {
+		t.Fatalf("completion reported after %s, want right after the first poll", completed)
+	}
+}
+
+// The live sample has the latest counters; a saved snapshot of a running job
+// must not freeze or roll back the progress it reports.
+func TestBatchStatusPersistedSnapshotKeepsLiveProgress(t *testing.T) {
+	base := batchStatusTestMetric("in-progress")
+	var objects atomic.Int64
+	objects.Store(100)
+	live := func() madmin.JobMetric {
+		m := base
+		m.Replicate = &madmin.ReplicateInfo{Objects: objects.Add(1)}
+		return m
+	}
+	persisted := base
+	persisted.Replicate = &madmin.ReplicateInfo{Objects: 7}
+	server := newBatchStatusServer(t, batchStatusFixture{
+		metrics: batchStatusLiveStream(live),
+		status:  batchStatusPersisted(persisted, nil),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), batchStatusDetailsPollInterval+2*time.Second)
+	defer cancel()
+	start := time.Now()
+	var last, lastAfterPoll int64
+	err := watchBatchJobStatus(ctx, newTestAdminClient(t, server.URL), "job", batchStatusIdleTimeout, func(msg batchJobStatusMessage) {
+		if msg.Metric.Replicate == nil {
+			t.Errorf("unexpected message: %+v", msg)
+			return
+		}
+		got := msg.Metric.Replicate.Objects
+		if got < last {
+			t.Errorf("progress went backwards: %d after %d", got, last)
+		}
+		last = got
+		if time.Since(start) > batchStatusDetailsPollInterval+500*time.Millisecond {
+			lastAfterPoll = got
+		}
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("observation ended: %v", err)
+	}
+	if lastAfterPoll <= 100 {
+		t.Fatalf("progress froze at the saved counters after the poll: %d", lastAfterPoll)
+	}
+}
+
+func TestBatchStatusSnapshotChoosesNewestMetric(t *testing.T) {
+	live := batchStatusTestMetric("in-progress")
+	live.Replicate = &madmin.ReplicateInfo{Objects: 20}
+	older := live
+	older.Replicate = &madmin.ReplicateInfo{Objects: 5}
+	newer := older
+	newer.LastUpdate = live.LastUpdate.Add(time.Second)
+	newer.Replicate = &madmin.ReplicateInfo{Objects: 25}
+	done := newer
+	done.Complete = true
+	paused := &batchStatusDetails{PausedReason: "paused"}
+
+	msg, valid := batchStatusSnapshotMessage(live, older, paused)
+	if !valid || msg.Metric.Replicate.Objects != 20 || msg.Status != "paused" {
+		t.Fatalf("a running job must keep the live counters with the saved details: %+v valid=%t", msg, valid)
+	}
+	msg, valid = batchStatusSnapshotMessage(live, newer, paused)
+	if !valid || msg.Metric.Replicate.Objects != 20 || msg.Status != "paused" {
+		t.Fatalf("a newer saved snapshot of a running job must not replace the live counters: %+v valid=%t", msg, valid)
+	}
+	msg, valid = batchStatusSnapshotMessage(live, done, nil)
+	if !valid || !msg.Metric.Complete || msg.Status != "complete" {
+		t.Fatalf("a saved terminal snapshot must be reported as saved: %+v valid=%t", msg, valid)
+	}
+	msg, valid = batchStatusSnapshotMessage(madmin.JobMetric{}, older, nil)
+	if !valid || msg.Metric.Replicate.Objects != 5 {
+		t.Fatalf("without a live sample the saved snapshot stands: %+v valid=%t", msg, valid)
+	}
+	if got := newestBatchMetric(live, older); got.Replicate.Objects != 20 {
+		t.Fatalf("a tie must keep the first metric: %+v", got)
+	}
+	if got := newestBatchMetric(live, newer); got.Replicate.Objects != 25 {
+		t.Fatalf("the later timestamp must win: %+v", got)
+	}
+}
+
+func TestBatchStatusCLILiveDetails(t *testing.T) {
+	for _, jsonMode := range []bool{false, true} {
+		for _, state := range []string{"complete", "complete-with-skips", "failed", "paused"} {
+			t.Run(fmt.Sprintf("%s/json=%t", state, jsonMode), func(t *testing.T) {
+				var savedRequests atomic.Int32
+				server := newBatchStatusServer(t, batchStatusFixture{
+					metrics: func(writer http.ResponseWriter, request *http.Request) {
+						job := batchStatusTestMetric(state)
+						job.Complete = strings.HasPrefix(state, "complete")
+						metric := batchStatusMetric{JobMetric: job}
+						switch state {
+						case "complete-with-skips":
+							metric.VersionsSkippedLocked, metric.KeysRefused = 2, 1
+						case "failed":
+							metric.FailureReason = "authorization denied"
+						case "paused":
+							metric.PausedReason = "authorization plugin unavailable"
+						}
+						emit := func(final bool) {
+							data, err := json.Marshal(metric)
+							if err != nil {
+								t.Error(err)
+								return
+							}
+							fields := make(map[string]any)
+							if err := json.Unmarshal(data, &fields); err != nil {
+								t.Error(err)
+								return
+							}
+							fields["versionsSkippedLocked"] = metric.VersionsSkippedLocked
+							sample := map[string]any{
+								"aggregated": map[string]any{"batchJobs": map[string]any{"Jobs": map[string]any{"job": fields}}},
+								"final":      final,
+							}
+							if err := json.NewEncoder(writer).Encode(sample); err != nil {
+								t.Error(err)
+							}
+							writer.(http.Flusher).Flush()
+						}
+						emit(state != "paused")
+						if state == "paused" {
+							metric.PausedReason = ""
+							metric.Complete = true
+							emit(true)
+						}
+						<-request.Context().Done()
+					},
+					status: func(writer http.ResponseWriter, _ *http.Request) {
+						savedRequests.Add(1)
+						http.Error(writer, "saved status unavailable", http.StatusServiceUnavailable)
+					},
+				})
+				result := runBatchStatusCLI(t, server.URL, jsonMode)
+				if result.exitCode != 0 || savedRequests.Load() != 0 {
+					t.Fatalf("live details depended on saved status: exit=%d requests=%d stdout=%s stderr=%s",
+						result.exitCode, savedRequests.Load(), result.stdout, result.stderr)
+				}
+				if jsonMode {
+					records := batchStatusRecords(t, result.stdout)
+					if len(records) == 0 || records[0].Status != state || records[0].DetailsUnavailable != "" {
+						t.Fatalf("lost live status: %s", result.stdout)
+					}
+					switch state {
+					case "complete-with-skips":
+						if records[0].Details == nil || records[0].Details.KeysRefused != 1 || records[0].Details.VersionsSkippedLocked != 2 {
+							t.Fatalf("lost live counters: %s", result.stdout)
+						}
+					case "failed":
+						if records[0].Details == nil || records[0].Details.FailureReason != "authorization denied" {
+							t.Fatalf("lost live refusal: %s", result.stdout)
+						}
+					case "paused":
+						if len(records) != 2 || records[0].Metric.Complete || records[0].Metric.Failed ||
+							records[0].Details == nil || records[0].Details.PausedReason == "" ||
+							records[1].Status != "complete" || records[1].Details != nil {
+							t.Fatalf("pause was terminal or leaked into completion: %s", result.stdout)
+						}
+					}
+				} else {
+					for _, want := range map[string][]string{
+						"complete":            {"complete"},
+						"complete-with-skips": {"complete-with-skips", "VersionsSkippedLocked", "KeysRefused"},
+						"failed":              {"failed", "authorization denied"},
+						"paused":              {"paused", "authorization plugin unavailable", "complete"},
+					}[state] {
+						if !strings.Contains(string(result.stdout), want) {
+							t.Errorf("missing %q in terminal output: %s", want, result.stdout)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestBatchStatusLiveDetailsPresence(t *testing.T) {
+	for _, testCase := range []struct {
+		body    string
+		present bool
+	}{
+		{`{"jobID":"job","complete":true}`, false},
+		{`{"jobID":"job","complete":true,"versionsSkippedLocked":0}`, true},
+		{`{"jobID":"job","complete":true,"keysRefused":1}`, true},
+		{`{"jobID":"job","pausedReason":"unavailable"}`, true},
+	} {
+		var metric batchStatusMetric
+		if err := json.Unmarshal([]byte(testCase.body), &metric); err != nil {
+			t.Fatal(err)
+		}
+		if metric.detailsPresent != testCase.present || metric.JobID != "job" {
+			t.Fatalf("details presence for %s: %+v", testCase.body, metric)
+		}
+	}
+}
+
+func TestBatchReplicateMetricsViewRates(t *testing.T) {
+	for _, tc := range []struct {
+		objects           int64
+		oneSecond, oneDay string
+	}{
+		{0, "0.00 objs/s", "0.00 objs/s"},
+		{9_223_372_035, "9223372035.00 objs/s", "106751.99 objs/s"},
+		{9_223_372_036, "9223372036.00 objs/s", "106751.99 objs/s"},
+		{9_223_372_037, "9223372037.00 objs/s", "106751.99 objs/s"},
+		// The existing float64 display rounds MaxInt64 to 2^63.
+		{math.MaxInt64, "9223372036854775808.00 objs/s", "106751991167300.64 objs/s"},
+	} {
+		for _, period := range []struct {
+			elapsed          time.Duration
+			iops, throughput string
+		}{
+			{time.Second, tc.oneSecond, "84 MiB/s"},
+			{24 * time.Hour, tc.oneDay, "1.0 KiB/s"},
+			{0, "", ""},
+			{-time.Second, "", ""},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", tc.objects, period.elapsed), func(t *testing.T) {
+				start := time.Unix(1, 0).UTC()
+				m := initBatchJobMetricsUI("rate-test")
+				m.metric = madmin.JobMetric{
+					JobType:    string(madmin.BatchJobReplicate),
+					StartTime:  start,
+					LastUpdate: start.Add(period.elapsed),
+					Replicate: &madmin.ReplicateInfo{
+						Objects:          tc.objects,
+						BytesTransferred: 24 * 60 * 60 * 1024,
+					},
+				}
+
+				rendered := reAnsi.ReplaceAllString(m.View(), "")
+				if strings.Contains(rendered, "NaN") || strings.Contains(rendered, "Inf") {
+					t.Errorf("non-finite value in batch status: %s", rendered)
+				}
+
+				// Match whole fields, including signs, against fixed expectations.
+				rows := make(map[string]string)
+				for _, line := range strings.Split(rendered, "\n") {
+					if fields := strings.Fields(line); len(fields) > 1 {
+						rows[fields[0]] = strings.Join(fields[1:], " ")
+					}
+				}
+				if rows["JobType:"] != "replicate" {
+					t.Fatalf("missing batch replicate status table: %s", rendered)
+				}
+				for label, want := range map[string]string{
+					"IOPs:":        period.iops,
+					"Throughput:":  period.throughput,
+					"Transferred:": "84 MiB",
+				} {
+					got, present := rows[label]
+					if want == "" {
+						if present {
+							t.Errorf("%s must be absent for nonpositive elapsed time, got %q", label, got)
+						}
+					} else if !present || got != want {
+						t.Errorf("%s got %q, want %q", label, got, want)
+					}
+				}
+			})
+		}
 	}
 }

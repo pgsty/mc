@@ -20,7 +20,9 @@ package cmd
 import (
 	"encoding/json"
 	"flag"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/minio/cli"
 )
@@ -69,5 +71,39 @@ func TestSelfUpdateDisabled(t *testing.T) {
 	}
 	if got := downloadErr.ToGoError().Error(); got != selfUpdateDisabledMessage {
 		t.Fatalf("DownloadReleaseData error = %q, want %q", got, selfUpdateDisabledMessage)
+	}
+}
+
+func TestLocalRuntimeInfo(t *testing.T) {
+	oldVersion := Version
+	t.Cleanup(func() { Version = oldVersion })
+	Version = "2026-11-12T00:00:00Z"
+	released, err := GetCurrentReleaseTime()
+	if err != nil || IsSourceBuild() || released.Format(time.RFC3339) != Version {
+		t.Fatalf("release time = %s, error = %v", released, err)
+	}
+	Version = "development"
+	path, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	info, e := os.Stat(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	released, err = GetCurrentReleaseTime()
+	if err != nil || !IsSourceBuild() || !released.Equal(info.ModTime()) {
+		t.Fatalf("source build time = %s, error = %v", released, err)
+	}
+	_, e = os.Stat("/.dockerenv")
+	if IsDocker() != (e == nil) {
+		t.Error("Docker detection disagrees with marker file")
+	}
+	for _, value := range []string{"", "fixture"} {
+		t.Setenv("MESOS_CONTAINER_NAME", value)
+		t.Setenv("KUBERNETES_SERVICE_HOST", value)
+		if IsDCOS() != (value != "") || IsKubernetes() != (value != "") {
+			t.Error("container detection disagrees with environment")
+		}
 	}
 }

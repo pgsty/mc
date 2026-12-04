@@ -19,7 +19,6 @@ package cmd
 
 import (
 	"context"
-	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -57,6 +56,9 @@ func fatalIf(err *probe.Error, msg string, data ...any) {
 }
 
 func fatal(err *probe.Error, msg string, data ...any) {
+	if len(data) > 0 {
+		msg = fmt.Sprintf(msg, data...)
+	}
 	if globalJSON {
 		json, e := json.MarshalIndent(struct {
 			Status string       `json:"status"`
@@ -72,7 +74,6 @@ func fatal(err *probe.Error, msg string, data ...any) {
 		console.Fatalln()
 	}
 
-	msg = fmt.Sprintf(msg, data...)
 	errmsg := err.String()
 	if !globalDebug {
 		var e error
@@ -200,15 +201,11 @@ func scrubbedErrorMessage(msg, kind string, err *probe.Error) errorMessage {
 // scrubbedErrorValue renders an error value the way encoding/json would, then
 // scrubs its string leaves. A value that cannot be round-tripped is withheld.
 func scrubbedErrorValue(e error) any {
-	encoded, marshalErr := stdjson.Marshal(e)
-	if marshalErr != nil {
+	scrubbed, err := scrubJSONStruct(e)
+	if err != nil {
 		return redactedMarker
 	}
-	var decoded any
-	if stdjson.Unmarshal(encoded, &decoded) != nil {
-		return redactedMarker
-	}
-	return scrubJSONValue(decoded)
+	return scrubbed
 }
 
 func scrubbedCallTrace(trace []probe.TracePoint) []probe.TracePoint {

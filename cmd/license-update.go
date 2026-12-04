@@ -93,35 +93,8 @@ func mainLicenseUpdate(ctx *cli.Context) error {
 		return nil
 	}
 
-	// renew the license
-	if !subnetServicesEnabled() {
-		return subnetDisabledExit()
-	}
-	printMsg(performLicenseRenew(alias))
-	return nil
-}
-
-func performLicenseRenew(alias string) licUpdateMessage {
-	apiKey, _, e := getSubnetCreds(alias)
-	fatalIf(probe.NewError(e), "Error getting subnet creds")
-
-	if len(apiKey) == 0 {
-		errMsg := fmt.Sprintf("Please register the cluster first by running 'mcli license register %s'", alias)
-		fatal(errDummy().Trace(), errMsg)
-	}
-
-	renewURL := subnetLicenseRenewURL()
-	headers := SubnetAPIKeyAuthHeaders(apiKey)
-	headers.addDeploymentIDHeader(alias)
-	resp, e := SubnetPostReq(renewURL, nil, headers)
-	fatalIf(probe.NewError(e), "Error renewing license for %s", alias)
-
-	extractAndSaveSubnetCreds(alias, resp)
-
-	return licUpdateMessage{
-		Alias:  alias,
-		Status: "success",
-	}
+	// Online renewal via MinIO SUBNET is disabled in this build.
+	return subnetDisabledExit()
 }
 
 func performLicenseUpdate(licFile, alias string) licUpdateMessage {

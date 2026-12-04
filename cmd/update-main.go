@@ -73,8 +73,8 @@ EXIT STATUS:
 }
 
 func mainUpdate(ctx *cli.Context) error {
-	globalQuiet = ctx.Bool("quiet") || ctx.GlobalBool("quiet")
-	globalJSON = ctx.Bool("json") || ctx.GlobalBool("json")
+	globalQuiet = cliBoolFlag(ctx, "quiet")
+	globalJSON = cliBoolFlag(ctx, "json")
 
 	message := selfUpdateDisabledMessage
 	if len(ctx.Args()) > 1 {

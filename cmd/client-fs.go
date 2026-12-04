@@ -1261,13 +1261,14 @@ func (f *fsClient) MakeBucket(_ context.Context, _ string, _, _ bool) *probe.Err
 
 // RemoveBucket - remove a bucket
 func (f *fsClient) RemoveBucket(_ context.Context, forceRemove bool) *probe.Error {
-	var e error
 	if forceRemove {
-		e = os.RemoveAll(f.PathURL.Path)
-	} else {
-		e = os.Remove(f.PathURL.Path)
+		return probe.NewError(os.RemoveAll(f.PathURL.Path))
 	}
-	return probe.NewError(e)
+	// The directory may have been replaced by a file since rb validated it.
+	if err := syscall.Rmdir(f.PathURL.Path); err != nil {
+		return probe.NewError(&os.PathError{Op: "rmdir", Path: f.PathURL.Path, Err: err})
+	}
+	return nil
 }
 
 // Set object lock configuration of bucket.

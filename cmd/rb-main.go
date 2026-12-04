@@ -56,6 +56,9 @@ var rbCmd = cli.Command{
 
 USAGE:
   {{.HelpName}} [FLAGS] TARGET [TARGET...]
+
+  Without --force, the bucket or local directory must be empty when removed.
+  Object versions and delete markers also keep a bucket from being empty.
 {{if .VisibleFlags}}
 FLAGS:
   {{range .VisibleFlags}}{{.}}
@@ -64,7 +67,7 @@ EXAMPLES:
   1. Remove an empty bucket on Amazon S3 cloud storage
      {{.Prompt}} {{.HelpName}} s3/mybucket
 
-  2. Remove a directory hierarchy.
+  2. Remove an empty local directory.
      {{.Prompt}} {{.HelpName}} /tmp/this/new/dir1
 
   3. Remove bucket 'jazz-songs' and all its contents
@@ -117,39 +120,22 @@ func checkRbSyntax(cliCtx *cli.Context) {
 
 // Return a list of aliased urls of buckets under the passed url
 func listBucketsURLs(ctx context.Context, url string) ([]string, *probe.Error) {
-	var buckets []string
-
-	targetAlias, targetURL, _ := mustExpandAlias(url)
-	clnt, err := newClientFromAlias(targetAlias, targetURL)
+	clnt, err := newClient(url)
 	if err != nil {
 		return nil, err
 	}
-
-	opts := ListOptions{
-		ShowDir: DirLast,
+	entries, err := clnt.ListBuckets(ctx)
+	if err != nil {
+		return nil, err
 	}
-
-	for content := range clnt.List(ctx, opts) {
-		if content.Err != nil {
-			errorIf(content.Err, "")
-			continue
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, probe.NewError(ctx.Err())
-		default:
-		}
-
-		bucketName := strings.TrimPrefix(content.URL.Path, clnt.GetURL().Path)
-		bucketPath := path.Join(url, bucketName)
-		buckets = append(buckets, bucketPath)
+	buckets := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		buckets = append(buckets, path.Join(url, entry.URL.Path))
 	}
-
 	return buckets, nil
 }
 
-// Delete a bucket and all its objects and versions will be removed as well.
+// Delete all versions and delete markers selected by a recursive operation.
 func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 	targetAlias, targetURL, _ := mustExpandAlias(url)
 	clnt, pErr := newClientFromAlias(targetAlias, targetURL)
@@ -159,7 +145,12 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 	contentCh := make(chan *ClientContent)
 	resultCh := clnt.Remove(ctx, false, false, false, false, contentCh)
 
+	listCtx, cancelList := context.WithCancel(ctx)
+	defer cancelList()
+	listed := make(chan struct{})
+	var listErr *probe.Error
 	go func() {
+		defer close(listed)
 		defer close(contentCh)
 		opts := ListOptions{
 			Recursive:         true,
@@ -168,9 +159,13 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 			ShowDir:           DirLast,
 		}
 
-		for content := range clnt.List(ctx, opts) {
+		for content := range clnt.List(listCtx, opts) {
+			if listCtx.Err() != nil {
+				continue
+			}
 			if content.Err != nil {
-				contentCh <- content
+				listErr = content.Err
+				cancelList()
 				continue
 			}
 
@@ -178,8 +173,8 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 
 			select {
 			case contentCh <- content:
-			case <-ctx.Done():
-				return
+			case <-listCtx.Done():
+				continue
 			}
 
 			// list internally mimics recursive directory listing of object prefixes for s3 similar to FS.
@@ -193,11 +188,24 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 		}
 	}()
 
-	// Give up on the first error.
+	// Drain the remover even on error; the producer owns the input channel.
+	var removeErr *probe.Error
 	for result := range resultCh {
-		if result.Err != nil {
-			return result.Err.Trace(url)
+		if result.Err != nil && removeErr == nil {
+			removeErr = result.Err
+			cancelList()
 		}
+	}
+	cancelList()
+	<-listed
+	if removeErr != nil {
+		return removeErr.Trace(url)
+	}
+	if listErr != nil {
+		return listErr.Trace(url)
+	}
+	if ctx.Err() != nil {
+		return probe.NewError(ctx.Err())
 	}
 	// Return early if prefix delete
 	switch c := clnt.(type) {
@@ -254,7 +262,7 @@ func mainRemoveBucket(cliCtx *cli.Context) error {
 			cErr = exitStatus(globalErrorExitStatus)
 			continue
 		}
-		_, err = clnt.Stat(ctx, StatOptions{})
+		info, err := clnt.Stat(ctx, StatOptions{})
 		if err != nil {
 			switch err.ToGoError().(type) {
 			case BucketNameEmpty:
@@ -272,28 +280,19 @@ func mainRemoveBucket(cliCtx *cli.Context) error {
 			}
 		}
 
-		// Check if the bucket contains any object, version or delete marker.
-		isEmpty := true
-		opts := ListOptions{
-			Recursive:         true,
-			ShowDir:           DirNone,
-			WithOlderVersions: true,
-			WithDeleteMarkers: true,
-		}
-
-		listCtx, listCancel := context.WithCancel(ctx)
-		for obj := range clnt.List(listCtx, opts) {
-			if obj.Err != nil {
-				continue
+		// DeleteBucket (and rmdir locally) checks emptiness at the instant of
+		// removal. An earlier listing cannot authorize recursive deletion.
+		if !isForce || clnt.GetURL().Type == fileSystem {
+			if clnt.GetURL().Type == fileSystem && !info.Type.IsDir() {
+				fatalIf(probe.NewError(PathNotADirectory{Path: targetURL}), "Failed to remove `%s`.", targetURL)
 			}
-			isEmpty = false
-			break
-		}
-		listCancel()
-
-		// For all recursive operations make sure to check for 'force' flag.
-		if !isForce && !isEmpty {
-			fatalIf(errDummy().Trace(), "`"+targetURL+"` is not empty. Retry this command with ‘--force’ flag if you want to remove `"+targetURL+"` and all its contents")
+			e := clnt.RemoveBucket(ctx, isForce)
+			if e != nil && (minio.ToErrorResponse(e.ToGoError()).Code == "BucketNotEmpty" || isSysErrNotEmpty(e.ToGoError())) {
+				fatalIf(e, "`%s` is not empty. Retry with ‘--force’ to remove its contents.", targetURL)
+			}
+			fatalIf(e.Trace(targetURL), "Failed to remove `%s`.", targetURL)
+			printMsg(removeBucketMessage{Bucket: targetURL, Status: "success"})
+			continue
 		}
 
 		var bucketsURL []string

@@ -17,29 +17,7 @@
 
 package cmd
 
-import (
-	"net/url"
-
-	"github.com/minio/cli"
-	"github.com/minio/mc/pkg/probe"
-	"github.com/pgsty/silo-pkg/v3/console"
-)
-
-type supportProxySetMessage struct {
-	Status string `json:"status"`
-	Proxy  string `json:"proxy"`
-}
-
-// String colorized proxy set message
-func (s supportProxySetMessage) String() string {
-	return console.Colorize(supportSuccessMsgTag, "Proxy is now set to "+s.Proxy)
-}
-
-// JSON jsonified proxy set message
-func (s supportProxySetMessage) JSON() string {
-	s.Status = "success"
-	return toJSON(s)
-}
+import "github.com/minio/cli"
 
 var supportProxySetCmd = cli.Command{
 	Name:            "set",
@@ -69,46 +47,9 @@ EXIT STATUS:
 `,
 }
 
-func checkSupportProxySetSyntax(ctx *cli.Context) {
-	if len(ctx.Args()) != 2 {
-		showCommandHelpAndExit(ctx, 1) // last argument is exit code
-	}
-}
-
 // mainSupportProxySet is the handle for "mc support proxy set" command.
-func mainSupportProxySet(ctx *cli.Context) error {
-	if !subnetServicesEnabled() {
-		// Setting a proxy configures the server's outbound path to SUBNET.
-		// Removal stays available so operators can clear a legacy setting.
-		return subnetDisabledExit()
-	}
-	// Check for command syntax
-	checkSupportProxySetSyntax(ctx)
-	setSuccessMessageColor()
-
-	// Get the alias parameter from cli
-	args := ctx.Args()
-	aliasedURL := args.Get(0)
-	alias, _ := url2Alias(aliasedURL)
-
-	validateClusterRegistered(alias, false)
-
-	// Create a new MinIO Admin Client
-	client := getClient(aliasedURL)
-
-	// Call set config API
-	proxy := args.Get(1)
-	if len(proxy) == 0 {
-		fatal(errDummy().Trace(), "Proxy must not be empty")
-	}
-
-	_, e := url.Parse(proxy)
-	fatalIf(probe.NewError(e), "Invalid proxy:")
-
-	// Main execution
-	_, e = client.SetConfigKV(globalContext, "subnet proxy="+proxy)
-	fatalIf(probe.NewError(e), "Unable to set proxy '%s':", proxy)
-
-	printMsg(supportProxySetMessage{Proxy: proxy})
-	return nil
+func mainSupportProxySet(_ *cli.Context) error {
+	// Setting a proxy configures the server's outbound path to SUBNET.
+	// Removal stays available so operators can clear a legacy setting.
+	return subnetDisabledExit()
 }

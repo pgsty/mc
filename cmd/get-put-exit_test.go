@@ -66,7 +66,7 @@ func TestGetPutFailureExitStatus(t *testing.T) {
 				if mode != "default" {
 					args = append([]string{"--" + mode}, args...)
 				}
-				result := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
+				result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
 				if result.exitCode != 1 {
 					t.Errorf("exit = %d, want 1; stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 				}
@@ -161,7 +161,7 @@ func TestGetPutSuccessfulTransfers(t *testing.T) {
 					if mode != "default" {
 						args = append([]string{"--" + mode}, args...)
 					}
-					result := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
+					result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
 					if result.exitCode != 0 {
 						t.Fatalf("exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 					}

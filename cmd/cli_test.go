@@ -79,7 +79,7 @@ func TestCLIJSONUsageErrors(t *testing.T) {
 		{name: "environment before late JSON", args: []string{"cp", "--bad-flag", "--json"}, env: []string{"MC_JSON=true"}, cause: "flag provided but not defined: -bad-flag"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runChecksumVerifyCLI(t, "http://127.0.0.1:1", tc.env, tc.args...)
+			result := runCLI(t, "http://127.0.0.1:1", tc.env, tc.args...)
 			if result.exitCode != 1 {
 				t.Fatalf("exit = %d, want 1; stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 			}
@@ -124,7 +124,7 @@ func TestCLIUsageHelpRemainsHuman(t *testing.T) {
 		{name: "missing command args", args: []string{"cp"}, code: 1, text: "USAGE:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runChecksumVerifyCLI(t, "http://127.0.0.1:1", tc.env, tc.args...)
+			result := runCLI(t, "http://127.0.0.1:1", tc.env, tc.args...)
 			output, other := result.stdout, result.stderr
 			if tc.onStderr {
 				output, other = result.stderr, result.stdout

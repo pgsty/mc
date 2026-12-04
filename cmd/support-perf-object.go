@@ -19,14 +19,12 @@ package cmd
 
 import (
 	"context"
-	"os"
-	"time"
+	"net/url"
+	"slices"
+	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/dustin/go-humanize"
 	"github.com/minio/cli"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/mc/pkg/probe"
 )
 
 var adminSpeedtestCmd = cli.Command{
@@ -45,123 +43,45 @@ func mainAdminSpeedtest(_ *cli.Context) error {
 	return nil
 }
 
-func mainAdminSpeedTestObject(ctx *cli.Context, aliasedURL string, outCh chan<- PerfTestResult) error {
-	client, perr := newAdminClient(aliasedURL)
-	if perr != nil {
-		fatalIf(perr.Trace(aliasedURL), "Unable to initialize admin client.")
-		return nil
+func (s *perfSession) object(ctx context.Context, q url.Values, m *perfMeasurement) error {
+	resp, err := s.post(ctx, "", q)
+	if err != nil {
+		return err
 	}
-
-	ctxt, cancel := context.WithCancel(globalContext)
-	defer cancel()
-
-	duration, e := time.ParseDuration(ctx.String("duration"))
-	if e != nil {
-		fatalIf(probe.NewError(e), "Unable to parse duration")
-		return nil
-	}
-	if duration <= 0 {
-		fatalIf(errInvalidArgument(), "duration cannot be 0 or negative")
-		return nil
-	}
-	size, e := humanize.ParseBytes(ctx.String("size"))
-	if e != nil {
-		fatalIf(probe.NewError(e), "Unable to parse object size")
-		return nil
-	}
-	if size <= 0 {
-		fatalIf(errInvalidArgument(), "size is expected to be more than 0 bytes")
-		return nil
-	}
-	concurrent := ctx.Int("concurrent")
-	if concurrent <= 0 {
-		fatalIf(errInvalidArgument(), "concurrency cannot be '0' or negative")
-		return nil
-	}
-	globalPerfTestVerbose = ctx.Bool("verbose")
-
-	// Turn-off autotuning only when "concurrent" is specified
-	// in all other scenarios keep auto-tuning on.
-	autotune := !ctx.IsSet("concurrent")
-
-	resultCh, e := client.Speedtest(ctxt, madmin.SpeedtestOpts{
-		Size:        int(size),
-		Duration:    duration,
-		Concurrency: concurrent,
-		Autotune:    autotune,
-		Bucket:      ctx.String("bucket"), // This is a hidden flag.
-		NoClear:     ctx.Bool("noclear"),
-	})
-
-	if globalJSON {
-		if e != nil {
-			printMsg(convertPerfResult(PerfTestResult{
-				Type:  ObjectPerfTest,
-				Err:   e.Error(),
-				Final: true,
-			}))
-			return nil
-		}
-
-		var result madmin.SpeedTestResult
-		for result = range resultCh {
-			if result.Version == "" {
-				continue
+	defer resp.Body.Close()
+	err = readPerfFrames(resp.Body, false, func(frame *madmin.SpeedTestResult) {
+		inspect := func(phase string, stats *madmin.SpeedTestStats) {
+			stats.Servers = slices.DeleteFunc(stats.Servers, func(row madmin.SpeedTestStatServer) bool {
+				return row == (madmin.SpeedTestStatServer{})
+			})
+			for i := range stats.Servers {
+				node := &stats.Servers[i]
+				node.Endpoint = scrubSecretsFromOutput(node.Endpoint)
+				node.Err = scrubSecretsFromOutput(node.Err)
+				m.problem(strings.TrimSpace(phase+" "+node.Endpoint), node.Err)
 			}
 		}
-
-		printMsg(convertPerfResult(PerfTestResult{
-			Type:         ObjectPerfTest,
-			ObjectResult: &result,
-			Final:        true,
-		}))
-
-		return nil
-	}
-
-	done := make(chan struct{})
-
-	p := tea.NewProgram(initSpeedTestUI())
-	go func() {
-		if _, e := p.Run(); e != nil {
-			os.Exit(1)
-		}
-		close(done)
-	}()
-
-	go func() {
-		if e != nil {
-			r := PerfTestResult{
-				Type:  ObjectPerfTest,
-				Err:   e.Error(),
-				Final: true,
-			}
-			p.Send(r)
-			if outCh != nil {
-				outCh <- r
-			}
+		inspect("PUT", &frame.PUTStats)
+		inspect("GET", &frame.GETStats)
+		if frame.Version == "" || len(frame.PUTStats.Servers)+len(frame.GETStats.Servers) == 0 {
 			return
 		}
-
-		var result madmin.SpeedTestResult
-		for result = range resultCh {
-			p.Send(PerfTestResult{
-				Type:         ObjectPerfTest,
-				ObjectResult: &result,
-			})
-		}
-		r := PerfTestResult{
-			Type:         ObjectPerfTest,
-			ObjectResult: &result,
-			Final:        true,
-		}
-		p.Send(r)
-		if outCh != nil {
-			outCh <- r
-		}
-	}()
-
-	<-done
-
+		frame.Version = scrubSecretsFromOutput(frame.Version)
+		m.result.ObjectResult = frame
+		m.snapshot()
+	})
+	if err != nil {
+		return err
+	}
+	last := m.result.ObjectResult
+	if last == nil {
+		return errNoPerfSamples
+	}
+	if len(last.PUTStats.Servers) == 0 {
+		m.problem("PUT", "no server measurements")
+	}
+	if len(last.GETStats.Servers) == 0 {
+		m.problem("GET", "no server measurements")
+	}
 	return nil
 }

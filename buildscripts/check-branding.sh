@@ -22,11 +22,10 @@ err() {
 	fail=1
 }
 
-# 1. No MinIO-operated endpoints outside legacy config migration and the
-#    dormant play-detection logic.
+# 1. No MinIO-operated endpoints outside legacy config migration.
 if git grep -nE 'play\.min\.io|dl\.min\.io' -- 'cmd/*.go' \
 	':!cmd/config-old.go' ':!cmd/config-fix.go' ':!cmd/config-migrate.go' \
-	':!cmd/config-v10.go' ':!cmd/license-register.go' ':!cmd/*_test.go'; then
+	':!cmd/config-v10.go' ':!cmd/*_test.go'; then
 	err "MinIO demo/download endpoint found outside the migration allowlist"
 fi
 

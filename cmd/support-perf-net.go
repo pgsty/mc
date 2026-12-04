@@ -19,112 +19,45 @@ package cmd
 
 import (
 	"context"
-	"os"
-	"time"
+	"errors"
+	"net/http"
+	"net/url"
+	"slices"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/minio/cli"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/mc/pkg/probe"
 )
 
-func mainAdminSpeedTestNetperf(ctx *cli.Context, aliasedURL string, outCh chan<- PerfTestResult) error {
-	client, perr := newAdminClient(aliasedURL)
-	if perr != nil {
-		fatalIf(perr.Trace(aliasedURL), "Unable to initialize admin client.")
-		return nil
-	}
-
-	ctxt, cancel := context.WithCancel(globalContext)
-	defer cancel()
-
-	duration, e := time.ParseDuration(ctx.String("duration"))
-	if e != nil {
-		fatalIf(probe.NewError(e), "Unable to parse duration")
-		return nil
-	}
-	if duration <= 0 {
-		fatalIf(errInvalidArgument(), "duration cannot be 0 or negative")
-		return nil
-	}
-
-	resultCh := make(chan madmin.NetperfResult)
-	errorCh := make(chan error)
-	go func() {
-		defer close(resultCh)
-		defer close(errorCh)
-
-		result, e := client.Netperf(ctxt, duration)
-		if e != nil {
-			errorCh <- e
+func (s *perfSession) net(ctx context.Context, q url.Values, defaultRun bool, m *perfMeasurement) error {
+	s.identity.ctx = ctx
+	resp, err := s.admin.ExecuteMethod(ctx, http.MethodPost, madmin.RequestData{
+		RelPath: "/v3/speedtest/net", QueryValues: q,
+	})
+	unsupported := resp != nil && resp.StatusCode == http.StatusNotImplemented && err == nil
+	resp, err = checkAdminResponse(resp, err, "speedtest/net")
+	if err != nil {
+		var apiErr madmin.ErrorResponse
+		if defaultRun && unsupported && errors.As(err, &apiErr) && apiErr.Code == "NotImplemented" {
+			m.result.Skipped = "network: NotImplemented"
+			return nil
 		}
-		resultCh <- result
-	}()
-
-	if globalJSON {
-		select {
-		case e := <-errorCh:
-			printMsg(convertPerfResult(PerfTestResult{
-				Type:  NetPerfTest,
-				Err:   e.Error(),
-				Final: true,
-			}))
-		case result := <-resultCh:
-			printMsg(convertPerfResult(PerfTestResult{
-				Type:      NetPerfTest,
-				NetResult: &result,
-				Final:     true,
-			}))
-		}
-		return nil
+		return err
 	}
-
-	done := make(chan struct{})
-
-	p := tea.NewProgram(initSpeedTestUI())
-	go func() {
-		if _, e := p.Run(); e != nil {
-			os.Exit(1)
+	defer resp.Body.Close()
+	err = readPerfFrames(resp.Body, true, func(frame *madmin.NetperfResult) {
+		frame.NodeResults = slices.DeleteFunc(frame.NodeResults, func(n madmin.NetperfNodeResult) bool {
+			return n == (madmin.NetperfNodeResult{})
+		})
+		for i := range frame.NodeResults {
+			n := &frame.NodeResults[i]
+			n.Endpoint = scrubSecretsFromOutput(n.Endpoint)
+			n.Error = scrubSecretsFromOutput(n.Error)
+			m.problem(n.Endpoint, n.Error)
 		}
-		close(done)
-	}()
-
-	go func() {
-		for {
-			select {
-			case e := <-errorCh:
-				r := PerfTestResult{
-					Type:  NetPerfTest,
-					Err:   e.Error(),
-					Final: true,
-				}
-				p.Send(r)
-				if outCh != nil {
-					outCh <- r
-				}
-				return
-			case result := <-resultCh:
-				r := PerfTestResult{
-					Type:      NetPerfTest,
-					NetResult: &result,
-					Final:     true,
-				}
-				p.Send(r)
-				if outCh != nil {
-					outCh <- r
-				}
-				return
-			default:
-				p.Send(PerfTestResult{
-					Type:      NetPerfTest,
-					NetResult: &madmin.NetperfResult{},
-				})
-				time.Sleep(100 * time.Millisecond)
-			}
+		if len(frame.NodeResults) == 0 {
+			m.problem("", errNoPerfSamples.Error())
+			return
 		}
-	}()
-
-	<-done
-
-	return nil
+		m.result.NetResult = frame
+	})
+	return err
 }

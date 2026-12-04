@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/klauspost/compress/gzhttp"
@@ -276,18 +275,14 @@ func (config *Config) isTLS() bool {
 	return isHostTLS(config)
 }
 
-func (config *Config) initTransport(withS3v2 bool) {
-	config.initTransportWithSettings(withS3v2, snapshotTransport(config, config.isTLS()).clone())
+func (config *Config) initTransport() {
+	settings := snapshotTransport(config, config.isTLS()).clone()
+	config.Transport = config.wrapTransport(config.buildBaseTransport(settings), settings)
 }
 
-func (config *Config) initTransportWithSettings(withS3v2 bool, settings transportSettings) {
-	var transport http.RoundTripper
-
-	useTLS := settings.key.tls
-
-	if config.Transport != nil {
-		transport = config.Transport
-	} else {
+func (config *Config) buildBaseTransport(settings transportSettings) http.RoundTripper {
+	transport := config.Transport
+	if transport == nil {
 		tr := &http.Transport{
 			Proxy:                 func(r *http.Request) (*url.URL, error) { return settings.proxy(r.URL) },
 			DialContext:           newCustomDialContextWithResolvers(config, settings.resolvers),
@@ -305,21 +300,12 @@ func (config *Config) initTransportWithSettings(withS3v2 bool, settings transpor
 			//    https://golang.org/src/net/http/transport.go?h=roundTrip#L1843
 			DisableCompression: true,
 		}
-		if useTLS {
+		if settings.key.tls {
 			tr.DialTLSContext = newCustomDialTLSContextWithResolvers(&tls.Config{
 				RootCAs:            settings.rootCAs,
 				MinVersion:         tls.VersionTLS12,
 				InsecureSkipVerify: config.Insecure,
 			}, settings.resolvers)
-
-			// Because we create a custom TLSClientConfig, we have to opt-in to HTTP/2.
-			// See https://github.com/golang/go/issues/14275
-			//
-			// TODO: Enable http2.0 when upstream issues related to HTTP/2 are fixed.
-			//
-			// if e = http2.ConfigureTransport(tr); e != nil {
-			// 	return nil, probe.NewError(e)
-			// }
 		}
 
 		if len(settings.customHeader) > 0 {
@@ -330,25 +316,19 @@ func (config *Config) initTransportWithSettings(withS3v2 bool, settings transpor
 		} else {
 			transport = tr
 		}
-
 	}
 
-	transport = limiter.New(config.UploadLimit, config.DownloadLimit, transport)
+	return limiter.New(config.UploadLimit, config.DownloadLimit, transport)
+}
 
-	if config.Debug {
-		if strings.EqualFold(config.Signature, "S3v4") {
-			transport = httptracer.GetNewTraceTransport(newTraceV4(), transport)
-		} else if strings.EqualFold(config.Signature, "S3v2") && withS3v2 {
-			transport = httptracer.GetNewTraceTransport(newTraceV2(), transport)
-		}
-	} else {
-		if settings.key.notify {
-			transport = notifyExpiringTLS{transport: transport}
-		}
+func (config *Config) wrapTransport(base http.RoundTripper, settings transportSettings) http.RoundTripper {
+	transport := base
+	if settings.key.trace {
+		transport = httptracer.GetNewTraceTransport(newHTTPDebugTracer(), transport)
+	} else if !config.Debug && settings.key.notify {
+		transport = notifyExpiringTLS{transport: transport}
 	}
-
-	transport = gzhttp.Transport(transport)
-	config.Transport = transport
+	return gzhttp.Transport(transport)
 }
 
 // SelectObjectOpts - opts entered for select API

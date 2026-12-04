@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -52,26 +53,11 @@ const profileFile = "profile.zip"
 type supportProfileMessage struct {
 	Status string `json:"status"`
 	File   string `json:"file,omitempty"`
-	Error  string `json:"error,omitempty"`
 }
 
 // Colorized message for console printing.
 func (s supportProfileMessage) String() string {
-	var msg string
-	if s.Error != "" {
-		errMsg := fmt.Sprintln("Unable to upload profile file to SUBNET: ", s.Error)
-		msg := console.Colorize(supportErrorMsgTag, errMsg)
-		infoMsg := fmt.Sprintf("Profiling data saved locally at '%s'", profileFile)
-		msg += console.Colorize(supportSuccessMsgTag, infoMsg)
-		return msg
-	}
-
-	if globalAirgapped {
-		msg = fmt.Sprintf("Profiling data saved successfully at %s", s.File)
-	} else {
-		msg = "Profiling data uploaded to SUBNET successfully"
-	}
-	return console.Colorize(supportSuccessMsgTag, msg)
+	return console.Colorize(supportSuccessMsgTag, fmt.Sprintf("Profiling data saved successfully at %s", s.File))
 }
 
 // JSON jsonified proxy remove message
@@ -154,39 +140,54 @@ func checkAdminProfileSyntax(ctx *cli.Context) {
 // this client before the fix may well have left 0644, so the rotated backup
 // would carry that mode forward.
 func moveFile(sourcePath, destPath string) error {
-	inputFile, e := os.Open(sourcePath)
-	if e != nil {
-		return e
-	}
+	return moveFileWithFlags(sourcePath, destPath, os.O_TRUNC)
+}
 
-	outputFile, e := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, supportFileMode)
-	if e != nil {
-		inputFile.Close()
-		return e
+func moveFileWithFlags(sourcePath, destPath string, creationFlag int) error {
+	input, err := os.Open(sourcePath)
+	if err != nil {
+		return err
 	}
-	defer outputFile.Close()
-
-	// O_CREATE applies the umask, and an existing destination keeps its own
-	// mode, so set it explicitly either way - before any bytes are written.
-	if e = outputFile.Chmod(supportFileMode); e != nil {
-		inputFile.Close()
-		return e
+	output, err := openPrivateFile(destPath, os.O_WRONLY|os.O_CREATE|creationFlag)
+	if err != nil {
+		input.Close()
+		return err
 	}
-
-	if _, e = io.Copy(outputFile, inputFile); e != nil {
-		inputFile.Close()
-		return e
+	if err = copySupportFile(output, input); err != nil {
+		if creationFlag == os.O_EXCL {
+			_ = os.Remove(destPath)
+		}
+		return err
 	}
-
-	// The copy was successful, so now delete the original file
-	inputFile.Close()
 	return os.Remove(sourcePath)
+}
+
+func copySupportFile(dst io.WriteCloser, src io.ReadCloser) error {
+	_, err := io.Copy(dst, src)
+	return errors.Join(err, dst.Close(), src.Close())
 }
 
 // supportFileMode is the mode every locally saved support artifact gets. These
 // files carry deployment configuration, environment detail and object
 // metadata, so they must not be readable by other local users.
 const supportFileMode = 0o600
+
+// openPrivateFile opens path with mode 0600 and applies Chmod before any bytes
+// are written, overriding umask and tightening any pre-existing file.
+func openPrivateFile(path string, flags int) (*os.File, error) {
+	f, err := os.OpenFile(path, flags, supportFileMode)
+	if err != nil {
+		return nil, err
+	}
+	if err = f.Chmod(supportFileMode); err != nil {
+		f.Close()
+		if flags&os.O_EXCL != 0 {
+			_ = os.Remove(path)
+		}
+		return nil, err
+	}
+	return f, nil
+}
 
 func saveProfileFile(data io.ReadCloser) {
 	// Create profile zip file
@@ -217,45 +218,26 @@ func saveProfileFile(data io.ReadCloser) {
 
 // mainSupportProfile is the handle for "mc support profile" command.
 func mainSupportProfile(ctx *cli.Context) error {
-	if !subnetServicesEnabled() {
-		// SUBNET uploads are disabled in this build; always operate in
-		// local (airgap) mode so profile data is saved to disk.
-		globalAirgapped = true
-	}
 	// Check for command syntax
 	checkAdminProfileSyntax(ctx)
 
 	setSuccessMessageColor()
-	setErrorMessageColor()
 
 	// Get the alias parameter from cli
 	aliasedURL := ctx.Args().Get(0)
-	alias, apiKey := initSubnetConnectivity(ctx, aliasedURL, true)
-	if len(apiKey) == 0 {
-		// api key not passed as flag. Check that the cluster is registered.
-		apiKey = validateClusterRegistered(alias, true)
-	}
+	alias, _ := url2Alias(aliasedURL)
 
 	// Create a new MinIO Admin Client
 	client := getClient(aliasedURL)
 
 	// Main execution
-	execSupportProfile(ctx, client, alias, apiKey)
+	execSupportProfile(ctx, client, alias)
 	return nil
 }
 
-func execSupportProfile(ctx *cli.Context, client *madmin.AdminClient, alias, apiKey string) {
-	var reqURL string
-	var headers map[string]string
+func execSupportProfile(ctx *cli.Context, client *madmin.AdminClient, alias string) {
 	profilers := ctx.String("type")
 	duration := ctx.Int("duration")
-
-	if !globalAirgapped {
-		// Retrieve subnet credentials (login/license) beforehand as
-		// it can take a long time to fetch the profile data
-		uploadURL := SubnetUploadURL("profile")
-		reqURL, headers = prepareSubnetUploadURL(uploadURL, alias, apiKey)
-	}
 
 	if !globalJSON {
 		console.Infof("Profiling '%s' for %d seconds... \n", alias, duration)
@@ -264,30 +246,8 @@ func execSupportProfile(ctx *cli.Context, client *madmin.AdminClient, alias, api
 	fatalIf(probe.NewError(e), "Unable to save profile data")
 
 	saveProfileFile(data)
-
-	if !globalAirgapped {
-		_, e = (&SubnetFileUploader{
-			alias:             alias,
-			FilePath:          profileFile,
-			ReqURL:            reqURL,
-			Headers:           headers,
-			DeleteAfterUpload: true,
-		}).UploadFileToSubnet()
-		if e != nil {
-			printMsg(supportProfileMessage{
-				Status: "error",
-				Error:  e.Error(),
-				File:   profileFile,
-			})
-			return
-		}
-		printMsg(supportProfileMessage{
-			Status: "success",
-		})
-	} else {
-		printMsg(supportProfileMessage{
-			Status: "success",
-			File:   profileFile,
-		})
-	}
+	printMsg(supportProfileMessage{
+		Status: "success",
+		File:   profileFile,
+	})
 }

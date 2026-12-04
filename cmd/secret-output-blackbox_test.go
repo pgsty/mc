@@ -76,7 +76,7 @@ func newReflectingServer(t *testing.T) *httptest.Server {
 	}))
 }
 
-func assertNoSecretInOutput(t *testing.T, label string, result checksumVerifyCLIResult) {
+func assertNoSecretInOutput(t *testing.T, label string, result cliResult) {
 	t.Helper()
 	combined := string(result.stdout) + "\n" + string(result.stderr)
 	if strings.TrimSpace(combined) == "" {
@@ -113,17 +113,17 @@ func TestBlackboxNoCredentialReachesOutput(t *testing.T) {
 
 	// A plain command that ends in fatalIf: the reflected message is the
 	// final error line.
-	assertNoSecretInOutput(t, "stat", runChecksumVerifyCLI(t, server.URL, env,
+	assertNoSecretInOutput(t, "stat", runCLI(t, server.URL, env,
 		"--debug", "--custom-header", "X-Auth-Token: "+blackboxTokenHeader, "stat", "b4/archive/object"))
 
 	// The same in JSON, which renders the error through a different path.
-	assertNoSecretInOutput(t, "stat --json", runChecksumVerifyCLI(t, server.URL, env,
+	assertNoSecretInOutput(t, "stat --json", runCLI(t, server.URL, env,
 		"--debug", "--json", "--custom-header", "X-Auth-Token: "+blackboxTokenHeader, "stat", "b4/archive/object"))
 
 	// checksum verify records the server message in its own result line and
 	// sends an SSE-C key the server reflects too. Without --debug, so the
 	// result line is the only place the reflected text can reach.
-	result := runChecksumVerifyCLI(t, server.URL, env,
+	result := runCLI(t, server.URL, env,
 		"--custom-header", "X-Auth-Token: "+blackboxTokenHeader,
 		"checksum", "verify", "--enc-c", "b4/archive="+blackboxSSECKey, "--fail-on", "none", "b4/archive/object")
 	combined := string(result.stdout) + "\n" + string(result.stderr)
@@ -149,7 +149,7 @@ func TestBlackboxNoCredentialReachesOutput(t *testing.T) {
 			"--custom-header", "Proxy-Authorization: Bearer "+bearerToken,
 			"--custom-header", "X-Api-Key: "+apiKey,
 			"stat", "b4/archive/object")
-		result := runChecksumVerifyCLI(t, server.URL, env, args...)
+		result := runCLI(t, server.URL, env, args...)
 		combined := string(result.stdout) + "\n" + string(result.stderr)
 		if !strings.Contains(combined, "reflected: auth=[") {
 			t.Fatalf("server message did not surface (%v):\n%s", jsonFlag, combined)
@@ -216,7 +216,7 @@ func TestBlackboxUserInputErrorsDoNotEchoSecrets(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			result := runChecksumVerifyCLI(t, server.URL, tc.env, tc.args...)
+			result := runCLI(t, server.URL, tc.env, tc.args...)
 			combined := string(result.stdout) + "\n" + string(result.stderr)
 			if result.exitCode == 0 {
 				t.Fatalf("expected a failure, got exit 0:\n%s", combined)
