@@ -1851,6 +1851,8 @@ func (c *S3Client) listVersionsRoutine(ctx context.Context, b, o string, opts Li
 
 	for _, b := range buckets {
 		var skipKey string
+		// Drain this SDK channel on cancellation. Its final context error
+		// can be waiting behind a buffered version when our consumer exits.
 		for objectVersion := range c.api.ListObjects(ctx, b, minio.ListObjectsOptions{
 			Prefix:       o,
 			Recursive:    opts.Recursive,
@@ -1860,7 +1862,6 @@ func (c *S3Client) listVersionsRoutine(ctx context.Context, b, o string, opts Li
 			if objectVersion.Err != nil {
 				select {
 				case <-ctx.Done():
-					return
 				case objectInfoCh <- objectVersion:
 				}
 				continue
@@ -1882,10 +1883,12 @@ func (c *S3Client) listVersionsRoutine(ctx context.Context, b, o string, opts Li
 
 				select {
 				case <-ctx.Done():
-					return
 				case objectInfoCh <- objectVersion:
 				}
 			}
+		}
+		if ctx.Err() != nil {
+			return
 		}
 	}
 }

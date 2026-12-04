@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -218,4 +219,39 @@ func TestS3RemoveRequestBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestS3CancelFullVersionList(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := cacheFuncTransport(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet || !r.URL.Query().Has("versions") {
+				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
+			}
+			var page strings.Builder
+			page.WriteString("<ListVersionsResult>")
+			for i := range 5 {
+				fmt.Fprintf(&page, "<Version><Key>k%d</Key><VersionId>v1</VersionId></Version>", i)
+			}
+			page.WriteString("</ListVersionsResult>")
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(page.String())), Request: r}, nil
+		})
+		api, err := minio.New("localhost", &minio.Options{Region: "us-east-1", Transport: transport, Creds: credentials.NewStaticV4("access", "secret", "")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &S3Client{api: api}
+		ctx, cancel := context.WithCancel(t.Context())
+		versions := c.listVersions(ctx, "bucket", "", ListOptions{WithOlderVersions: true})
+		first := <-versions
+		if first.Key != "k0" || first.Err != nil {
+			t.Fatalf("first listed version: %+v", first)
+		}
+		synctest.Wait() // The SDK has buffered a version and the consumer stopped reading.
+		cancel()
+		synctest.Wait()
+		if _, open := <-versions; open {
+			t.Fatal("version listing remained open after cancellation")
+		}
+		// synctest also requires the SDK's producer to exit.
+	})
 }
