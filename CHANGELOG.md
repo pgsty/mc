@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Current maintenance changes since `RELEASE.2026-11-12T00-00-00Z` include
+  `ls --sort=size` for descending size within each target. Equal-size rows
+  retain their listing order. Sorting buffers all matching rows for that
+  target. A failed page can produce an error and sorted partial results
+  before the command exits 1. Ordinary `ls` continues to stream.
+- A global `--json` before a nested command now produces JSON Lines when
+  stdout is piped or redirected. For example, scripts can read one result
+  per line from `mcli --json support perf ALIAS`. Structured command errors
+  retain numeric values in the JSON cause.
+- The shared `--api-key` flag and `_MC_SUBNET_API_KEY` are accepted for
+  compatibility. SUBNET online operations were already disabled in the
+  November release. Support diagnostics and reports continue to run locally
+  against the selected deployment.
+- `mirror` preserves empty local directories as S3 directory markers and
+  recreates them when copying back to a filesystem.
 - The default `support perf ALIAS` suite skips the network test on a structured
   HTTP 501 `NotImplemented` response. It also skips the drive test when the
   complete stream reports only per-drive `not implemented` errors with zero
@@ -14,6 +29,10 @@
   skip reasons in the same string with `; ` and preserves measurements and
   errors from other tests. The suite exits 0 when every test succeeds or is
   skipped, and 1 on a measurement failure.
+- A named perf test requires an alias. For an alias named `client`, use
+  `support perf client/` for the default suite or `support perf client client`
+  for the upload test. A failed optional cluster metadata request omits
+  `cluster.info` from the ZIP and leaves the benchmark results available.
 - Plain `rb` uses a non-recursive bucket deletion or a local directory removal.
   If another writer adds an object, or the bucket still has versions or delete
   markers, the command exits with an error and preserves the data. Scripts

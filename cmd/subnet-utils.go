@@ -66,7 +66,7 @@ func subnetDisabledExit() error {
 
 var subnetCommonFlags = append(supportGlobalFlags, cli.StringFlag{
 	Name:   "api-key",
-	Usage:  "API Key of the account on SUBNET",
+	Usage:  "accepted for compatibility only (SUBNET connectivity is disabled)",
 	EnvVar: "_MC_SUBNET_API_KEY",
 })
 
