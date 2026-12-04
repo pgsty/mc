@@ -27,7 +27,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/console"
 
 	json "github.com/minio/colorjson"
-	yaml "gopkg.in/yaml.v2"
+	yaml "go.yaml.in/yaml/v2"
 )
 
 const (
