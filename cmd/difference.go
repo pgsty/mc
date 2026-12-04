@@ -186,6 +186,9 @@ func objectDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 	targetURL := targetClnt.GetURL().String()
 	// An ordinary local destination may be created by the first copy. Root
 	// bucket reconciliation with --remove requires an existing destination.
+	listOpts.mirrorTarget = true
+	listOpts.cleanMirrorStages = !opts.isFake
+	listOpts.mirrorAnchor = opts.localRoot
 	listOpts.allowMissingRoot = !opts.isRemove || opts.localBucketNames == nil
 	listOpts.localBucketNames = opts.localBucketNames
 	listOpts.mirrorNormNames = opts.normNames

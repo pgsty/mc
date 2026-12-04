@@ -19,11 +19,14 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/minio/cli"
@@ -222,6 +225,15 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		if excluded {
 			continue
 		}
+		if source != nil && targetRoot.Type == fileSystem && strings.HasSuffix(srcSuffix, "/") && source.Size != 0 {
+			key := strings.TrimSuffix(srcSuffix, "/")
+			err := fmt.Errorf("directory object %q has size %d and cannot be represented on the filesystem", srcSuffix, source.Size)
+			if opts.names != nil {
+				opts.names.blocked[key] = err
+			}
+			URLsCh <- URLs{Error: probe.NewError(err), ErrorCond: differInLocalName}
+			continue
+		}
 		// The bucket pass owns these top-level paths, including a conflicting
 		// local file for which mkdir failed. Leave that file in place on --remove.
 		if opts.isLocalBucketPath(diffMsg.firstContent, srcSuffix) || opts.isLocalBucketPath(diffMsg.secondContent, tgtSuffix) {
@@ -241,7 +253,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		var lookupErr error
 		switch diffMsg.Diff {
 		case differInFirst:
-			hidden, lookupErr = opts.scan.hides(targetRoot, srcSuffix)
+			hidden, lookupErr = opts.scan.hidesTarget(targetRoot, srcSuffix)
 		case differInSecond:
 			// Local removals and file-to-directory replacements consult the
 			// completed scan. An early observation depends on listing order.
@@ -277,6 +289,12 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 			targetPath := urlJoinPath(targetURL, sourceSuffix)
 			sourceContent := diffMsg.firstContent
 			targetContent := &ClientContent{URL: *newClientURL(targetPath)}
+			if targetRoot.Type == fileSystem {
+				targetContent.LocalID = diffMsg.secondContent.LocalID
+				targetContent.Size = diffMsg.secondContent.Size
+				targetContent.Time = diffMsg.secondContent.Time
+				targetContent.Type = diffMsg.secondContent.Type
+			}
 			URLsCh <- URLs{
 				SourceAlias:   sourceAlias,
 				SourceContent: sourceContent,
@@ -288,6 +306,24 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 			targetPath := urlJoinPath(targetURL, sourceSuffix)
 			sourceContent := diffMsg.firstContent
 			targetContent := &ClientContent{URL: *newClientURL(targetPath)}
+			// A streaming copy-only listing can miss an existing local alias.
+			// Apply its overwrite policy here and carry the observed identity
+			// through any wait for a worker and through the transfer.
+			if targetRoot.Type == fileSystem && !opts.isRemove && !strings.HasSuffix(sourceSuffix, "/") {
+				info, e := os.Lstat(targetContent.URL.Path)
+				if e == nil && info.Mode().IsRegular() {
+					if !opts.isOverwrite && !opts.activeActive {
+						continue
+					}
+					targetContent.LocalID, e = listedMirrorID(targetContent.URL.Path, info)
+					targetContent.Type, targetContent.Size, targetContent.Time = info.Mode(), info.Size(), info.ModTime()
+				}
+				if e != nil && !os.IsNotExist(e) && !errors.Is(e, syscall.ENOTDIR) {
+					URLsCh <- URLs{Error: probe.NewError(e), ErrorCond: differInLocalName}
+					continue
+				}
+			}
+
 			URLsCh <- URLs{
 				SourceAlias:   sourceAlias,
 				SourceContent: sourceContent,
@@ -312,6 +348,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 }
 
 type mirrorOptions struct {
+	localRoot                                             *os.Root
 	includeEmptyDirs                                      bool
 	scan                                                  *mirrorScan
 	names                                                 *mirrorNames

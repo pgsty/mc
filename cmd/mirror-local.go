@@ -1,0 +1,620 @@
+// Copyright (c) 2026 PGSTY
+//
+// This file is part of PGSTY SILO mcli
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+
+	"github.com/google/uuid"
+)
+
+// The identity belongs to the inventory entry and travels through the plan's
+// gob stream. Size and modification time alone cannot identify a saved file.
+type mirrorFileID struct {
+	Device, Inode uint64
+	ChangeNS      int64 // Check before claiming. The rename itself can change ctime.
+}
+
+func (c *ClientContent) checkLocal(parent *os.Root, name string, moved bool) error {
+	if err := protectUnidentifiedOriginal(c.URL.Path); err != nil {
+		return err
+	}
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if c.LocalID == nil || c.Type.Type() != info.Mode().Type() ||
+		(!info.IsDir() && (!info.Mode().IsRegular() || c.Size != info.Size() || !c.Time.Equal(info.ModTime()))) {
+		return fmt.Errorf("%s changed after it was listed", c.URL.Path)
+	}
+	id, err := currentMirrorID(parent, name, info)
+	if err != nil {
+		return err
+	}
+	if id.Device != c.LocalID.Device || id.Inode != c.LocalID.Inode || !moved && c.LocalID.ChangeNS != 0 && c.LocalID.ChangeNS != id.ChangeNS {
+		return fmt.Errorf("%s changed after it was listed", c.URL.Path)
+	}
+	return nil
+}
+
+// Unmarked prerelease copies have no trustworthy target name. Protect the
+// original when a destructive action actually selects it. The stage-like
+// spelling does not reserve a source name or block an unrelated transfer.
+func protectUnidentifiedOriginal(path string) error {
+	for p := filepath.Clean(path); filepath.Dir(p) != p; p = filepath.Dir(p) {
+		if !strings.EqualFold(filepath.Base(p), "original") {
+			continue
+		}
+		suffix, ok := strings.CutPrefix(strings.ToLower(filepath.Base(filepath.Dir(p))), mirrorStagePrefix)
+		if !ok {
+			continue
+		}
+		legacy := suffix != "" && len(suffix) <= 10 && strings.Trim(suffix, "0123456789") == ""
+		if legacy || uuid.Validate(suffix) == nil {
+			return fmt.Errorf("unidentified original at %s, inspect it before retrying", p)
+		}
+	}
+	return nil
+}
+
+// Pin the destination before listing. A missing root is created on demand
+// beneath its nearest existing ancestor, including for copy-only mirrors.
+func openMirrorAnchor(path string) (*os.Root, error) {
+	for path = filepath.Clean(path); ; path = filepath.Dir(path) {
+		r, err := os.OpenRoot(path)
+		if !os.IsNotExist(err) || filepath.Dir(path) == path {
+			return r, err
+		}
+	}
+}
+
+func verifyMirrorDir(r *os.Root) error {
+	opened, err := r.Stat(".")
+	if err != nil {
+		return err
+	}
+	named, err := os.Lstat(r.Name())
+	if err != nil {
+		return err
+	}
+	if !named.IsDir() || !os.SameFile(opened, named) {
+		return fmt.Errorf("mirror directory %s changed", r.Name())
+	}
+	return nil
+}
+
+func mirrorOpenDir(anchor *os.Root, path string, create bool) (*os.Root, error) {
+	if anchor == nil {
+		var err error
+		anchor, err = openMirrorAnchor(path)
+		if err != nil {
+			return nil, err
+		}
+		defer anchor.Close()
+	}
+	rel, err := filepath.Rel(anchor.Name(), path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("invalid local mirror directory %q under %s", path, anchor.Name())
+	}
+	if err := verifyMirrorDir(anchor); err != nil {
+		return nil, err
+	}
+	r, err := anchor.OpenRoot(".")
+	if err != nil {
+		return nil, err
+	}
+	for name := range strings.SplitSeq(rel, string(os.PathSeparator)) {
+		if name == "." {
+			continue
+		}
+		info, err := r.Lstat(name)
+		if create && os.IsNotExist(err) {
+			err = r.Mkdir(name, 0o777)
+			if err == nil || os.IsExist(err) {
+				info, err = r.Lstat(name)
+			}
+		}
+		if err == nil && !info.IsDir() {
+			err = fmt.Errorf("%s is not a mirror directory", filepath.Join(r.Name(), name))
+		}
+		if err != nil {
+			r.Close()
+			return nil, err
+		}
+		next, err := r.OpenRoot(name)
+		r.Close()
+		if err != nil {
+			return nil, err
+		}
+		pinned, err := next.Stat(".")
+		if err == nil && !os.SameFile(pinned, info) {
+			err = fmt.Errorf("mirror directory %s changed", next.Name())
+		}
+		if err != nil {
+			next.Close()
+			return nil, err
+		}
+		r = next
+	}
+	return r, nil
+}
+
+type mirrorPublication struct {
+	parent *os.Root
+	name   string
+	listed *ClientContent
+}
+
+func prepareMirrorPublication(anchor *os.Root, listed *ClientContent, snapshotExisting, overwrite bool) (*mirrorPublication, error) {
+	path := filepath.Clean(listed.URL.Path)
+	parent, err := mirrorOpenDir(anchor, filepath.Dir(path), true)
+	if err != nil {
+		return nil, err
+	}
+	name := filepath.Base(path)
+	if snapshotExisting && listed.LocalID == nil && !strings.HasSuffix(filepath.ToSlash(listed.URL.Path), "/") {
+		info, err := parent.Lstat(name)
+		if err == nil {
+			if !overwrite {
+				parent.Close()
+				return nil, ObjectAlreadyExists{}
+			}
+			snapshot := *listed
+			snapshot.LocalID, err = currentMirrorID(parent, name, info)
+			snapshot.Type, snapshot.Time, snapshot.Size = info.Mode(), info.ModTime(), info.Size()
+			listed = &snapshot
+		}
+		if err != nil && !os.IsNotExist(err) {
+			parent.Close()
+			return nil, err
+		}
+	}
+	return &mirrorPublication{parent, name, listed}, nil
+}
+
+func (p *mirrorPublication) makeDir() error {
+	if err := verifyMirrorDir(p.parent); err != nil {
+		return err
+	}
+	err := p.parent.Mkdir(p.name, 0o777)
+	if os.IsExist(err) {
+		info, e := p.parent.Lstat(p.name)
+		if e != nil {
+			return e
+		}
+		if info.IsDir() {
+			return nil
+		}
+	}
+	return err
+}
+
+func (p *mirrorPublication) publish(part string) error {
+	if err := verifyMirrorDir(p.parent); err != nil {
+		return err
+	}
+	publish := func() error {
+		// Link is a portable, exclusive commit. Some filesystems (e.g. FAT)
+		// lack hard links but do support an exclusive rename.
+		err := p.parent.Link(part, p.name)
+		if err == nil || errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if moveErr := mirrorRenameExclusive(p.parent, part, p.parent, p.name); moveErr != nil {
+			return errors.Join(err, moveErr)
+		}
+		return nil
+	}
+	if p.listed.LocalID == nil {
+		return publish()
+	}
+	if !p.listed.Type.IsRegular() {
+		return fmt.Errorf("cannot overwrite %s as a regular file", p.listed.URL.Path)
+	}
+	return replaceMirrorEntry(p.parent, p.listed, publish)
+}
+
+const (
+	mirrorStagePrefix  = ".mcli-replace-"
+	mirrorRestoreMagic = "mcli mirror replacement v1\n"
+	mirrorStageMagic   = "mcli mirror replacement v2\n"
+)
+
+// The marker is locked before writing its signature and throughout staging,
+// moving the original, publication and cleanup. Its signature names this
+// specific private directory so copying a marker to another name is harmless.
+type mirrorStage struct {
+	parent, dir  *os.Root
+	name, target string
+	lock         *os.File
+}
+
+func newMirrorStage(parent *os.Root, target string) (*mirrorStage, error) {
+	name := mirrorStagePrefix + uuid.NewString()
+	if err := parent.Mkdir(name, 0o700); err != nil {
+		return nil, err
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	s := &mirrorStage{parent: parent, dir: dir, name: name, target: target}
+	s.lock, err = dir.OpenFile("restore-target", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, errors.Join(err, dir.Close(), removeMirrorDirectory(parent, name))
+	}
+	locked, err := tryMirrorLock(s.lock)
+	if err == nil && !locked {
+		err = fmt.Errorf("cannot lock new mirror stage %s", dir.Name())
+	}
+	if err == nil {
+		_, err = s.lock.WriteString(mirrorStageMagic + name + "\n" + target)
+	}
+	if err != nil {
+		// Ownership was never published. Only remove the marker we created
+		// and an empty directory, even if initialization raced another process.
+		return nil, errors.Join(err, s.lock.Close(), dir.Remove("restore-target"), dir.Close(), removeMirrorDirectory(parent, name))
+	}
+	return s, nil
+}
+
+func (s *mirrorStage) recoveryError() error {
+	return fmt.Errorf("interrupted mirror replacement of %s: original file retained at %s, recover it before retrying", filepath.Join(s.parent.Name(), s.target), filepath.Join(s.dir.Name(), "original"))
+}
+
+// Never recursively remove the stage: an original of any type must survive.
+// Only the copier's private incoming tree can be discarded recursively.
+func (s *mirrorStage) close() error {
+	cleanErr := s.cleanContents()
+	var lockErr error
+	if s.lock != nil {
+		lockErr = s.lock.Close()
+	}
+	dirErr := s.dir.Close()
+	if cleanErr == nil {
+		// Release the unlinked marker and directory handles before rmdir.
+		// Some Windows filesystems defer deletion until the last close.
+		cleanErr = removeMirrorDirectory(s.parent, s.name)
+	}
+	return errors.Join(cleanErr, lockErr, dirErr)
+}
+
+func (s *mirrorStage) cleanContents() error {
+	if err := verifyMirrorDir(s.dir); err != nil {
+		return err
+	}
+	if _, err := s.dir.Lstat("original"); !os.IsNotExist(err) {
+		if err == nil {
+			return s.recoveryError()
+		}
+		return err
+	}
+	entries, err := fs.ReadDir(s.dir.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		switch e.Name() {
+		case "new", "ready", "restore-target":
+		default:
+			return fmt.Errorf("unrecognized file in mirror stage %s, inspect it before retrying", filepath.Join(s.dir.Name(), e.Name()))
+		}
+	}
+	for _, e := range entries {
+		if e.Name() != "restore-target" {
+			if err := s.dir.RemoveAll(e.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	if err := s.dir.Remove("restore-target"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// Claim the entry in a private, marked directory, then inspect what actually
+// moved. A save between the check and rename is returned exclusively or kept
+// at the reported recovery path. No unlink is issued against the public name.
+func (s *mirrorStage) replace(listed *ClientContent, publish func() error) error {
+	if err := verifyMirrorDir(s.dir); err != nil {
+		return err
+	}
+	if err := listed.checkLocal(s.parent, s.target, false); err != nil {
+		return err
+	}
+	backup := filepath.Join(s.name, "original")
+	if err := claimMirrorOriginal(s); err != nil {
+		return err
+	}
+	err := listed.checkLocal(s.dir, "original", true)
+	if err == nil && publish != nil {
+		err = publish()
+		if err == nil {
+			// An editor can still hold the old inode open while the new
+			// name is published. Keep an observed later edit for recovery.
+			if changed := listed.checkLocal(s.dir, "original", true); changed != nil {
+				return errors.Join(changed, s.recoveryError())
+			}
+		}
+	}
+	if err == nil {
+		return s.dir.Remove("original")
+	}
+	// Link can restore a regular file without replacing a concurrent save.
+	// Leave directories and other unexpected types for explicit recovery.
+	info, statErr := s.dir.Lstat("original")
+	if statErr == nil && info.Mode().IsRegular() {
+		if restore := mirrorRenameExclusive(s.dir, "original", s.parent, s.target); restore == nil {
+			return err
+		} else if errors.Is(restore, os.ErrExist) {
+			return errors.Join(err, s.recoveryError())
+		}
+		if restore := s.parent.Link(backup, s.target); restore == nil {
+			linked, checkErr := s.parent.Lstat(s.target)
+			if checkErr != nil || !os.SameFile(info, linked) {
+				return errors.Join(err, checkErr, s.recoveryError())
+			}
+			return errors.Join(err, s.dir.Remove("original"))
+		} else {
+			err = errors.Join(err, restore)
+		}
+	}
+	return errors.Join(err, statErr, s.recoveryError())
+}
+
+func replaceMirrorEntry(parent *os.Root, listed *ClientContent, publish func() error) error {
+	if err := listed.checkLocal(parent, filepath.Base(listed.URL.Path), false); err != nil {
+		return err
+	}
+	stage, err := newMirrorStage(parent, filepath.Base(listed.URL.Path))
+	if err != nil {
+		return err
+	}
+	return errors.Join(stage.replace(listed, publish), stage.close())
+}
+
+func removeMirrorLocal(anchor *os.Root, root, key string, listed *ClientContent) (bool, error) {
+	key = strings.TrimSuffix(key, "/")
+	if !validMirrorLocalKey(key) {
+		return false, fmt.Errorf("invalid local mirror removal %q", key)
+	}
+	path := filepath.Join(root, filepath.FromSlash(key))
+	parent, err := mirrorOpenDir(anchor, filepath.Dir(path), false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer parent.Close()
+	name := filepath.Base(path)
+	if err := listed.checkLocal(parent, name, false); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if listed.Type.IsDir() {
+		// A directory-only unlink cannot remove a concurrent regular file.
+		err = removeMirrorDirectory(parent, name)
+		if isSysErrNotEmpty(err) {
+			return false, nil
+		}
+	} else {
+		err = replaceMirrorEntry(parent, listed, nil)
+	}
+	return err == nil, err
+}
+
+type mirrorDirReplacement struct {
+	anchor      *os.Root
+	target      *ClientContent
+	stage       *mirrorStage
+	failed      atomic.Bool
+	hasChildren bool
+}
+
+func (r *mirrorDirReplacement) destination(suffix string) (string, error) {
+	if r.stage == nil {
+		parent, err := mirrorOpenDir(r.anchor, filepath.Dir(r.target.URL.Path), false)
+		if err != nil {
+			return "", err
+		}
+		name := filepath.Base(r.target.URL.Path)
+		if err := r.target.checkLocal(parent, name, false); err != nil {
+			parent.Close()
+			return "", err
+		}
+		r.stage, err = newMirrorStage(parent, name)
+		if err != nil {
+			parent.Close()
+			return "", err
+		}
+		if err := r.stage.dir.Mkdir("new", 0o777); err != nil {
+			return "", err
+		}
+	}
+	if strings.Trim(suffix, "/") != "" {
+		r.hasChildren = true
+	}
+	name := filepath.Join(r.stage.dir.Name(), "new", filepath.FromSlash(suffix))
+	if strings.HasSuffix(suffix, "/") {
+		name += string(os.PathSeparator)
+	}
+	return name, nil
+}
+
+func (r *mirrorDirReplacement) finish(commit bool) error {
+	s := r.stage
+	if s == nil {
+		return nil
+	}
+	defer s.parent.Close()
+	var err error
+	if commit && !r.failed.Load() {
+		publish := func() error { return s.parent.Mkdir(s.target, 0o777) }
+		if r.hasChildren {
+			// FreeBSD's Go/x/sys renameat has no no-replace flag. An empty
+			// marker needs only Mkdir, but a populated tree must be published
+			// as a unit. Verify the filesystem supports that operation before
+			// moving the listed file out of its public name.
+			if err = mirrorRenameExclusive(s.dir, "new", s.dir, "ready"); err != nil {
+				return errors.Join(fmt.Errorf("cannot publish staged directory %s exclusively: %w", r.target.URL.Path, err), s.close())
+			}
+			publish = func() error { return mirrorRenameExclusive(s.dir, "ready", s.parent, s.target) }
+		}
+		err = s.replace(r.target, publish)
+	}
+	return errors.Join(err, s.close())
+}
+
+// Inspect only destination stages. A lockless v1 stage has no ownership
+// protocol, so even a stage without an original cannot be reclaimed safely.
+func inspectMirrorStage(anchor *os.Root, path string, clean bool) (bool, error) {
+	name := filepath.Base(path)
+	if !strings.HasPrefix(name, mirrorStagePrefix) {
+		return false, nil
+	}
+	parent, err := mirrorOpenDir(anchor, filepath.Dir(path), false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer parent.Close()
+	info, err := parent.Lstat(name)
+	if os.IsNotExist(err) || err == nil && !info.IsDir() {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return false, err
+	}
+	s := mirrorStage{parent: parent, dir: dir, name: name}
+	defer func() {
+		if s.dir != nil {
+			s.dir.Close()
+		}
+		if s.lock != nil {
+			s.lock.Close()
+		}
+	}()
+	marker, err := dir.Lstat("restore-target")
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !marker.Mode().IsRegular() || marker.Size() > 4096 {
+		return false, nil
+	}
+	f, err := dir.Open("restore-target")
+	if err != nil {
+		return false, err
+	}
+	s.lock = f
+	data, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil {
+		return false, err
+	}
+	target, owned := strings.CutPrefix(string(data), mirrorStageMagic+name+"\n")
+	if !owned {
+		var legacy bool
+		target, legacy = strings.CutPrefix(string(data), mirrorRestoreMagic)
+		if !legacy {
+			return false, nil
+		}
+	}
+	if !filepath.IsLocal(target) || filepath.Base(target) != target || target == "." {
+		return false, nil
+	}
+	s.target = target
+	if owned {
+		locked, err := tryMirrorLock(f)
+		if err != nil || !locked {
+			return true, err
+		}
+	}
+	// An inspector may have opened a marker just before its owner removed
+	// it. Only the lock on the currently named marker establishes ownership.
+	opened, err := f.Stat()
+	if err != nil {
+		return true, err
+	}
+	current, err := dir.Lstat("restore-target")
+	if err != nil || !os.SameFile(opened, current) {
+		return true, fmt.Errorf("mirror stage marker changed at %s", path)
+	}
+	if _, err := dir.Lstat("original"); !os.IsNotExist(err) {
+		if err != nil {
+			return true, err
+		}
+		return true, s.recoveryError()
+	}
+	if !owned {
+		return true, fmt.Errorf("cannot establish ownership of mirror stage %s, inspect it before retrying", path)
+	}
+	if clean {
+		err := s.close()
+		s.lock, s.dir = nil, nil
+		return true, err
+	}
+	return true, nil
+}
+
+func (s *mirrorScan) hidesTarget(root ClientURL, key string) (bool, error) {
+	if hidden, err := s.hides(root, key); hidden || err != nil {
+		return hidden, err
+	}
+	if root.Type == fileSystem && strings.Contains(key, mirrorStagePrefix) {
+		path := root.Path
+		for component := range strings.SplitSeq(filepath.ToSlash(key), "/") {
+			path = filepath.Join(path, component)
+			if strings.HasPrefix(component, mirrorStagePrefix) {
+				if stage, err := inspectMirrorStage(nil, path, false); stage || err != nil {
+					return stage, err
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
+// Open a handle relative to the pinned root for directory-only operations
+// missing from os.Root. Keep the descriptor live for the whole syscall.
+func withMirrorDirFD(r *os.Root, op func(uintptr) error) error {
+	d, err := r.Open(".")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return op(d.Fd())
+}

@@ -1,0 +1,89 @@
+//go:build darwin || freebsd || linux || netbsd || openbsd || solaris
+
+// Copyright (c) 2026 PGSTY
+//
+// This file is part of PGSTY SILO mcli
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+func listedMirrorID(path string, info os.FileInfo) (*mirrorFileID, error) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Ino == 0 {
+		return nil, fmt.Errorf("cannot identify mirror entry %s", path)
+	}
+	id := &mirrorFileID{Device: uint64(st.Dev), Inode: uint64(st.Ino)}
+	// Pruning children and sibling hard links can itself change ctime.
+	if info.Mode().IsRegular() && st.Nlink == 1 {
+		id.ChangeNS = mirrorCTime(st)
+	}
+	return id, nil
+}
+
+func currentMirrorID(_ *os.Root, name string, info os.FileInfo) (*mirrorFileID, error) {
+	return listedMirrorID(name, info)
+}
+
+func removeMirrorDirectory(parent *os.Root, name string) error {
+	return withMirrorDirFD(parent, func(fd uintptr) error { return unix.Unlinkat(int(fd), name, unix.AT_REMOVEDIR) })
+}
+
+func newMirrorSpill() (*os.File, error) {
+	f, err := os.CreateTemp("", "mcli-mirror-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		return nil, errors.Join(err, f.Close(), os.Remove(f.Name()))
+	}
+	return f, nil
+}
+
+func mirrorRenameExclusive(src *os.Root, old string, dst *os.Root, name string) error {
+	return withMirrorDirFD(src, func(from uintptr) error {
+		return withMirrorDirFD(dst, func(to uintptr) error { return mirrorRenameatExclusive(int(from), old, int(to), name) })
+	})
+}
+
+// The receiving directory is private and locked. Use its pinned descriptor
+// even on systems without exclusive rename support.
+func claimMirrorOriginal(s *mirrorStage) error {
+	if _, err := s.dir.Lstat("original"); !os.IsNotExist(err) {
+		if err != nil {
+			return err
+		}
+		return s.recoveryError()
+	}
+	return withMirrorDirFD(s.parent, func(from uintptr) error {
+		return withMirrorDirFD(s.dir, func(to uintptr) error { return unix.Renameat(int(from), s.target, int(to), "original") })
+	})
+}
+
+func tryMirrorLock(f *os.File) (bool, error) {
+	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return false, nil
+	}
+	return err == nil, err
+}

@@ -31,7 +31,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -492,7 +491,7 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo) 
 	}
 
 	if event.Type == "" && sURLs.TargetContent.URL.Type == fileSystem {
-		removed, err := removeMirrorLocal(mj.targetRoot.Path, mirrorRelative(mj.targetRoot, sURLs.TargetContent.URL), sURLs.TargetContent)
+		removed, err := removeMirrorLocal(mj.opts.localRoot, mj.targetRoot.Path, mirrorRelative(mj.targetRoot, sURLs.TargetContent.URL), sURLs.TargetContent)
 		if removed {
 			mj.status.PrintMsg(mirrorMessage{Target: sURLs.TargetContent.URL.Path, TotalCount: sURLs.TotalCount, TotalSize: sURLs.TotalSize, EventType: notification.ObjectRemovedDelete})
 		}
@@ -560,7 +559,7 @@ func (mj *mirrorJob) doMirrorWatch(ctx context.Context, targetPath string, tgtSS
 		mj.status.AddCounts(1)
 		sURLs.TotalSize = mj.status.Get()
 		sURLs.TotalCount = mj.status.GetCounts()
-		return mj.doMirror(ctx, sURLs, event, sURLs.TargetContent.URL.Path)
+		return mj.doMirror(ctx, sURLs, event, sURLs.TargetContent.URL.Path, mj.opts.localRoot)
 	}
 	return sURLs.WithError(probe.NewError(ObjectAlreadyExists{}))
 }
@@ -583,7 +582,7 @@ func convertSizeToTag(size int64) string {
 }
 
 // doMirror - Mirror an object to multiple destination. URLs status contains a copy of sURLs and error if any.
-func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, displayTarget string) URLs {
+func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, displayTarget string, anchor *os.Root) URLs {
 	if sURLs.Error != nil { // Erroneous sURLs passed.
 		return sURLs.WithError(sURLs.Error.Trace())
 	}
@@ -603,17 +602,17 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	targetAlias := sURLs.TargetAlias
 	targetURL := sURLs.TargetContent.URL
 	length := sURLs.SourceContent.Size
-	// A different key spelling may resolve to an existing file on this volume
-	// even though the ordered listings classified the source key as new.
-	if targetURL.Type == fileSystem && !mj.opts.isOverwrite && !mj.opts.activeActive &&
-		!strings.HasSuffix(filepath.ToSlash(targetURL.Path), "/") {
-		info, err := os.Lstat(targetURL.Path)
-		if err == nil && !info.IsDir() {
-			return sURLs.WithError(probe.NewError(ObjectAlreadyExists{}))
+	var local *mirrorPublication
+	if targetURL.Type == fileSystem {
+		if strings.HasSuffix(filepath.ToSlash(targetURL.Path), "/") && length != 0 {
+			return sURLs.WithError(probe.NewError(fmt.Errorf("directory object %s has size %d", sourceURL.Path, length)))
 		}
-		if err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+		var err error
+		local, err = prepareMirrorPublication(anchor, sURLs.TargetContent, event.Type != "", mj.opts.activeActive || mj.opts.isOverwrite)
+		if err != nil {
 			return sURLs.WithError(probe.NewError(err))
 		}
+		defer local.parent.Close()
 	}
 
 	mj.status.SetCaption(sourceURL.String() + ":")
@@ -660,7 +659,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 
 	if !mj.opts.isRetriable {
 		now := time.Now()
-		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
+		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
 		if ret.Error == nil {
 			durationMs := time.Since(now).Milliseconds()
 			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(sURLs.SourceContent.Size)}).Observe(float64(durationMs))
@@ -679,7 +678,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 		}
 
 		now := time.Now()
-		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
+		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
 		if ret.Error == nil {
 			durationMs := time.Since(now).Milliseconds()
 			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(sURLs.SourceContent.Size)}).Observe(float64(durationMs))
@@ -918,7 +917,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		var scan *mirrorScan
 		hidden, lookupErr := scan.hides(*newClientURL(sourceURLFull), objectKey)
 		if lookupErr == nil && !hidden {
-			hidden, lookupErr = scan.hides(*targetRoot, objectKey)
+			hidden, lookupErr = scan.hidesTarget(*targetRoot, objectKey)
 		}
 		if lookupErr != nil {
 			mj.statusCh <- URLs{Error: probe.NewError(lookupErr)}
@@ -1125,7 +1124,7 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 	}
 	if u.SourceContent != nil {
 		if p.deferDeletes && mj.targetRoot.Type == fileSystem {
-			hidden, err := opts.scan.hides(mj.targetRoot, key)
+			hidden, err := opts.scan.hidesTarget(mj.targetRoot, key)
 			if err != nil {
 				mj.statusCh <- u.WithError(probe.NewError(err))
 			}
@@ -1141,6 +1140,7 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 	if u.SourceContent != nil {
 		var replacement *mirrorDirReplacement
 		actual := u
+		anchor := opts.localRoot
 		if len(p.replacements) != 0 {
 			parent := opts.names.replacementRoot(key)
 			replacement = p.replacements[parent]
@@ -1154,12 +1154,13 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 				}
 				dest.URL.Path = where
 				actual.TargetContent = &dest
+				anchor = replacement.stage.dir
 			}
 		}
 		p.pending.Add(1)
 		mj.parallel.queueTask(func() URLs {
 			defer p.pending.Done()
-			result := mj.doMirror(ctx, actual, EventInfo{}, u.TargetContent.URL.Path)
+			result := mj.doMirror(ctx, actual, EventInfo{}, u.TargetContent.URL.Path, anchor)
 			result.TargetContent = u.TargetContent
 			if replacement != nil && result.Error != nil {
 				replacement.failed.Store(true)
@@ -1189,11 +1190,11 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 				if failed, err := p.copyFailed(key); failed || err != nil {
 					return u.WithError(probe.NewError(err))
 				}
-				for _, root := range []ClientURL{mj.sourceRoot, mj.targetRoot} {
-					hidden, err := opts.scan.hides(root, key)
-					if hidden || err != nil {
-						return u.WithError(probe.NewError(err))
-					}
+				if hidden, err := opts.scan.hides(mj.sourceRoot, key); hidden || err != nil {
+					return u.WithError(probe.NewError(err))
+				}
+				if hidden, err := opts.scan.hidesTarget(mj.targetRoot, key); hidden || err != nil {
+					return u.WithError(probe.NewError(err))
 				}
 			}
 			if checkSource && !opts.isFake {
@@ -1268,8 +1269,11 @@ func (mj *mirrorJob) startMirror(ctx context.Context) bool {
 
 func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, deferDeletes bool) (relist, complete bool) {
 	var copies, deletes mirrorQueue
-	defer copies.close()
-	defer deletes.close()
+	defer func() {
+		if err := errors.Join(copies.close(), deletes.close()); err != nil {
+			mj.statusCh <- URLs{Error: probe.NewError(err)}
+		}
+	}()
 	var dirs []URLs // pending local directories, outermost first
 	var planErr error
 	incomplete := false
@@ -1337,7 +1341,7 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 				planErr = deletes.replay(ctx, func(u URLs) {
 					key := mirrorRelative(mj.targetRoot, u.TargetContent.URL)
 					if opts.names.fileDirs.Contains(key) && opts.names.conflict(key) == nil {
-						replacements[key] = &mirrorDirReplacement{target: u.TargetContent}
+						replacements[key] = &mirrorDirReplacement{anchor: opts.localRoot, target: u.TargetContent}
 					}
 				})
 			}
@@ -1371,6 +1375,15 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 
 // when using a struct for copying, we could save a lot of passing of variables
 func (mj *mirrorJob) mirror(ctx context.Context) bool {
+	if mj.targetRoot.Type == fileSystem && !mj.opts.isFake {
+		anchor, err := openMirrorAnchor(mj.targetRoot.Path)
+		if err != nil {
+			errorIf(probe.NewError(err), "Unable to open mirror destination.")
+			return true
+		}
+		defer anchor.Close()
+		mj.opts.localRoot = anchor
+	}
 	mj.parallel.startWorkers()
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(ctx)

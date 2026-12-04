@@ -221,11 +221,6 @@ func (s *mirrorScan) hides(root ClientURL, suffix string) (bool, error) {
 	name := filepath.Clean(root.Path)
 	for _, component := range parts {
 		name = filepath.Join(name, component)
-		if strings.HasPrefix(component, ".mcli-replace-") {
-			if stage, err := inspectMirrorStage(name); stage || err != nil {
-				return stage, err
-			}
-		}
 		hidden, err := s.hiddenEntry(name, matchesIgnoredName(component, true))
 		if hidden || err != nil {
 			return hidden, err
@@ -476,45 +471,50 @@ func preserveAttributes(fd *os.File, attr map[string]string) *probe.Error {
 
 /// Object operations.
 
-func (f *fsClient) put(_ context.Context, reader io.Reader, size int64, progress io.Reader, opts PutOptions) (int64, *probe.Error) {
+func (f *fsClient) put(_ context.Context, reader io.Reader, size int64, progress io.Reader, opts PutOptions) (written int64, resultErr *probe.Error) {
 	// ContentType is not handled on purpose.
 	// For filesystem this is a redundant information.
 
 	// Extract dir name.
 	objectDir, objectName := filepath.Split(f.PathURL.Path)
 
-	if objectDir != "" {
-		// Create any missing top level directories.
-		if e := os.MkdirAll(objectDir, 0o777); e != nil {
-			err := f.toClientError(e, f.PathURL.Path)
-			return 0, err.Trace(f.PathURL.Path)
-		}
-
-		// Check if object name is empty, it must be an empty directory
+	part := uuid.NewString()
+	open, remove, chtimes := os.OpenFile, os.Remove, os.Chtimes
+	if local := opts.mirrorLocal; local != nil {
+		open, remove, chtimes = local.parent.OpenFile, local.parent.Remove, local.parent.Chtimes
 		if objectName == "" {
-			return 0, nil
+			if size != 0 {
+				return 0, probe.NewError(fmt.Errorf("directory object %s has size %d", f.PathURL.Path, size))
+			}
+			// The GET may see a newer version than the inventory.
+			if n, err := io.CopyN(io.Discard, reader, 1); n != 0 || err != io.EOF {
+				return 0, probe.NewError(fmt.Errorf("cannot confirm empty directory object %s: read %d bytes (%v)", f.PathURL.Path, n, err))
+			}
+			return 0, probe.NewError(local.makeDir())
 		}
+	} else {
+		if objectDir != "" {
+			if err := os.MkdirAll(objectDir, 0o777); err != nil {
+				return 0, f.toClientError(err, f.PathURL.Path)
+			}
+			if objectName == "" {
+				return 0, nil
+			}
+		}
+		part = filepath.Join(objectDir, part)
 	}
-
-	objectPath := f.PathURL.Path
-
-	if err := checkPathLength(objectPath); err != nil {
+	if err := checkPathLength(f.PathURL.Path); err != nil {
 		return 0, err
 	}
-
-	// Write to a temporary file "objectpath/uuid" before commit.
-	objectPartPath := filepath.Join(filepath.Dir(objectPath), uuid.NewString())
-
-	// We cannot resume this operation, then we
-	// should remove any partial download if any.
-	defer os.Remove(objectPartPath)
-
-	tmpFile, e := os.OpenFile(objectPartPath, os.O_CREATE|os.O_WRONLY, 0o666)
+	tmpFile, e := open(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 	if e != nil {
-		err := f.toClientError(e, f.PathURL.Path)
-		return 0, err.Trace(f.PathURL.Path)
+		return 0, f.toClientError(e, f.PathURL.Path)
 	}
-
+	defer func() {
+		if err := remove(part); opts.mirrorLocal != nil && err != nil && !os.IsNotExist(err) {
+			resultErr = probe.NewError(errors.Join(resultErr.ToGoError(), err))
+		}
+	}()
 	attr := make(map[string]string)
 	if _, ok := opts.metadata[metadataKey]; ok && opts.isPreserve {
 		attr, e = parseAttribute(opts.metadata)
@@ -568,24 +568,28 @@ func (f *fsClient) put(_ context.Context, reader io.Reader, size int64, progress
 		}
 	}
 
-	// Safely completed put. Now commit by renaming to actual filename.
-	if e = os.Rename(objectPartPath, objectPath); e != nil {
-		err := f.toClientError(e, objectPath)
-		return totalWritten, err.Trace(objectPartPath, objectPath)
-	}
-
 	if len(attr) != 0 && opts.isPreserve {
 		atime, mtime, err := parseAtimeMtime(attr)
 		if err != nil {
 			return totalWritten, err.Trace()
 		}
 		if !atime.IsZero() && !mtime.IsZero() {
-			if e := os.Chtimes(objectPath, atime, mtime); e != nil {
+			if e := chtimes(part, atime, mtime); e != nil {
 				return totalWritten, probe.NewError(e)
 			}
 		}
 	}
 
+	if local := opts.mirrorLocal; local != nil {
+		e = local.publish(part)
+	} else {
+		if err := os.Rename(part, f.PathURL.Path); err != nil {
+			return totalWritten, f.toClientError(err, f.PathURL.Path).Trace(part, f.PathURL.Path)
+		}
+	}
+	if e != nil {
+		return totalWritten, probe.NewError(e)
+	}
 	return totalWritten, nil
 }
 
@@ -777,8 +781,9 @@ func (f *fsClient) Copy(ctx context.Context, source string, opts CopyOptions, pr
 	defer rc.Close()
 
 	putOpts := PutOptions{
-		metadata:   opts.metadata,
-		isPreserve: opts.isPreserve,
+		mirrorLocal: opts.mirrorLocal,
+		metadata:    opts.metadata,
+		isPreserve:  opts.isPreserve,
 	}
 
 	destination := f.PathURL.Path
@@ -1357,6 +1362,16 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 	if ctx.Err() != nil {
 		return probe.NewError(ctx.Err())
 	}
+	if opts.mirrorTarget && info != nil && strings.HasPrefix(filepath.Base(dir), mirrorStagePrefix) {
+		stage, err := inspectMirrorStage(opts.mirrorAnchor, dir, opts.cleanMirrorStages)
+		if err != nil {
+			return probe.NewError(err)
+		}
+		if stage {
+			opts.mirrorScan.record(dir, info)
+			return nil
+		}
+	}
 	// Opening dir/. also checks search permission before Readdir stats children.
 	entries, err := readDir(strings.TrimSuffix(dir, string(filepath.Separator)) + string(filepath.Separator) + ".")
 	if err != nil {
@@ -1376,16 +1391,6 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 		}
 		return f.toClientError(err, dir)
 	}
-	if info != nil {
-		stage, err := inspectMirrorStage(dir)
-		if err != nil {
-			return probe.NewError(err)
-		}
-		if stage {
-			opts.mirrorScan.record(dir, info)
-			return nil
-		}
-	}
 	opts.mirrorNormNames.align(dir, entries)
 	if info == nil && len(opts.localBucketNames) > 0 {
 		if err := useBucketNames(dir, entries, opts.localBucketNames); err != nil {
@@ -1393,10 +1398,25 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 		}
 	}
 
+	emit := func(name string, info os.FileInfo, size int64) *probe.Error {
+		c := &ClientContent{URL: *newClientURL(name), Time: info.ModTime(), Type: info.Mode(), Size: size}
+		if opts.mirrorTarget {
+			id, err := listedMirrorID(filepath.Clean(name), info)
+			if err != nil {
+				return probe.NewError(err)
+			}
+			c.LocalID = id
+		}
+		out <- c
+		return nil
+	}
+
 	// A remove pass compares every target directory with the source. This
 	// gives implicit parents their own lifetime, even after their last child goes.
 	if opts.listMirrorParents && info != nil {
-		out <- &ClientContent{URL: *newClientURL(dir + string(filepath.Separator)), Time: info.ModTime(), Type: os.ModeDir}
+		if err := emit(dir+string(filepath.Separator), info, 0); err != nil {
+			return err
+		}
 	}
 	empty := true
 	for _, entry := range entries {
@@ -1436,11 +1456,15 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 			}
 		}
 		if entry.Mode().IsRegular() {
-			out <- &ClientContent{URL: *newClientURL(name), Time: entry.ModTime(), Size: entry.Size(), Type: entry.Mode()}
+			if err := emit(name, entry, entry.Size()); err != nil {
+				return err
+			}
 		}
 	}
 	if empty && info != nil && !opts.listMirrorParents {
-		out <- &ClientContent{URL: *newClientURL(dir + string(filepath.Separator)), Time: info.ModTime(), Type: os.ModeDir}
+		if err := emit(dir+string(filepath.Separator), info, 0); err != nil {
+			return err
+		}
 	}
 	return nil
 }

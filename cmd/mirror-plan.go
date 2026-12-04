@@ -30,7 +30,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/minio/minio-go/v7/pkg/set"
@@ -47,7 +46,6 @@ type mirrorQueue struct {
 	file  *os.File
 	buf   *bufio.Writer
 	enc   *gob.Encoder
-	path  string
 }
 
 func (q *mirrorQueue) Write(data []byte) (int, error) {
@@ -55,15 +53,11 @@ func (q *mirrorQueue) Write(data []byte) (int, error) {
 		if len(data) <= mirrorQueueMemory-q.small.Len() {
 			return q.small.Write(data)
 		}
-		f, err := os.CreateTemp("", "mcli-mirror-*")
+		f, err := newMirrorSpill()
 		if err != nil {
 			return 0, fmt.Errorf("cannot spill mirror plan to %s: %w", os.TempDir(), err)
 		}
 		q.file = f
-		// An unlinked, open file also disappears on process exit on POSIX.
-		if err := os.Remove(f.Name()); err != nil {
-			q.path = f.Name()
-		}
 		q.buf = bufio.NewWriter(f)
 		if _, err := q.small.WriteTo(q.buf); err != nil {
 			return 0, err
@@ -80,13 +74,11 @@ func (q *mirrorQueue) add(u URLs) error {
 	return q.enc.Encode(u)
 }
 
-func (q *mirrorQueue) close() {
+func (q *mirrorQueue) close() error {
 	if q.file != nil {
-		q.file.Close()
-		if q.path != "" {
-			os.Remove(q.path)
-		}
+		return q.file.Close()
 	}
+	return nil
 }
 
 func (q *mirrorQueue) flush() error {
@@ -716,201 +708,6 @@ func (p *mirrorPass) copyFailed(key string) (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-// Only remove the listed entry. Directories are scheduled after children,
-// and an excluded child, metadata file or newly created file keeps its parent.
-func removeMirrorLocal(root, key string, listed *ClientContent) (bool, error) {
-	key = filepath.FromSlash(strings.TrimSuffix(key, "/"))
-	if !filepath.IsLocal(key) || filepath.Clean(key) != key || key == "." {
-		return false, fmt.Errorf("invalid local mirror removal %q", key)
-	}
-	r, err := os.OpenRoot(filepath.Clean(root))
-	if err != nil {
-		return false, err
-	}
-	defer r.Close()
-	parent := "."
-	for component := range strings.SplitSeq(key, string(filepath.Separator)) {
-		parent = filepath.Join(parent, component)
-		info, err := r.Lstat(parent)
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return false, nil
-		}
-		if parent == key {
-			if info.IsDir() != listed.Type.IsDir() {
-				return false, nil
-			}
-			if info.Mode().IsRegular() && (info.Size() != listed.Size || !info.ModTime().Equal(listed.Time)) {
-				return false, fmt.Errorf("%s changed after it was listed", filepath.Join(root, key))
-			}
-		}
-	}
-	if err := r.Remove(key); err != nil {
-		if os.IsNotExist(err) || isSysErrNotEmpty(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
-
-type mirrorDirReplacement struct {
-	target   *ClientContent
-	tmp      string
-	original os.FileInfo
-	failed   atomic.Bool
-}
-
-// Build the incoming tree alongside the old file. Consumers see the real
-// directory only after every selected copy into it has succeeded.
-func (r *mirrorDirReplacement) destination(suffix string) (string, error) {
-	target := r.target.URL.Path
-	if r.tmp == "" {
-		info, err := os.Lstat(target)
-		if err != nil {
-			return "", err
-		}
-		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("%s is no longer a regular file", target)
-		}
-		if info.Size() != r.target.Size || !info.ModTime().Equal(r.target.Time) {
-			return "", fmt.Errorf("%s changed after it was listed", target)
-		}
-		r.original = info
-		r.tmp, err = os.MkdirTemp(filepath.Dir(target), ".mcli-replace-")
-		if err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(filepath.Join(r.tmp, "restore-target"), []byte(mirrorRestoreMagic+filepath.Base(target)), 0o600); err != nil {
-			return "", err
-		}
-		if err := os.Mkdir(filepath.Join(r.tmp, "new"), 0o777); err != nil {
-			return "", err
-		}
-	}
-	name := filepath.Join(r.tmp, "new", filepath.FromSlash(suffix))
-	if strings.HasSuffix(suffix, "/") {
-		name += string(filepath.Separator)
-	}
-	return name, nil
-}
-
-func (r *mirrorDirReplacement) finish(commit bool) error {
-	target := r.target.URL.Path
-	if r.tmp == "" {
-		return nil
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			os.RemoveAll(r.tmp)
-		}
-	}()
-	if !commit || r.failed.Load() {
-		return nil
-	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, r.original) || info.Size() != r.original.Size() || !info.ModTime().Equal(r.original.ModTime()) {
-		return fmt.Errorf("%s changed during mirror", target)
-	}
-	backup := filepath.Join(r.tmp, "original")
-	if err := os.Rename(target, backup); err != nil {
-		return err
-	}
-	// A concurrent writer can claim the path between the two renames. Link
-	// the old regular file back exclusively on failure; preserve both files
-	// if the destination has already been claimed.
-	moved, err := os.Lstat(backup)
-	if err == nil && (!os.SameFile(moved, r.original) || moved.Size() != r.original.Size() || !moved.ModTime().Equal(r.original.ModTime())) {
-		err = fmt.Errorf("%s changed during mirror", target)
-	}
-	if err == nil {
-		err = os.Rename(filepath.Join(r.tmp, "new"), target)
-	}
-	if err != nil {
-		if restore := os.Link(backup, target); restore != nil {
-			cleanup = false
-			return fmt.Errorf("%w; original file retained at %s: %v", err, backup, restore)
-		}
-		return err
-	}
-	return nil
-}
-
-// A process can exit after moving the old file but before publishing the
-// directory or restoring the file. Keep its recovery copy out of later plans.
-const mirrorRestoreMagic = "mcli mirror replacement v1\n"
-
-// A second mirror must not prune files from beneath an in-flight copy. After
-// a crash, the presence of original means the previous backup needs recovery.
-func inspectMirrorStage(dir string) (bool, error) {
-	suffix, stageName := strings.CutPrefix(filepath.Base(dir), ".mcli-replace-")
-	if !stageName {
-		return false, nil
-	}
-	backup := filepath.Join(dir, "original")
-	marker := filepath.Join(dir, "restore-target")
-	info, err := os.Lstat(marker)
-	if os.IsNotExist(err) {
-		// Earlier candidates left an unmarked MkdirTemp directory if they
-		// stopped between renames. The original basename is unknown.
-		if suffix == "" || len(suffix) > 10 || strings.Trim(suffix, "0123456789") != "" {
-			return false, nil
-		}
-		info, err = os.Lstat(dir)
-		if os.IsNotExist(err) || err == nil && !info.IsDir() {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		info, err = os.Lstat(backup)
-		if err == nil && info.Mode().IsRegular() {
-			return true, fmt.Errorf("possible interrupted mirror replacement: original file retained at %s, inspect it before retrying", backup)
-		}
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	if errors.Is(err, syscall.ENOTDIR) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > 4096 {
-		return false, nil
-	}
-	f, err := os.Open(marker)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 4096))
-	if err != nil {
-		return false, err
-	}
-	name, ok := strings.CutPrefix(string(data), mirrorRestoreMagic)
-	if !ok || !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." {
-		return false, nil
-	}
-	if _, err := os.Lstat(backup); os.IsNotExist(err) {
-		return true, nil
-	} else if err != nil {
-		return true, err
-	}
-	return true, fmt.Errorf("interrupted mirror replacement of %s: original file retained at %s, recover it before retrying", filepath.Join(filepath.Dir(dir), name), backup)
 }
 
 func checkMirrorEventName(root, key string, buckets set.StringSet, spellings mirrorNormNames) error {

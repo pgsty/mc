@@ -64,6 +64,7 @@ type GetOptions struct {
 
 // PutOptions holds options for PUT operation
 type PutOptions struct {
+	mirrorLocal           *mirrorPublication
 	metadata              map[string]string
 	sse                   encrypt.ServerSide
 	md5, disableMultipart bool
@@ -107,6 +108,9 @@ type ListOptions struct {
 	ShowDir           DirOpt
 	Count             int
 	IncludeEmptyDirs  bool
+	mirrorTarget      bool
+	cleanMirrorStages bool
+	mirrorAnchor      *os.Root
 	listMirrorParents bool
 	skipMirrorErrors  bool
 	skipMirrorBucket  func(string) bool
@@ -118,6 +122,7 @@ type ListOptions struct {
 
 // CopyOptions holds options for copying operation
 type CopyOptions struct {
+	mirrorLocal      *mirrorPublication
 	versionID        string
 	size             int64
 	srcSSE, tgtSSE   encrypt.ServerSide
@@ -218,6 +223,7 @@ type Client interface {
 
 // ClientContent - Content container for content metadata
 type ClientContent struct {
+	LocalID      *mirrorFileID `json:"-"` // Filesystem identity from the mirror inventory, including spilled plans.
 	URL          ClientURL
 	BucketName   string // only valid and set for client-type objectStorage
 	Time         time.Time

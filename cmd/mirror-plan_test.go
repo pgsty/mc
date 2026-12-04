@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -236,6 +238,28 @@ func TestMirrorRemoveLocalNameCollisions(t *testing.T) {
 	}
 }
 
+// Exercise the actual test volume. Some kernels expose the operation but
+// the backing filesystem declines it.
+func testMirrorExclusiveDirectory(t *testing.T) bool {
+	t.Helper()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.Mkdir("src", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err = mirrorRenameExclusive(root, "src", root, "dst")
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
+		return false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return true
+}
+
 func TestMirrorReplaceFileWithDirectory(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint("unreadable=", fail), func(t *testing.T) {
@@ -269,7 +293,7 @@ func TestMirrorReplaceFileWithDirectory(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--overwrite", "--skip-errors", src, dst)
-			if fail {
+			if fail || !testMirrorExclusiveDirectory(t) {
 				got, err := os.ReadFile(target)
 				now, statErr := os.Stat(target)
 				if r.exitCode != 1 || err != nil || statErr != nil || !os.SameFile(old, now) || string(got) != "previous" {
@@ -298,7 +322,7 @@ func TestMirrorReplacementRechecksTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			repl := mirrorDirReplacement{target: &ClientContent{URL: *newClientURL(name), Time: listed.ModTime(), Size: listed.Size()}}
+			repl := mirrorDirReplacement{target: &ClientContent{LocalID: testMirrorID(t, name, listed), URL: *newClientURL(name), Time: listed.ModTime(), Size: listed.Size()}}
 			update := func() {
 				t.Helper()
 				if err := os.WriteFile(name, []byte("concurrent write"), 0o600); err != nil {
@@ -375,6 +399,12 @@ func TestMirrorReplacementRequiresCompleteSource(t *testing.T) {
 			got, readErr := os.ReadFile(original)
 			if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte(`"status":"failure"`)) || err != nil || readErr != nil || !os.SameFile(before, after) || string(got) != "previous backup" {
 				t.Fatalf("incomplete replacement: exit=%d old=%q stat=%v read=%v: %s", r.exitCode, got, err, readErr, r.stdout)
+			}
+			if !testMirrorExclusiveDirectory(t) {
+				if got, err := os.ReadFile(filepath.Join(dst, "tree-other")); err != nil || string(got) != "old sibling" {
+					t.Fatalf("unsupported publication lost sibling: %q, %v", got, err)
+				}
+				return
 			}
 			if got, err := os.ReadFile(filepath.Join(dst, "tree-other", "ok")); err != nil || string(got) != "new sibling" {
 				t.Fatalf("unrelated replacement: %q, %v", got, err)
@@ -912,7 +942,11 @@ func TestMirrorNormalization(t *testing.T) {
 func TestMirrorQueueSpill(t *testing.T) {
 	for _, size := range []int{50, mirrorQueueMemory + 32} {
 		var q mirrorQueue
-		t.Cleanup(q.close)
+		t.Cleanup(func() {
+			if err := q.close(); err != nil {
+				t.Error(err)
+			}
+		})
 		u := URLs{TargetContent: &ClientContent{URL: ClientURL{Path: strings.Repeat("x", size)}}}
 		if err := q.add(u); err != nil {
 			t.Fatal(err)
@@ -979,7 +1013,7 @@ func TestMirrorIgnoresActiveReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := mirrorDirReplacement{target: &ClientContent{URL: *newClientURL(target), Size: info.Size(), Time: info.ModTime()}}
+	r := mirrorDirReplacement{target: &ClientContent{LocalID: testMirrorID(t, target, info), URL: *newClientURL(target), Size: info.Size(), Time: info.ModTime()}}
 	staged, err := r.destination("child")
 	if err != nil {
 		t.Fatal(err)
@@ -1080,4 +1114,13 @@ func TestMirrorUploadLocalAliases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testMirrorID(t *testing.T, name string, info os.FileInfo) *mirrorFileID {
+	t.Helper()
+	id, err := listedMirrorID(name, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
