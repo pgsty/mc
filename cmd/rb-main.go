@@ -132,8 +132,8 @@ func listBucketsURLs(ctx context.Context, url string) ([]string, *probe.Error) {
 	return buckets, nil
 }
 
-// Delete all versions and delete markers selected by a recursive operation.
-func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
+// Delete all eligible versions and delete markers. A retained key keeps its bucket.
+func deleteBucket(ctx context.Context, url string, isForce bool, keep func(string) bool) *probe.Error {
 	targetAlias, targetURL, _ := mustExpandAlias(url)
 	clnt, pErr := newClientFromAlias(targetAlias, targetURL)
 	if pErr != nil {
@@ -145,6 +145,7 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 	listCtx, cancelList := context.WithCancel(ctx)
 	defer cancelList()
 	listed := make(chan struct{})
+	var retained bool
 	var listErr *probe.Error
 	go func() {
 		defer close(listed)
@@ -167,6 +168,10 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 			}
 
 			urlString := content.URL.Path
+			if keep != nil && keep(strings.TrimPrefix(urlString, "/")) {
+				retained = true
+				continue
+			}
 
 			select {
 			case contentCh <- content:
@@ -203,6 +208,9 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 	}
 	if ctx.Err() != nil {
 		return probe.NewError(ctx.Err())
+	}
+	if retained {
+		return nil
 	}
 	// Return early if prefix delete
 	switch c := clnt.(type) {
@@ -301,7 +309,7 @@ func mainRemoveBucket(cliCtx *cli.Context) error {
 		}
 
 		for _, bucketURL := range bucketsURL {
-			e := deleteBucket(ctx, bucketURL, isForce)
+			e := deleteBucket(ctx, bucketURL, isForce, nil)
 			fatalIf(e.Trace(bucketURL), "Failed to remove `"+bucketURL+"`.")
 
 			printMsg(removeBucketMessage{

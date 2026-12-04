@@ -1,0 +1,652 @@
+// Copyright (c) 2026 PGSTY
+//
+// This file is part of PGSTY SILO mcli
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/minio/mc/pkg/probe"
+	"github.com/minio/minio-go/v7/pkg/set"
+)
+
+func TestMirrorPrunesOnlyObsoleteLocalDirectories(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	for _, dir := range []string{filepath.Join(src, "empty"), filepath.Join(dst, "empty"), filepath.Join(dst, "old/deep/tree"), filepath.Join(dst, "old.bak")} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"empty/stale", "old/deep/tree/last"} {
+		if err := os.WriteFile(filepath.Join(dst, name), []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty, err := os.Stat(filepath.Join(dst, "empty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--exclude", "*.bak", src, dst)
+	after, err := os.Stat(filepath.Join(dst, "empty"))
+	if r.exitCode != 0 || err != nil || !os.SameFile(empty, after) {
+		t.Fatalf("exit=%d dir=%v err=%v: %s", r.exitCode, after, err, r.stdout)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "old")); !os.IsNotExist(err) {
+		t.Fatalf("orphan survived: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "old.bak")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMirrorRemappedBucketOrder(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"ZEBRA", "alpha"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "zebra")); os.IsNotExist(err) {
+		t.Skip("requires a case-insensitive volume")
+	}
+	entries, err := readDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := useBucketNames(dir, entries, set.CreateStringSet("zebra", "alpha")); err != nil {
+		t.Fatal(err)
+	}
+	if entries[0].Name() != "alpha" || entries[1].Name() != "zebra" {
+		t.Fatalf("object listing order: %v, %v", entries[0].Name(), entries[1].Name())
+	}
+}
+
+func TestMirrorSkippedEntryChangesDuringScan(t *testing.T) {
+	root := t.TempDir()
+	recovery := filepath.Join(root, lostFoundDir)
+	if err := os.Mkdir(recovery, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fresh := filepath.Join(recovery, "fresh")
+	if err := os.WriteFile(fresh, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leaf := filepath.Join(root, ".DS_Store")
+	if err := os.WriteFile(leaf, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := fsNew(root + string(filepath.Separator))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scan mirrorScan
+	for c := range client.List(t.Context(), ListOptions{Recursive: true, IncludeEmptyDirs: true, mirrorScan: &scan}) {
+		if c.Err != nil {
+			t.Fatal(c.Err)
+		}
+	}
+	requireUnreadableMirrorDir(t, recovery, fresh, 0)
+	if hidden, err := scan.hides(client.GetURL(), "lost+found/stale"); err != nil || !hidden {
+		t.Fatalf("revoked directory: hidden=%t err=%v", hidden, err)
+	}
+	if runtime.GOOS == "darwin" {
+		if err := os.Remove(leaf); err != nil {
+			t.Fatal(err)
+		}
+		if hidden, err := scan.hides(client.GetURL(), ".DS_Store"); err != nil || !hidden {
+			t.Fatalf("disappeared metadata: hidden=%t err=%v", hidden, err)
+		}
+	}
+}
+
+// Serve a sorted S3 listing independently of the host volume's filename rules.
+func mirrorObjectServer(t *testing.T, keys []string) *httptest.Server {
+	t.Helper()
+	keys = slices.Sorted(slices.Values(keys))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/bucket/":
+		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+			_, _ = io.WriteString(w, "<ListBucketResult>")
+			for _, k := range keys {
+				fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", k, len("remote-"+k))
+			}
+			_, _ = io.WriteString(w, "</ListBucketResult>")
+		case r.Method == http.MethodGet || r.Method == http.MethodHead:
+			k := strings.TrimPrefix(r.URL.Path, "/bucket/")
+			if !slices.Contains(keys, k) {
+				t.Errorf("unexpected key: %s", k)
+				w.WriteHeader(404)
+				return
+			}
+			http.ServeContent(w, r, k, time.Unix(1, 0), strings.NewReader("remote-"+k))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(400)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestMirrorRemoveLocalNameCollisions(t *testing.T) {
+	for _, tc := range []struct {
+		name, local string
+		keys        []string
+	}{
+		{"upper source first", "a.txt", []string{"A.txt"}},
+		{"lower source last", "A.txt", []string{"a.txt"}},
+		{"two sources and existing file", "A.txt", []string{"A.txt", "a.txt"}},
+		{"two new sources", "", []string{"A.txt", "a.txt"}},
+		{"directory spelling", "lost+found/saved", []string{"LOST+FOUND/saved"}},
+	} {
+		for _, overwrite := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/overwrite=%t", tc.name, overwrite), func(t *testing.T) {
+				root := t.TempDir()
+				if err := os.WriteFile(filepath.Join(root, "probe"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				_, err := os.Stat(filepath.Join(root, "PROBE"))
+				folds := err == nil
+				if err := os.Remove(filepath.Join(root, "probe")); err != nil {
+					t.Fatal(err)
+				}
+				keys := append(slices.Clone(tc.keys), "M1", "M2", "M3")
+				server := mirrorObjectServer(t, keys)
+				var old os.FileInfo
+				local := filepath.Join(root, tc.local)
+				if tc.local != "" {
+					if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(local, []byte("original"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					old, err = os.Stat(local)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				args := []string{"--json", "mirror", "--remove", "--summary", "--max-workers", "1"}
+				if overwrite {
+					args[len(args)-1] = "4"
+					args = append(args, "--overwrite")
+				}
+				r := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket", root)...)
+				if folds {
+					excluded := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--exclude", "*", "b4/bucket", root)
+					if excluded.exitCode != 0 {
+						t.Fatalf("fully excluded collision: %s", excluded.stdout)
+					}
+				}
+				if folds {
+					if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("same local entry")) {
+						t.Fatalf("exit=%d out=%s err=%s", r.exitCode, r.stdout, r.stderr)
+					}
+					if tc.local == "" {
+						if _, err := os.Stat(filepath.Join(root, tc.keys[0])); !os.IsNotExist(err) {
+							t.Fatalf("ambiguous new file: %v", err)
+						}
+					} else {
+						got, err := os.ReadFile(local)
+						now, statErr := os.Stat(local)
+						if err != nil || statErr != nil || !os.SameFile(old, now) || string(got) != "original" {
+							t.Fatalf("original changed: %q, %v, %v", got, err, statErr)
+						}
+					}
+				} else if r.exitCode != 0 {
+					t.Fatalf("distinct names failed: %s %s", r.stdout, r.stderr)
+				}
+				for i := 1; i <= 3; i++ {
+					k := "M" + strconv.Itoa(i)
+					got, err := os.ReadFile(filepath.Join(root, k))
+					if err != nil || string(got) != "remote-"+k {
+						t.Fatalf("healthy %s: %q, %v", k, got, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMirrorReplaceFileWithDirectory(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint("unreadable=", fail), func(t *testing.T) {
+			src, dst := t.TempDir(), t.TempDir()
+			if err := os.Mkdir(filepath.Join(src, "tree"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			leaf := filepath.Join(src, "tree", "file")
+			if err := os.WriteFile(leaf, []byte("incoming"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS == "darwin" {
+				if err := os.WriteFile(filepath.Join(src, "tree", ".DS_Store"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if fail {
+				if err := os.Chmod(leaf, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.ReadFile(leaf); !os.IsPermission(err) {
+					t.Skip("requires an unprivileged user")
+				}
+			}
+			target := filepath.Join(dst, "tree")
+			if err := os.WriteFile(target, []byte("previous"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--overwrite", "--skip-errors", src, dst)
+			if fail {
+				got, err := os.ReadFile(target)
+				now, statErr := os.Stat(target)
+				if r.exitCode != 1 || err != nil || statErr != nil || !os.SameFile(old, now) || string(got) != "previous" {
+					t.Fatalf("failed replacement: exit=%d %q %v %v", r.exitCode, got, err, statErr)
+				}
+			} else if got, err := os.ReadFile(filepath.Join(target, "file")); r.exitCode != 0 || err != nil || string(got) != "incoming" {
+				t.Fatalf("replacement: exit=%d %q %v: %s", r.exitCode, got, err, r.stdout)
+			}
+			entries, err := os.ReadDir(dst)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("staging entries: %v %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestMirrorReplacementRechecksTarget(t *testing.T) {
+	for _, when := range []string{"after listing", "after staging", "canceled"} {
+		t.Run(when, func(t *testing.T) {
+			dst := t.TempDir()
+			name := filepath.Join(dst, "tree")
+			if err := os.WriteFile(name, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			listed, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repl := mirrorDirReplacement{target: &ClientContent{URL: *newClientURL(name), Time: listed.ModTime(), Size: listed.Size()}}
+			update := func() {
+				t.Helper()
+				if err := os.WriteFile(name, []byte("concurrent write"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := "concurrent write"
+			switch when {
+			case "after listing":
+				update()
+				if _, err := repl.destination("child"); err == nil {
+					t.Fatal("staged a changed target")
+				}
+			default:
+				if _, err := repl.destination("child"); err != nil {
+					t.Fatal(err)
+				}
+				if when == "after staging" {
+					update()
+					if err := repl.finish(true); err == nil {
+						t.Fatal("published over a concurrent write")
+					}
+				} else {
+					want = "old"
+					if err := repl.finish(false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			got, err := os.ReadFile(name)
+			entries, listErr := os.ReadDir(dst)
+			after, statErr := os.Stat(name)
+			if err != nil || string(got) != want || listErr != nil || len(entries) != 1 || statErr != nil || !os.SameFile(listed, after) {
+				t.Fatalf("target=%q entries=%v read=%v list=%v stat=%v", got, entries, err, listErr, statErr)
+			}
+		})
+	}
+}
+
+func TestMirrorReplacementRequiresCompleteSource(t *testing.T) {
+	for _, name := range []string{"denied", lostFoundDir} {
+		t.Run(name, func(t *testing.T) {
+			src, dst := t.TempDir(), t.TempDir()
+			denied := filepath.Join(src, "tree", "z-last", name)
+			for _, dir := range []string{denied, filepath.Join(src, "tree-other")} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Several children can be queued before the walker reaches z-last.
+			for i := range 64 {
+				if err := os.WriteFile(filepath.Join(src, "tree", fmt.Sprintf("leaf-%02d", i)), []byte("visible"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			child := filepath.Join(denied, "child")
+			original := filepath.Join(dst, "tree")
+			for path, data := range map[string]string{
+				child: "recovered", original: "previous backup", filepath.Join(dst, "tree-other"): "old sibling",
+				filepath.Join(src, "tree-other", "ok"): "new sibling",
+			} {
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.Stat(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireUnreadableMirrorDir(t, denied, child, 0)
+			args := []string{"--json", "mirror", "--remove", "--overwrite", "--skip-errors", "--summary", src, dst}
+			r := runChecksumVerifyCLI(t, "http://localhost", nil, args...)
+			after, err := os.Stat(original)
+			got, readErr := os.ReadFile(original)
+			if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte(`"status":"failure"`)) || err != nil || readErr != nil || !os.SameFile(before, after) || string(got) != "previous backup" {
+				t.Fatalf("incomplete replacement: exit=%d old=%q stat=%v read=%v: %s", r.exitCode, got, err, readErr, r.stdout)
+			}
+			if got, err := os.ReadFile(filepath.Join(dst, "tree-other", "ok")); err != nil || string(got) != "new sibling" {
+				t.Fatalf("unrelated replacement: %q, %v", got, err)
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 2 {
+				t.Fatalf("staging entries left: %v %v", entries, err)
+			}
+			if err := os.Chmod(denied, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			r = runChecksumVerifyCLI(t, "http://localhost", nil, args...)
+			got, err = os.ReadFile(filepath.Join(original, "z-last", name, "child"))
+			if r.exitCode != 0 || err != nil || string(got) != "recovered" {
+				t.Fatalf("retry: exit=%d child=%q err=%v: %s", r.exitCode, got, err, r.stdout)
+			}
+		})
+	}
+}
+
+func TestMirrorReplacementWithConflictingChildren(t *testing.T) {
+	dst := t.TempDir()
+	old := filepath.Join(dst, "tree")
+	if err := os.WriteFile(old, []byte("backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// S3 may contain both a regular object and an object below that key.
+	server := mirrorObjectServer(t, []string{"tree/a-good", "tree/clash", "tree/clash/leaf", "tree-other/healthy"})
+	for _, workers := range []string{"1", "4"} {
+		r := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--summary", "--max-workers", workers, "b4/bucket", dst)
+		got, readErr := os.ReadFile(old)
+		after, err := os.Stat(old)
+		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("both a file and a directory")) || readErr != nil || err != nil || !os.SameFile(before, after) || string(got) != "backup" {
+			t.Fatalf("workers=%s exit=%d old=%q stat=%v read=%v: %s", workers, r.exitCode, got, err, readErr, r.stdout)
+		}
+		if got, err := os.ReadFile(filepath.Join(dst, "tree-other", "healthy")); err != nil || string(got) != "remote-tree-other/healthy" {
+			t.Fatalf("independent copy: %q, %v", got, err)
+		}
+	}
+}
+
+func TestMirrorExcludedSourceNames(t *testing.T) {
+	server := mirrorObjectServer(t, []string{"A.txt", "a.txt", "tree/omitted", "unrelated"})
+	for _, exclude := range []string{"A.txt", "a.txt"} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("exclude=%s/existing=%t", exclude, existing), func(t *testing.T) {
+				dst := t.TempDir()
+				kept := "a.txt"
+				if exclude == kept {
+					kept = "A.txt"
+				}
+				old := filepath.Join(dst, exclude)
+				var before os.FileInfo
+				alias := false
+				if existing {
+					if err := os.WriteFile(old, []byte("protected"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					before, err = os.Stat(old)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = os.Stat(filepath.Join(dst, kept))
+					alias = err == nil
+				}
+				if err := os.WriteFile(filepath.Join(dst, "tree"), []byte("keep tree"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				r := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--exclude", exclude, "--exclude", "tree/*", "b4/bucket", dst)
+				if alias {
+					if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("same local entry")) {
+						t.Fatalf("expected protected target conflict: exit=%d %s", r.exitCode, r.stdout)
+					}
+				} else if got, err := os.ReadFile(filepath.Join(dst, kept)); r.exitCode != 0 || err != nil || string(got) != "remote-"+kept {
+					t.Fatalf("included spelling: exit=%d file=%q err=%v %s", r.exitCode, got, err, r.stdout)
+				}
+				if existing {
+					got, readErr := os.ReadFile(old)
+					after, err := os.Stat(old)
+					if readErr != nil || err != nil || !os.SameFile(before, after) || string(got) != "protected" {
+						t.Fatalf("excluded target changed: %q %v %v", got, readErr, err)
+					}
+				}
+				for path, want := range map[string]string{"tree": "keep tree", "unrelated": "remote-unrelated"} {
+					if got, err := os.ReadFile(filepath.Join(dst, path)); err != nil || string(got) != want {
+						t.Fatalf("%s: %q, %v", path, got, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMirrorExcludedAliasKeepsExistingFile(t *testing.T) {
+	for _, tc := range []struct{ name, key string }{{"file", "Tree"}, {"directory", "Tree/omitted"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			local := filepath.Join(dst, "tree")
+			if err := os.WriteFile(local, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := os.Stat(filepath.Join(dst, "Tree"))
+			folds := err == nil
+			server := mirrorObjectServer(t, []string{tc.key, "unrelated"})
+			r := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--exclude", tc.key, "b4/bucket", dst)
+			got, err := os.ReadFile(local)
+			if r.exitCode != 0 || (folds && (err != nil || string(got) != "keep")) || (!folds && !os.IsNotExist(err)) {
+				t.Fatalf("excluded alias: folds=%t exit=%d file=%q err=%v %s", folds, r.exitCode, got, err, r.stdout)
+			}
+		})
+	}
+}
+
+func TestMirrorExcludedDirectoryAliasKeepsBackups(t *testing.T) {
+	dst := t.TempDir()
+	dir := filepath.Join(dst, "tree")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "backup")
+	for _, f := range []string{old, filepath.Join(dst, "stale")} {
+		if err := os.WriteFile(f, []byte("saved"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, statErr := os.Stat(filepath.Join(dst, "Tree"))
+	folds := statErr == nil
+	server := mirrorObjectServer(t, []string{"Tree/omitted", "tree/selected", "unrelated"})
+	r := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--exclude", "Tree/*", "b4/bucket", dst)
+	data, err := os.ReadFile(old)
+	if r.exitCode != 0 || (folds && (err != nil || string(data) != "saved")) || (!folds && !os.IsNotExist(err)) {
+		t.Fatalf("backup: folds=%t exit=%d data=%q err=%v: %s", folds, r.exitCode, data, err, r.stdout)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "selected")); err != nil || string(data) != "remote-tree/selected" {
+		t.Fatalf("selected copy: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "stale")); !os.IsNotExist(err) {
+		t.Fatalf("unrelated stale file: %v", err)
+	}
+}
+
+func TestMirrorFilteredSourceKeepsExistingDirectorySpelling(t *testing.T) {
+	dst := t.TempDir()
+	dir := filepath.Join(dst, "Tree")
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(dst, "tree"))
+	folds := err == nil
+	server := mirrorObjectServer(t, []string{"Tree/omitted", "tree/new", "unrelated"})
+	r := runChecksumVerifyCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--overwrite", "--exclude", "Tree/*", "b4/bucket", dst)
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("excluded local directory changed: entries=%v err=%v", entries, err)
+	}
+	if folds {
+		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("same local entry")) {
+			t.Fatalf("expected directory spelling conflict: exit=%d %s", r.exitCode, r.stdout)
+		}
+	} else if got, err := os.ReadFile(filepath.Join(dst, "tree", "new")); r.exitCode != 0 || err != nil || string(got) != "remote-tree/new" {
+		t.Fatalf("distinct directory: exit=%d file=%q err=%v %s", r.exitCode, got, err, r.stdout)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "unrelated")); err != nil || string(got) != "remote-unrelated" {
+		t.Fatalf("independent copy: %q, %v", got, err)
+	}
+}
+
+func TestMirrorFailedRecoveryCopyKeepsBackupAfterPermissionRestored(t *testing.T) {
+	oldLoad := loadMcConfig
+	loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
+	t.Cleanup(func() { loadMcConfig = oldLoad })
+	src, dst := t.TempDir(), t.TempDir()
+	for _, dir := range []string{src, dst} {
+		if err := os.Mkdir(filepath.Join(dir, lostFoundDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := filepath.Join(src, lostFoundDir, "fresh")
+	backup := filepath.Join(dst, lostFoundDir, "stale")
+	if err := os.WriteFile(fresh, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backup, []byte("last good copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Finish the real initial listing before revoking access.
+	srcClient, pErr := fsNew(src + string(filepath.Separator))
+	if pErr != nil {
+		t.Fatal(pErr)
+	}
+	opts := mirrorOptions{isRemove: true, skipErrors: true, scan: &mirrorScan{}}
+	var entry *ClientContent
+	for c := range srcClient.List(t.Context(), ListOptions{Recursive: true, IncludeEmptyDirs: true, mirrorScan: opts.scan}) {
+		if c.Err != nil {
+			t.Fatal(c.Err)
+		}
+		if filepath.Clean(c.URL.Path) == fresh {
+			entry = c
+		}
+	}
+	if entry == nil {
+		t.Fatal("fresh file missing from initial scan")
+	}
+	requireUnreadableMirrorDir(t, filepath.Dir(fresh), fresh, 0)
+	results := make(chan URLs, 2)
+	parallel := newParallelManager(results, 1)
+	defer parallel.stopAndWait()
+	status := NewQuietStatus(parallel)
+	defer status.(*QuietStatus).Stat()
+	job := &mirrorJob{opts: opts, sourceRoot: srcClient.GetURL(), targetRoot: *newClientURL(dst), parallel: parallel, status: status}
+	p := mirrorPass{job: job, opts: opts, deferDeletes: true}
+	p.schedule(t.Context(), URLs{SourceContent: entry, TargetContent: &ClientContent{URL: *newClientURL(filepath.Join(dst, lostFoundDir, "fresh"))}})
+	if result := <-results; result.Error == nil {
+		t.Fatal("copy unexpectedly succeeded")
+	}
+	p.pending.Wait()
+	if err := os.Chmod(filepath.Dir(fresh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p.schedule(t.Context(), URLs{TargetContent: &ClientContent{URL: *newClientURL(backup), Time: before.ModTime(), Size: before.Size(), Type: before.Mode()}})
+	if result := <-results; result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	got, err := os.ReadFile(backup)
+	after, statErr := os.Stat(backup)
+	if err != nil || statErr != nil || !os.SameFile(before, after) || string(got) != "last good copy" {
+		t.Fatalf("old backup after failed copy: %q %v %v", got, err, statErr)
+	}
+}
+
+func TestMirrorSkipUnreadableDirectoryContinuesWithSibling(t *testing.T) {
+	s, d := t.TempDir(), t.TempDir()
+	for _, root := range []string{s, d} {
+		if err := os.Mkdir(filepath.Join(root, "denied"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	local := filepath.Join(s, "denied", "file")
+	for name, data := range map[string]string{local: "private", filepath.Join(d, "denied", "backup"): "saved", filepath.Join(s, "z-after"): "healthy"} {
+		if err := os.WriteFile(name, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireUnreadableMirrorDir(t, filepath.Dir(local), local, 0)
+	r := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--summary", "--skip-errors", s, d)
+	if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte(`"status":"failure"`)) {
+		t.Fatalf("exit=%d stdout=%s", r.exitCode, r.stdout)
+	}
+	for name, want := range map[string]string{"denied/backup": "saved", "z-after": "healthy"} {
+		got, err := os.ReadFile(filepath.Join(d, name))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s: %q, %v", name, got, err)
+		}
+	}
+}
+
+func TestMirrorDistinctHardLinkNames(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "A"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, "A"), filepath.Join(dir, "a")); err != nil {
+		t.Skipf("volume does not support two differently cased hard-link entries: %v", err)
+	}
+	if same, err := mirrorNamesAlias(dir, "A", "a", false); same || err != nil {
+		t.Fatalf("distinct entries: same=%t err=%v", same, err)
+	}
+}

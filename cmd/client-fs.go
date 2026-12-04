@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -48,6 +49,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/lifecycle"
 	"github.com/minio/minio-go/v7/pkg/notification"
 	"github.com/minio/minio-go/v7/pkg/replication"
+	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/pgsty/silo-pkg/v3/console"
 )
 
@@ -61,12 +63,13 @@ const (
 	slashSeperator   = "/"
 	metadataKey      = "X-Amz-Meta-Mc-Attrs"
 	metadataKeyS3Cmd = "X-Amz-Meta-S3cmd-Attrs"
+	lostFoundDir     = "lost+found"
 )
 
 // GOOS specific ignore list.
 var ignoreFiles = map[string][]string{
 	"darwin":  {"*.DS_Store"},
-	"default": {"lost+found"},
+	"default": {lostFoundDir},
 }
 
 // fsNew - instantiate a new fs
@@ -105,31 +108,179 @@ func isNotSupported(e error) bool {
 
 // isIgnoredFile returns true if 'filename' is on the exclude list.
 func isIgnoredFile(filename string) bool {
-	matchFile := filepath.Base(filename)
+	return matchesIgnoredName(filepath.Base(filename), false)
+}
 
-	// OS specific ignore list.
-	for _, ignoredFile := range ignoreFiles[runtime.GOOS] {
-		matched, e := filepath.Match(ignoredFile, matchFile)
-		if e != nil {
-			panic(e)
-		}
-		if matched {
-			return true
+func matchesIgnoredName(name string, fold bool) bool {
+	if fold {
+		name = strings.ToLower(name)
+	}
+	for _, platform := range []string{runtime.GOOS, "default"} {
+		for _, pattern := range ignoreFiles[platform] {
+			if fold {
+				pattern = strings.ToLower(pattern)
+			}
+			if matched, _ := filepath.Match(pattern, name); matched {
+				return true
+			}
 		}
 	}
-
-	// Default ignore list for all OSes.
-	for _, ignoredFile := range ignoreFiles["default"] {
-		matched, e := filepath.Match(ignoredFile, matchFile)
-		if e != nil {
-			panic(e)
-		}
-		if matched {
-			return true
-		}
-	}
-
 	return false
+}
+
+// Remember what this scan could not list. A later permission change must
+// not turn an omitted subtree into a target-only deletion in the same pass.
+type mirrorScan struct {
+	mu                sync.RWMutex
+	entries           map[string][]mirrorScanEntry
+	incompleteParents set.StringSet
+	errs              []*probe.Error
+}
+
+type mirrorScanEntry struct {
+	path string
+	info os.FileInfo
+}
+
+func (s *mirrorScan) record(name string, info os.FileInfo) {
+	if s == nil {
+		return
+	}
+	key := strings.ToLower(name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[string][]mirrorScanEntry)
+	}
+	s.entries[key] = append(s.entries[key], mirrorScanEntry{name, info})
+	if s.incompleteParents == nil {
+		s.incompleteParents = set.NewStringSet()
+	}
+	// A directory marker may predate an omitted descendant. Do not delete
+	// that marker solely because no visible file was emitted for its parent.
+	for parent := filepath.Dir(name); !s.incompleteParents.Contains(parent); parent = filepath.Dir(parent) {
+		s.incompleteParents.Add(parent)
+	}
+}
+
+// Consult only local entries whose names the filesystem walker could omit.
+// Watch events use fresh observations; an initial scan shares its observations
+// with the listing goroutines.
+func (s *mirrorScan) hides(root ClientURL, suffix string) (bool, error) {
+	if root.Type != fileSystem || suffix == "" {
+		return false, nil
+	}
+	if !validMirrorLocalKey(strings.TrimSuffix(filepath.ToSlash(suffix), "/")) {
+		return false, fmt.Errorf("invalid local mirror path %q", suffix)
+	}
+	if s != nil {
+		s.mu.RLock()
+		incomplete := s.incompleteParents.Contains(filepath.Join(root.Path, suffix))
+		s.mu.RUnlock()
+		if incomplete {
+			return true, nil
+		}
+	}
+	parts := strings.Split(filepath.ToSlash(suffix), "/")
+	name := filepath.Clean(root.Path)
+	for _, component := range parts {
+		name = filepath.Join(name, component)
+		hidden, err := s.hiddenEntry(name, matchesIgnoredName(component, true))
+		if hidden || err != nil {
+			return hidden, err
+		}
+	}
+	return false, nil
+}
+
+func (s *mirrorScan) hiddenEntry(name string, ignoredName bool) (bool, error) {
+	var known []mirrorScanEntry
+	if s != nil {
+		s.mu.RLock()
+		known = s.entries[strings.ToLower(name)]
+		s.mu.RUnlock()
+	}
+	if len(known) == 0 && !ignoredName {
+		return false, nil
+	}
+	for _, entry := range known {
+		if entry.path == name {
+			return true, nil
+		}
+	}
+	info, err := os.Lstat(name)
+	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range known {
+		if entry.info == nil || !os.SameFile(info, entry.info) {
+			continue
+		}
+		if info.IsDir() {
+			return true, nil
+		}
+		one, err := os.Stat(filepath.Dir(entry.path))
+		if err != nil {
+			return false, err
+		}
+		two, err := os.Stat(filepath.Dir(name))
+		if err != nil {
+			return false, err
+		}
+		if os.SameFile(one, two) {
+			if filepath.Base(name) == filepath.Base(entry.path) {
+				return true, nil
+			}
+			same, err := mirrorNamesAlias(filepath.Dir(name), filepath.Base(name), filepath.Base(entry.path), true)
+			if same || err != nil {
+				return same, err
+			}
+		}
+	}
+	if !ignoredName {
+		return false, nil
+	}
+	if info.IsDir() {
+		if !strings.EqualFold(info.Name(), lostFoundDir) {
+			return false, nil
+		}
+		// Opening dir/. requires both enumeration and search permission.
+		// Read one name to also check filesystems that return EACCES on readdir.
+		dir, err := os.Open(name + string(filepath.Separator) + ".")
+		if err == nil {
+			_, err = dir.Readdirnames(1)
+			dir.Close()
+		}
+		if err == nil || err == io.EOF {
+			return false, nil
+		}
+		if !os.IsPermission(err) {
+			return false, err
+		}
+	}
+	// Lstat can echo the requested spelling on a case-insensitive volume.
+	// Prefer an exact entry even when two names are hard links to one file.
+	entries, err := os.ReadDir(filepath.Dir(name))
+	if err != nil {
+		return false, err
+	}
+	var alias bool
+	for _, entry := range entries {
+		if entry.Name() == info.Name() {
+			return isIgnoredFile(entry.Name()), nil
+		}
+		if strings.EqualFold(entry.Name(), info.Name()) && isIgnoredFile(entry.Name()) {
+			actual, err := entry.Info()
+			if err != nil {
+				return false, err
+			}
+			alias = alias || os.SameFile(info, actual)
+		}
+	}
+	return alias, nil
 }
 
 // URL get url.
@@ -806,7 +957,7 @@ func (f *fsClient) ListBuckets(_ context.Context) ([]*ClientContent, *probe.Erro
 }
 
 // List - list files and folders.
-func (f *fsClient) List(_ context.Context, opts ListOptions) <-chan *ClientContent {
+func (f *fsClient) List(ctx context.Context, opts ListOptions) <-chan *ClientContent {
 	contentCh := make(chan *ClientContent, 1)
 	filteredCh := make(chan *ClientContent, 1)
 	if opts.ListZip {
@@ -819,7 +970,7 @@ func (f *fsClient) List(_ context.Context, opts ListOptions) <-chan *ClientConte
 
 	if opts.Recursive {
 		if opts.ShowDir == DirNone {
-			go f.listRecursiveInRoutine(contentCh, opts.IncludeEmptyDirs)
+			go f.listRecursiveInRoutine(ctx, contentCh, opts)
 		} else {
 			go f.listDirOpt(contentCh, opts.Incomplete, opts.WithMetadata, opts.ShowDir)
 		}
@@ -844,7 +995,10 @@ func (f *fsClient) List(_ context.Context, opts ListOptions) <-chan *ClientConte
 				}
 			}
 			// Send to filtered channel
-			filteredCh <- c
+			select {
+			case filteredCh <- c:
+			case <-ctx.Done():
+			}
 		}
 		defer close(filteredCh)
 	}()
@@ -1086,35 +1240,104 @@ func (f *fsClient) listDirOpt(contentCh chan *ClientContent, isIncomplete, _ boo
 	}
 }
 
+// A bucket name may refer to a differently cased directory on the target
+// volume. Compare its entire subtree under the S3 spelling, in object-key order.
+func useBucketNames(dir string, entries []os.FileInfo, buckets set.StringSet) error {
+	names := set.NewStringSet()
+	for _, entry := range entries {
+		names.Add(entry.Name())
+	}
+	changed := false
+	for i, entry := range entries {
+		name := strings.ToLower(entry.Name())
+		if !buckets.Contains(name) || names.Contains(name) {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if os.SameFile(entry, info) {
+			entries[i] = info
+			changed = true
+		}
+	}
+	if changed {
+		sort.Sort(byDirName(entries))
+	}
+	return nil
+}
+
 // listMirrorDir emits regular files and empty leaf directories in object-key order.
 // The root maps to the destination itself and has no marker of its own.
-func (f *fsClient) listMirrorDir(dir, prefix string, info os.FileInfo, out chan<- *ClientContent) *probe.Error {
-	entries, err := readDir(dir)
+func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info os.FileInfo, out chan<- *ClientContent, opts ListOptions) *probe.Error {
+	if ctx.Err() != nil {
+		return probe.NewError(ctx.Err())
+	}
+	// Opening dir/. also checks search permission before Readdir stats children.
+	entries, err := readDir(strings.TrimSuffix(dir, string(filepath.Separator)) + string(filepath.Separator) + ".")
 	if err != nil {
-		if info == nil && os.IsNotExist(err) {
+		if info == nil && opts.allowMissingRoot && os.IsNotExist(err) {
 			return nil // A new local mirror destination has no entries yet.
+		}
+		if info != nil && info.Name() == lostFoundDir && os.IsPermission(err) {
+			opts.mirrorScan.record(dir, info)
+			return nil
+		}
+		if info != nil && os.IsPermission(err) && opts.skipMirrorErrors {
+			opts.mirrorScan.record(dir, info)
+			opts.mirrorScan.mu.Lock()
+			opts.mirrorScan.errs = append(opts.mirrorScan.errs, f.toClientError(err, dir))
+			opts.mirrorScan.mu.Unlock()
+			return nil
 		}
 		return f.toClientError(err, dir)
 	}
+	if info == nil && len(opts.localBucketNames) > 0 {
+		if err := useBucketNames(dir, entries, opts.localBucketNames); err != nil {
+			return f.toClientError(err, dir)
+		}
+	}
 
+	// A remove pass compares every target directory with the source. This
+	// gives implicit parents their own lifetime, even after their last child goes.
+	if opts.listMirrorParents && info != nil {
+		out <- &ClientContent{URL: *newClientURL(dir + string(filepath.Separator)), Time: info.ModTime(), Type: os.ModeDir}
+	}
 	empty := true
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return probe.NewError(ctx.Err())
+		}
 		if !strings.HasPrefix(entry.Name(), prefix) {
 			continue
 		}
 		name := filepath.Join(dir, entry.Name())
+		if info == nil && opts.skipMirrorBucket != nil && opts.skipMirrorBucket(entry.Name()) {
+			continue
+		}
 		if entry.IsDir() {
 			empty = false
-			if err := f.listMirrorDir(name, "", entry, out); err != nil {
+			if err := f.listMirrorDir(ctx, name, "", entry, out, opts); err != nil {
 				return err
 			}
 			continue
 		}
 		if isIgnoredFile(entry.Name()) {
+			opts.mirrorScan.record(name, entry)
 			continue
 		}
 		empty = false
 		if entry.Mode()&os.ModeSymlink != 0 {
+			if opts.listMirrorParents {
+				// A target symlink can point outside the mirror. Keep that entry
+				// opaque both for the listing and for later writes under it.
+				opts.mirrorScan.record(name, entry)
+				continue
+			}
 			// Recursive filesystem listings follow links to regular files only.
 			entry, err = os.Stat(name)
 			if err != nil {
@@ -1125,18 +1348,18 @@ func (f *fsClient) listMirrorDir(dir, prefix string, info os.FileInfo, out chan<
 			out <- &ClientContent{URL: *newClientURL(name), Time: entry.ModTime(), Size: entry.Size(), Type: entry.Mode()}
 		}
 	}
-	if empty && info != nil && !isIgnoredFile(info.Name()) {
+	if empty && info != nil && !opts.listMirrorParents {
 		out <- &ClientContent{URL: *newClientURL(dir + string(filepath.Separator)), Time: info.ModTime(), Type: os.ModeDir}
 	}
 	return nil
 }
 
-func (f *fsClient) listRecursiveInRoutine(contentCh chan *ClientContent, includeEmptyDirs bool) {
+func (f *fsClient) listRecursiveInRoutine(ctx context.Context, contentCh chan *ClientContent, opts ListOptions) {
 	// close channels upon return.
 	defer close(contentCh)
-	if includeEmptyDirs {
+	if opts.IncludeEmptyDirs {
 		dir, prefix := filepath.Split(filepath.FromSlash(f.PathURL.Path))
-		if err := f.listMirrorDir(dir, prefix, nil, contentCh); err != nil {
+		if err := f.listMirrorDir(ctx, dir, prefix, nil, contentCh, opts); err != nil {
 			contentCh <- &ClientContent{Err: err}
 		}
 		return

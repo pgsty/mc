@@ -173,9 +173,19 @@ func TestMirrorPermissionFailureCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer os.Chmod(denied, 0o700)
-		result := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "mirror", "--summary", source, target)
+		if err := os.Mkdir(filepath.Join(target, "denied"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		backup := filepath.Join(target, "denied", "backup")
+		if err := os.WriteFile(backup, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result := runChecksumVerifyCLI(t, "http://localhost", nil, "--json", "mirror", "--summary", "--remove", source, target)
 		if result.exitCode != 1 || !bytes.Contains(result.stdout, []byte(`"status":"failure"`)) {
 			t.Fatalf("incomplete listing: exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
+		}
+		if data, err := os.ReadFile(backup); err != nil || string(data) != "keep" {
+			t.Fatalf("target data under unreadable source directory: %q, %v", data, err)
 		}
 	})
 	t.Run("remove denied", func(t *testing.T) {
