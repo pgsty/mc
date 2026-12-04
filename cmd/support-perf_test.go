@@ -381,6 +381,9 @@ func TestPerfDefaultAndSkipCLI(t *testing.T) {
 			if tc.skipDrive || tc.driveError != "" {
 				result, dir := perfTextCLI(t, server.URL, nil, "support", "perf", "b4")
 				out, info := readPerfArchive(t, onlyPerfArchive(t, dir))
+				if tc.name == "unsupported with throughput" && !bytes.Contains(result.stdout, []byte("42 B/s")) {
+					t.Fatalf("text output lost the measured write rate: %s", result.stdout)
+				}
 				var skipped []string
 				for _, doc := range docs {
 					if doc.Skipped != "" {

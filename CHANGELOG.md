@@ -22,7 +22,8 @@
   complete stream reports only per-drive `not implemented` errors with zero
   throughput, as on Darwin SILO. Explicit `net` and `drive` tests return 1
   for those outcomes. A partial measurement or a different drive error still
-  contributes to a failed suite.
+  contributes to a failed suite. Text output includes any nonzero read or
+  write rate received from a drive alongside its error.
 - For scripts, `support perf --json` writes one document per test in execution
   order and creates no ZIP. Each skipped test has a `skipped` string. The
   drive document retains per-drive details. The text report's ZIP joins all

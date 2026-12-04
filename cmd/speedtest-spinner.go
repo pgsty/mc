@@ -200,8 +200,11 @@ func (m *speedTestUI) View() string {
 			}
 			for _, d := range n.DrivePerf {
 				read, write := rate(d.ReadThroughput), rate(d.WriteThroughput)
-				if d.Error != "" {
-					read, write = crossTickCell, crossTickCell
+				if d.Error != "" && d.ReadThroughput == 0 {
+					read = crossTickCell
+				}
+				if d.Error != "" && d.WriteThroughput == 0 {
+					write = crossTickCell
 				}
 				table.Append([]string{name, d.Path, read, write, d.Error})
 			}
