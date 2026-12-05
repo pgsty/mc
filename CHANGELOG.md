@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## RELEASE.2026-12-06T00-00-00Z — 2026-12-06
 
-- Current maintenance changes since `RELEASE.2026-11-12T00-00-00Z` include
-  `ls --sort=size` for descending size within each target. Equal-size rows
+Package version: `20261206000000.0.0`. Publication status and artifacts are
+listed in [GitHub Releases](https://github.com/pgsty/mc/releases).
+
+- Update the shared policy library to silo-pkg v3.17.0.
+- `ls --sort=size` lists objects in descending size within each target. Equal-size rows
   retain their listing order. Sorting buffers all matching rows for that
   target. A failed page can produce an error and sorted partial results
   before the command exits 1. Ordinary `ls` continues to stream.
@@ -39,7 +42,9 @@
   `cluster.info` from the ZIP and leaves the benchmark results available.
 - Recursive `rm` again removes independent keys when S3 rejects a protected
   object. Text and JSON errors identify the rejected key
-  and its version ID when present.
+  and its version ID when present. A failed delete request stops further
+  batches. Success receipts preserve the acknowledged S3 key, including
+  trailing and repeated slashes.
 - Plain `rb` uses a non-recursive bucket deletion or a local directory removal.
   If another writer adds an object, or the bucket still has versions or delete
   markers, the command exits with an error and preserves the data. Scripts
