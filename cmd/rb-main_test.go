@@ -157,11 +157,17 @@ func TestRbLocalDirectoryAndAliasRoot(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(nonempty, "keep")); err != nil || string(data) != "keep" {
 		t.Fatalf("invalid later target removed earlier directory: %q, %v", data, err)
 	}
-	climbToRoot := strings.Repeat("../", 32)
-	for _, root := range []string{"b4", "b4/", "b4/.", "b4/bucket/..", "b4///bucket", climbToRoot} {
+	for _, root := range []string{"b4", "b4/", "b4/.", "b4/bucket/..", "b4///bucket"} {
 		r := runCLI(t, "http://127.0.0.1:1", nil, "--json", "rb", "--force", root)
 		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("site-wide")) {
 			t.Fatalf("rb --force %s: exit=%d %s", root, r.exitCode, r.stdout)
+		}
+	}
+	for _, root := range []string{".", "..", strings.Repeat("../", 32)} {
+		// A guard regression must never authorize recursive removal on the test host.
+		r := runCLI(t, "http://127.0.0.1:1", nil, "--json", "rb", root)
+		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("site-wide")) {
+			t.Fatalf("rb %s: exit=%d %s", root, r.exitCode, r.stdout)
 		}
 	}
 }
