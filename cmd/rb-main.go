@@ -149,12 +149,8 @@ func listBucketsURLs(ctx context.Context, clnt Client, url string) ([]string, *p
 }
 
 // Delete all versions and delete markers selected by a recursive operation.
-func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
-	targetAlias, targetURL, _ := mustExpandAlias(url)
-	clnt, pErr := newClientFromAlias(targetAlias, targetURL)
-	if pErr != nil {
-		return pErr
-	}
+func deleteBucket(ctx context.Context, clnt Client, url string, isForce bool) *probe.Error {
+	targetAlias, _ := url2Alias(url)
 	contentCh := make(chan *ClientContent)
 	resultCh := clnt.Remove(ctx, false, false, false, false, contentCh)
 
@@ -248,7 +244,10 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 // what execution actually targets.
 func isRbClientRoot(raw string, u ClientURL) bool {
 	if u.Type == objectStorage {
-		return path.Clean(u.Path) == "/"
+		// S3 Stat treats every URL with an empty bucket as the site root.
+		// A Windows alias with repeated separators can resolve to //bucket.
+		bucket, _ := url2BucketAndObject(&u)
+		return bucket == "" || path.Clean(u.Path) == "/"
 	}
 	clean := filepath.Clean(raw)
 	resolved := filepath.Clean(u.Path)
@@ -313,7 +312,12 @@ func mainRemoveBucket(cliCtx *cli.Context) error {
 		}
 
 		for _, bucketURL := range bucketsURL {
-			e := deleteBucket(ctx, bucketURL, isForce)
+			bucketClient := clnt
+			if t.root {
+				bucketClient, err = newClient(bucketURL)
+				fatalIf(err.Trace(bucketURL), "Invalid target `%s`.", bucketURL)
+			}
+			e := deleteBucket(ctx, bucketClient, bucketURL, isForce)
 			fatalIf(e.Trace(bucketURL), "Failed to remove `"+bucketURL+"`.")
 
 			printMsg(removeBucketMessage{
