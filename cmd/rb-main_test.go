@@ -204,7 +204,7 @@ func TestRbLocalDirectoryAndAliasRoot(t *testing.T) {
 
 func TestRbLocalRootPreflight(t *testing.T) {
 	// Exercise path resolution and the guard without giving a remover a real root.
-	for _, raw := range []string{".", "..", string(filepath.Separator), strings.Repeat("../", 64)} {
+	for _, raw := range []string{".", "..", "../..", "child/../../..", string(filepath.Separator), strings.Repeat("../", 64)} {
 		client, err := fsNew(raw)
 		if err != nil {
 			t.Fatal(err)
@@ -212,6 +212,14 @@ func TestRbLocalRootPreflight(t *testing.T) {
 		if site, invalid := classifyRbTarget(raw, "", client.GetURL()); site || !invalid {
 			t.Errorf("local target %q: site=%v invalid=%v", raw, site, invalid)
 		}
+	}
+	named := filepath.Join("..", "archive")
+	client, err := fsNew(named)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if site, invalid := classifyRbTarget(named, "", client.GetURL()); site || invalid {
+		t.Fatalf("named local directory %q: site=%v invalid=%v", named, site, invalid)
 	}
 }
 
@@ -233,25 +241,39 @@ func TestS3RemovalScope(t *testing.T) {
 	} {
 		_, suffix := url2Alias(tc.target)
 		u := newClientURL(urlJoinPath("https://example.invalid", suffix))
+		if u.Type != objectStorage {
+			t.Fatalf("%q did not resolve to object storage", tc.target)
+		}
 		if root, invalid := classifyS3Removal(tc.target, "https://example.invalid", *u); root != tc.root || invalid != tc.invalid {
 			t.Errorf("%q resolved to %q: root=%v invalid=%v", tc.target, u.Path, root, invalid)
 		}
+		if !tc.root && !tc.invalid && u.Path != "/"+filepath.ToSlash(suffix) {
+			t.Errorf("%q: object path changed to %q", tc.target, u.Path)
+		}
 	}
 
+	const bucketURL = "https://example.invalid/mybucket"
+	const prefixURL = bucketURL + "/archive/"
 	for _, tc := range []struct {
-		target        string
-		root, invalid bool
+		base, target, wantPath string
+		invalid                bool
 	}{
-		{"logs", false, false},
-		{"logs/2026/report.txt", false, false},
-		{"logs/..", false, true},
-		{"logs///report.txt", false, true},
-		{"logs/https://archive.invalid", false, true},
+		{bucketURL, "logs", "/mybucket/", false},
+		{bucketURL, "logs/2026/report.txt", "/mybucket/2026/report.txt", false},
+		{bucketURL, "logs/..", "", true},
+		{bucketURL, "logs///report.txt", "", true},
+		{bucketURL, "logs/https://archive.invalid", "", true},
+		{prefixURL, "logs", "/mybucket/archive/", false},
+		{prefixURL, "logs/2026//https://archive.invalid", "/mybucket/archive/2026//https://archive.invalid", false},
+		{prefixURL, "logs/https://archive.invalid", "", true},
 	} {
 		_, suffix := url2Alias(tc.target)
-		u := newClientURL(urlJoinPath("https://example.invalid/mybucket", suffix))
-		if root, invalid := classifyS3Removal(tc.target, "https://example.invalid/mybucket", *u); root != tc.root || invalid != tc.invalid {
-			t.Errorf("bucket alias %q resolved to %q: root=%v invalid=%v", tc.target, u.Path, root, invalid)
+		u := newClientURL(urlJoinPath(tc.base, suffix))
+		if root, invalid := classifyS3Removal(tc.target, tc.base, *u); root || invalid != tc.invalid {
+			t.Errorf("%s: %q resolved to %q: root=%v invalid=%v", tc.base, tc.target, u.Path, root, invalid)
+		}
+		if !tc.invalid && u.Path != tc.wantPath {
+			t.Errorf("%s: %q resolved to %q, want %q", tc.base, tc.target, u.Path, tc.wantPath)
 		}
 	}
 

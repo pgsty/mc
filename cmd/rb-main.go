@@ -261,9 +261,9 @@ func classifyRbTarget(raw, aliasURL string, u ClientURL) (siteRoot, invalid bool
 	if u.Type == objectStorage {
 		return classifyS3Removal(raw, aliasURL, u)
 	}
-	clean := filepath.Clean(raw)
+	name := filepath.Base(filepath.Clean(raw))
 	resolved := filepath.Clean(u.Path)
-	if clean == "." || clean == ".." || filepath.Dir(resolved) == resolved {
+	if name == "." || name == ".." || filepath.Dir(resolved) == resolved {
 		return false, true
 	}
 	return false, false

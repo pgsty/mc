@@ -265,14 +265,15 @@ func classifyS3Removal(raw, aliasURL string, u ClientURL) (siteRoot, invalid boo
 		return false, bucket == "" || bucket == "." || bucket == ".." || strings.Contains(bucket, ":") || path.Clean(u.Path) == "/"
 	}
 	_, suffix := url2Alias(raw)
+	suffix = filepath.ToSlash(suffix)
 	if aliasURL != "" {
 		if baseBucket, _ := url2BucketAndObject(newClientURL(aliasURL)); baseBucket != "" {
 			subScheme, _ := getScheme(suffix)
-			invalidSuffix := strings.HasPrefix(filepath.ToSlash(suffix), "/") || subScheme != ""
+			invalidSuffix := strings.HasPrefix(suffix, "/") || subScheme != ""
 			return false, invalidSuffix || bucket != baseBucket || path.Clean(u.Path) == "/"
 		}
 	}
-	rawBucket, _, _ := strings.Cut(filepath.ToSlash(suffix), "/")
+	rawBucket, _, _ := strings.Cut(suffix, "/")
 	if (bucket == "" || bucket == ".") && object == "" {
 		explicit := suffix == "" || suffix == "."
 		return explicit, !explicit
