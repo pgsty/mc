@@ -183,6 +183,9 @@ ENVIRONMENT VARIABLES:
   MC_ENC_S3: S3 encryption key in the form of (alias/prefix=key).
 
 NOTES:
+  Retrying a local download reclaims abandoned, marked staging files in visited directories and copies the object again.
+  A .mcli-replace-<UUID> directory that is empty or contains only an empty restore-target marker is left in place.
+  Older clients left unmarked UUID-named files. Confirm their origin before removing them manually.
   With --remove, object copies and removals wait for both object listings to finish.
   A filename conflict with an excluded local backup is reported as an error.
   A local lost+found directory that cannot be read is skipped. This also protects a destination
@@ -999,7 +1002,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		var scan *mirrorScan
 		hidden, lookupErr := scan.hides(*newClientURL(sourceURLFull), objectKey)
 		if lookupErr == nil && !hidden {
-			hidden, lookupErr = scan.hidesTarget(*targetRoot, objectKey)
+			hidden, lookupErr = scan.hidesTarget(*targetRoot, objectKey, nil)
 		}
 		if lookupErr != nil {
 			mj.statusCh <- URLs{Error: probe.NewError(lookupErr)}
@@ -1237,7 +1240,7 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 	}
 	if u.SourceContent != nil {
 		if p.deferDeletes && mj.targetRoot.Type == fileSystem {
-			hidden, err := opts.scan.hidesTarget(mj.targetRoot, key)
+			hidden, err := opts.scan.hidesTarget(mj.targetRoot, key, nil)
 			if err != nil {
 				mj.statusCh <- u.WithError(probe.NewError(err))
 			}
@@ -1302,7 +1305,7 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 				if hidden, err := opts.scan.hides(mj.sourceRoot, key); hidden || err != nil {
 					return u.WithError(probe.NewError(err))
 				}
-				if hidden, err := opts.scan.hidesTarget(mj.targetRoot, key); hidden || err != nil {
+				if hidden, err := opts.scan.hidesTarget(mj.targetRoot, key, u.TargetContent); hidden || err != nil {
 					return u.WithError(probe.NewError(err))
 				}
 			}

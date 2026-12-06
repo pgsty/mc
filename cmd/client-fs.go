@@ -469,10 +469,8 @@ func (f *fsClient) put(_ context.Context, reader io.Reader, size int64, progress
 	// Extract dir name.
 	objectDir, objectName := filepath.Split(f.PathURL.Path)
 
-	part := uuid.NewString()
-	open, remove, chtimes := os.OpenFile, os.Remove, os.Chtimes
-	if local := opts.mirrorLocal; local != nil {
-		open, remove, chtimes = local.parent.OpenFile, local.parent.Remove, local.parent.Chtimes
+	local := opts.mirrorLocal
+	if local != nil {
 		if objectName == "" {
 			if size != 0 {
 				return 0, probe.NewError(fmt.Errorf("directory object %s has size %d", f.PathURL.Path, size))
@@ -483,29 +481,45 @@ func (f *fsClient) put(_ context.Context, reader io.Reader, size int64, progress
 			}
 			return 0, probe.NewError(local.makeDir())
 		}
-	} else {
-		if objectDir != "" {
-			if err := os.MkdirAll(objectDir, 0o777); err != nil {
-				return 0, f.toClientError(err, f.PathURL.Path)
-			}
-			if objectName == "" {
-				return 0, nil
-			}
+	} else if objectDir != "" {
+		if err := os.MkdirAll(objectDir, 0o777); err != nil {
+			return 0, f.toClientError(err, f.PathURL.Path)
 		}
-		part = filepath.Join(objectDir, part)
+		if objectName == "" {
+			return 0, nil
+		}
 	}
 	if err := checkPathLength(f.PathURL.Path); err != nil {
 		return 0, err
+	}
+
+	var part string
+	var stage *mirrorStage
+	open, chtimes := os.OpenFile, os.Chtimes
+	if local != nil {
+		// Hold the ownership lock from before the first byte until the
+		// completed file is published. A later mirror can reclaim this stage.
+		var err error
+		stage, err = newMirrorStage(local.parent, local.name)
+		if err != nil {
+			return 0, probe.NewError(err)
+		}
+		defer func() {
+			if err := stage.close(); err != nil {
+				resultErr = probe.NewError(errors.Join(resultErr.ToGoError(), err))
+			}
+		}()
+		part, open, chtimes = "new", stage.dir.OpenFile, stage.dir.Chtimes
+	} else {
+		part = filepath.Join(objectDir, uuid.NewString())
 	}
 	tmpFile, e := open(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 	if e != nil {
 		return 0, f.toClientError(e, f.PathURL.Path)
 	}
-	defer func() {
-		if err := remove(part); opts.mirrorLocal != nil && err != nil && !os.IsNotExist(err) {
-			resultErr = probe.NewError(errors.Join(resultErr.ToGoError(), err))
-		}
-	}()
+	if stage == nil {
+		defer os.Remove(part)
+	}
 	attr := make(map[string]string)
 	if _, ok := opts.metadata[metadataKey]; ok && opts.isPreserve {
 		attr, e = parseAttribute(opts.metadata)
@@ -571,8 +585,8 @@ func (f *fsClient) put(_ context.Context, reader io.Reader, size int64, progress
 		}
 	}
 
-	if local := opts.mirrorLocal; local != nil {
-		e = local.publish(part)
+	if local != nil {
+		e = local.publish(stage)
 	} else {
 		if err := os.Rename(part, f.PathURL.Path); err != nil {
 			return totalWritten, f.toClientError(err, f.PathURL.Path).Trace(part, f.PathURL.Path)
@@ -1353,21 +1367,14 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 	if ctx.Err() != nil {
 		return probe.NewError(ctx.Err())
 	}
-	if opts.mirrorTarget && info != nil && strings.HasPrefix(filepath.Base(dir), mirrorStagePrefix) {
-		stage, err := inspectMirrorStage(opts.mirrorAnchor, dir, opts.cleanMirrorStages)
-		if err != nil {
-			return probe.NewError(err)
-		}
-		if stage {
-			opts.mirrorScan.record(dir, info)
-			return nil
-		}
-	}
 	// Opening dir/. also checks search permission before Readdir stats children.
 	entries, err := readDir(strings.TrimSuffix(dir, string(filepath.Separator)) + string(filepath.Separator) + ".")
 	if err != nil {
 		if info == nil && opts.allowMissingRoot && os.IsNotExist(err) {
 			return nil // A new local mirror destination has no entries yet.
+		}
+		if info != nil && opts.mirrorTarget && strings.HasPrefix(filepath.Base(dir), mirrorStagePrefix) && os.IsNotExist(err) {
+			return nil // A closing stage disappeared after its marker was unlinked.
 		}
 		if info != nil && info.Name() == lostFoundDir && os.IsPermission(err) {
 			opts.mirrorScan.record(dir, info)
@@ -1402,6 +1409,35 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 		return nil
 	}
 
+	// Inspect stage directories in this directory before sending entries so
+	// sourceListingOnly cancellation after an early dotfile cannot skip them.
+	empty := true
+	if opts.mirrorTarget {
+		filtered := entries[:0]
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), mirrorStagePrefix) && strings.HasPrefix(entry.Name(), prefix) {
+				name := filepath.Join(dir, entry.Name())
+				state, err := inspectMirrorStage(opts.mirrorAnchor, name, opts.cleanMirrorStages)
+				if err != nil {
+					return probe.NewError(err)
+				}
+				switch state {
+				case activeMirrorStage, unsignedMirrorStage:
+					opts.mirrorScan.record(name, entry)
+					empty = false
+					continue
+				case emptyMirrorStage:
+					empty = false
+					continue
+				case cleanedMirrorStage:
+					continue
+				}
+			}
+			filtered = append(filtered, entry)
+		}
+		entries = filtered
+	}
+
 	// A remove pass compares every target directory with the source. This
 	// gives implicit parents their own lifetime, even after their last child goes.
 	if opts.listMirrorParents && info != nil {
@@ -1409,7 +1445,6 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 			return err
 		}
 	}
-	empty := true
 	for _, entry := range entries {
 		if ctx.Err() != nil {
 			return probe.NewError(ctx.Err())

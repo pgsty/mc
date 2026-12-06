@@ -20,8 +20,10 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 	"unsafe"
 
 	"github.com/google/uuid"
@@ -75,7 +77,7 @@ func newMirrorSpill() (*os.File, error) {
 
 func tryMirrorLock(f *os.File) (bool, error) {
 	// Lock a byte beyond the signature so other processes can still read it.
-	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{Offset: 4096})
+	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{Offset: mirrorStageLockByte})
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 		return false, nil
 	}
@@ -107,13 +109,157 @@ func withMirrorDeleteHandle(parent *os.Root, name string, requiredType uint32, o
 
 func removeMirrorDirectory(parent *os.Root, name string) error {
 	err := withMirrorDeleteHandle(parent, name, windows.FILE_DIRECTORY_FILE, func(h windows.Handle) error {
-		del := byte(1)
-		return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &del, 1)
+		// Prefer POSIX unlink so a concurrent inspector's open directory handle
+		// does not keep the stage visible in the parent directory listing.
+		flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS | windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
+		err := windows.NtSetInformationFile(h, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&flags)), uint32(unsafe.Sizeof(flags)), windows.FileDispositionInformationEx)
+		switch err {
+		case nil:
+			return nil
+		case windows.STATUS_INVALID_INFO_CLASS, windows.STATUS_INVALID_PARAMETER, windows.STATUS_NOT_SUPPORTED:
+			del := byte(1)
+			return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &del, 1)
+		}
+		if status, ok := err.(windows.NTStatus); ok {
+			return status.Errno()
+		}
+		return err
 	})
 	if err != nil {
 		return &os.PathError{Op: "rmdir", Path: filepath.Join(parent.Name(), name), Err: err}
 	}
 	return nil
+}
+
+func stageOnlyDeletePending(parent *os.Root, name string) bool {
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return isMirrorStageGone(parent, name, err)
+	}
+	defer dir.Close()
+	entries, err := fs.ReadDir(dir.FS(), ".")
+	if err != nil {
+		return isMirrorStageGone(dir, ".", err) || isMirrorStageGone(parent, name, err)
+	}
+	for _, e := range entries {
+		status, ok := probeMirrorStageNT(dir, e.Name(), false)
+		if !ok {
+			return false
+		}
+		switch status {
+		case windows.STATUS_DELETE_PENDING, windows.STATUS_OBJECT_NAME_NOT_FOUND, windows.STATUS_OBJECT_PATH_NOT_FOUND:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func removeCleanedMirrorStage(parent *os.Root, name string) error {
+	// Filesystems without POSIX delete defer unlinking the marker until any
+	// concurrent reader closes its handle. Wait only when every remaining entry
+	// in the stage is already delete-pending; never spin on or mask a live file.
+	err := removeMirrorDirectory(parent, name)
+	for wait := time.Millisecond; isSysErrNotEmpty(err) && stageOnlyDeletePending(parent, name); wait *= 2 {
+		if wait > 512*time.Millisecond {
+			// Every child is kernel-marked delete-on-close and no live file
+			// exists; once the external reader closes its handle, only an
+			// inert empty stage shell can remain.
+			return nil
+		}
+		time.Sleep(wait)
+		err = removeMirrorDirectory(parent, name)
+	}
+	if isMirrorStageGone(parent, name, err) {
+		return nil
+	}
+	return err
+}
+
+func probeMirrorStageNT(dir *os.Root, name string, dirOnly bool) (windows.NTStatus, bool) {
+	var status windows.NTStatus
+	var probed bool
+	err := withMirrorDirFD(dir, func(fd uintptr) error {
+		var objName windows.NTUnicodeString
+		if name != "" && name != "." {
+			n, err := windows.NewNTUnicodeString(name)
+			if err != nil {
+				return err
+			}
+			objName = *n
+		}
+		attrs := windows.OBJECT_ATTRIBUTES{
+			RootDirectory: windows.Handle(fd),
+			ObjectName:    &objName,
+			Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+		}
+		attrs.Length = uint32(unsafe.Sizeof(attrs))
+		opts := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
+		if dirOnly {
+			opts |= windows.FILE_DIRECTORY_FILE
+		}
+		var h windows.Handle
+		err := windows.NtCreateFile(&h, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &attrs, &windows.IO_STATUS_BLOCK{}, nil, 0,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, opts, 0, 0)
+		if err == nil {
+			windows.CloseHandle(h)
+			probed = true
+			return nil
+		}
+		if st, ok := err.(windows.NTStatus); ok {
+			status = st
+			probed = true
+		}
+		return nil
+	})
+	if err != nil {
+		if os.IsNotExist(err) {
+			return windows.STATUS_OBJECT_NAME_NOT_FOUND, true
+		}
+		// dir itself may be delete-pending under its own parent directory.
+		if os.IsPermission(err) {
+			parentPath := filepath.Clean(dir.Name())
+			if outerPath := filepath.Dir(parentPath); outerPath != parentPath {
+				outer, openErr := os.OpenRoot(outerPath)
+				if openErr == nil {
+					defer outer.Close()
+					if isMirrorStageGone(outer, filepath.Base(parentPath), err) {
+						return windows.STATUS_DELETE_PENDING, true
+					}
+				} else if os.IsNotExist(openErr) {
+					return windows.STATUS_OBJECT_PATH_NOT_FOUND, true
+				}
+			}
+		}
+		return 0, false
+	}
+	return status, probed
+}
+
+// Windows maps STATUS_DELETE_PENDING to ERROR_ACCESS_DENIED. Distinguish a
+// closing stage or marker from a genuinely inaccessible directory.
+func isMirrorStageGone(dir *os.Root, name string, err error) bool {
+	if os.IsNotExist(err) {
+		return true
+	}
+	if !os.IsPermission(err) {
+		return false
+	}
+	status, ok := probeMirrorStageNT(dir, name, false)
+	if !ok {
+		return false
+	}
+	switch status {
+	case windows.STATUS_DELETE_PENDING, windows.STATUS_OBJECT_NAME_NOT_FOUND, windows.STATUS_OBJECT_PATH_NOT_FOUND:
+		return true
+	default:
+		return false
+	}
+}
+
+func isMirrorStageDir(parent *os.Root, name string) bool {
+	status, ok := probeMirrorStageNT(parent, name, true)
+	return ok && (status == 0 || status == windows.STATUS_ACCESS_DENIED)
 }
 
 func mirrorRenameExclusive(src *os.Root, old string, dest *os.Root, target string) error {

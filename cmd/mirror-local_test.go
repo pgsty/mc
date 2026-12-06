@@ -224,6 +224,123 @@ func TestMirrorOrdinaryStageLikeDirectory(t *testing.T) {
 	}
 }
 
+func TestMirrorStageTransitions(t *testing.T) {
+	const id = "98ca13c5-1778-48fe-bdf5-45a27658c3b2"
+	name := mirrorStagePrefix + id
+	src, dst := t.TempDir(), t.TempDir()
+	stage := filepath.Join(dst, name)
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scan := func() {
+		t.Helper()
+		r := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", src, dst)
+		if r.exitCode != 0 || bytes.Contains(r.stdout, []byte(name)) {
+			t.Fatalf("exposed stage: exit=%d %s %s", r.exitCode, r.stdout, r.stderr)
+		}
+		if _, err := os.Stat(stage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scan() // after mkdir, before the marker is opened
+	marker := filepath.Join(stage, "restore-target")
+	root, err := os.OpenRoot(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	f, err := root.OpenFile("restore-target", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	scan() // before the writer has locked the empty marker
+	if locked, err := tryMirrorLock(f); err != nil || !locked {
+		t.Fatalf("writer lock: %t, %v", locked, err)
+	}
+	if _, err := f.WriteString(mirrorStageMagic + name + "\npayload"); err != nil {
+		t.Fatal(err)
+	}
+	scan() // signed and held by a live writer
+	if err := root.Remove("restore-target"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scan() // after unlinking the marker, before rmdir
+
+	// A public directory of the same spelling can receive its first child.
+	if err := os.Mkdir(filepath.Join(src, name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, name, "original"), []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := runCLI(t, "http://localhost", nil, "--json", "mirror", src, dst)
+	if b, err := os.ReadFile(filepath.Join(stage, "original")); err != nil || string(b) != "archive" || r.exitCode != 0 {
+		t.Fatalf("ordinary archive=%q err=%v exit=%d %s", b, err, r.exitCode, r.stdout)
+	}
+	// An empty user file named restore-target beside ordinary contents does
+	// not establish ownership of that directory. Neither does an oversized or
+	// lock-boundary user file.
+	for _, size := range []int{0, mirrorStageMaxMarker, mirrorStageLockByte} {
+		if err := os.WriteFile(marker, bytes.Repeat([]byte("x"), size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if state, err := inspectMirrorStage(nil, stage, true); err != nil || state != notMirrorStage {
+			t.Fatalf("ordinary directory size=%d: state=%v err=%v", size, state, err)
+		}
+	}
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(src, name)); err != nil {
+		t.Fatal(err)
+	}
+	// Force original to be removed before the empty user marker.
+	r = runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--max-workers", "1", src, dst)
+	if _, err := os.Stat(stage); !os.IsNotExist(err) || r.exitCode != 0 {
+		t.Fatalf("ordinary directory removal: err=%v exit=%d %s", err, r.exitCode, r.stdout)
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Mkdir(stage, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(stage, 0o700) })
+		if state, err := inspectMirrorStage(nil, stage, true); err != nil || state != activeMirrorStage {
+			t.Fatalf("unreadable generated stage: state=%v err=%v", state, err)
+		}
+		scan()
+		if err := os.Chmod(stage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(stage); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stage, []byte("file"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(stage, 0o600) })
+		if state, err := inspectMirrorStage(nil, stage, true); err != nil || state != notMirrorStage {
+			t.Fatalf("unreadable regular file with stage name: state=%v err=%v", state, err)
+		}
+	}
+}
+
+func TestMirrorStageUUID(t *testing.T) {
+	const id = "98ca13c5-1778-48fe-bdf5-45a27658c3b2"
+	for _, suffix := range []string{id, strings.ReplaceAll(id, "-", ""), "{" + id + "}", "x" + id + "y", strings.ToUpper(id), strings.Replace(id, "-48fe", "-18fe", 1)} {
+		if got := isMirrorStageUUID(mirrorStagePrefix + suffix); got != (suffix == id) {
+			t.Errorf("generated spelling %q: got %t", suffix, got)
+		}
+	}
+}
+
 func TestMirrorClaimedNameKeepsBothFiles(t *testing.T) {
 	root := t.TempDir()
 	name := filepath.Join(root, "file")
@@ -324,5 +441,150 @@ func TestMirrorSpillProcessExit(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("spill residue %v, %v", entries, err)
+	}
+}
+
+// Exit on the second read, after the first chunk has reached the filesystem.
+type interruptedMirrorReader struct{ wrote bool }
+
+func (r *interruptedMirrorReader) Read(p []byte) (int, error) {
+	if r.wrote {
+		os.Exit(23)
+	}
+	r.wrote = true
+	return copy(p, "partial"), nil
+}
+
+func TestMirrorInterruptedDownload(t *testing.T) {
+	const child = "MCLI_TEST_INTERRUPTED_DOWNLOAD"
+	if dst := os.Getenv(child); dst != "" {
+		target := filepath.Join(dst, ".env")
+		client, perr := fsNew(target)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		local, err := prepareMirrorPublication(nil, &ClientContent{URL: *newClientURL(target)}, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, perr = client.Put(t.Context(), &interruptedMirrorReader{}, 32, nil, PutOptions{mirrorLocal: local})
+		t.Fatalf("writer returned before interruption: %v", perr)
+	}
+
+	dst := t.TempDir()
+	const userFile = "a9144b40-7012-4b57-8fad-457c60eacf71"
+	wantDst := map[string]string{".env": "remote-.env", userFile: "keep"}
+	if err := os.WriteFile(filepath.Join(dst, userFile), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		note := fmt.Sprintf(".git-note-%02d", i)
+		wantDst[note] = "note"
+		if err := os.WriteFile(filepath.Join(dst, note), []byte("note"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestMirrorInterruptedDownload$")
+	cmd.Env = append(os.Environ(), child+"="+dst)
+	if b, err := cmd.CombinedOutput(); cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 23 {
+		t.Fatalf("interrupted writer: %v %s", err, b)
+	}
+	server := mirrorObjectServer(t, []string{".env"})
+	r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "mirror", "b4/bucket", dst)
+	if r.exitCode != 0 {
+		t.Fatalf("retry exit=%d: %s %s", r.exitCode, r.stdout, r.stderr)
+	}
+	for name, want := range wantDst {
+		if b, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(b) != want {
+			t.Fatalf("%s: %q, %v", name, b, err)
+		}
+	}
+	if entries, err := os.ReadDir(dst); err != nil || len(entries) != len(wantDst) {
+		t.Fatalf("after retry: %v, %v", entries, err)
+	}
+}
+
+func TestMirrorReclaimsStageAndParent(t *testing.T) {
+	// Reclaiming an abandoned stage in a subdirectory must not mark that
+	// directory as having hidden children during the same pass.
+	subDst := t.TempDir()
+	if err := os.Mkdir(filepath.Join(subDst, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	subParent, err := os.OpenRoot(filepath.Join(subDst, "sub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subStage, err := newMirrorStage(subParent, "stale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := subStage.dir.WriteFile("new", []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subStage.lock.Close()
+	subStage.dir.Close()
+	subParent.Close()
+	subServer := mirrorObjectServer(t, []string{"other"})
+	r := runCLI(t, subServer.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "b4/bucket", subDst)
+	if r.exitCode != 0 {
+		t.Fatalf("subdir reclaim exit=%d: %s %s", r.exitCode, r.stdout, r.stderr)
+	}
+	if b, err := os.ReadFile(filepath.Join(subDst, "other")); err != nil || string(b) != "remote-other" {
+		t.Fatalf("other after reclaim: %q, %v", b, err)
+	}
+	if entries, err := os.ReadDir(subDst); err != nil || len(entries) != 1 {
+		t.Fatalf("subdir left behind after reclaim: %v, %v", entries, err)
+	}
+}
+
+func TestMirrorConcurrentDownloadsAndRemove(t *testing.T) {
+	// Concurrent --remove passes must neither remove active/closing stages nor
+	// report internal stage directories while another mirror writes into concDst.
+	srcA, srcB, concDst := t.TempDir(), t.TempDir(), t.TempDir()
+	wantConc := map[string]string{"z-other": "omega"}
+	for i := range 160 {
+		name, body := fmt.Sprintf("a-%03d", i), fmt.Sprintf("alpha-%03d", i)
+		wantConc[name] = body
+		if err := os.WriteFile(filepath.Join(srcA, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srcB, "z-other"), []byte("omega"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writer := cliCommand(t, "http://localhost", nil, "--json", "mirror", srcA, concDst)
+	var writerOut bytes.Buffer
+	writer.Stdout, writer.Stderr = &writerOut, &writerOut
+	if err := writer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- writer.Wait() }()
+	for runs := 0; ; runs++ {
+		cr := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--exclude", "a-*", srcB, concDst)
+		if cr.exitCode != 0 || bytes.Contains(cr.stdout, []byte(mirrorStagePrefix)) {
+			t.Fatalf("concurrent mirror --remove run %d exit=%d: %s %s", runs, cr.exitCode, cr.stdout, cr.stderr)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("background mirror: %v: %s", err, writerOut.String())
+			}
+			for name, want := range wantConc {
+				if b, err := os.ReadFile(filepath.Join(concDst, name)); err != nil || string(b) != want {
+					t.Fatalf("concurrent %s = %q, %v", name, b, err)
+				}
+			}
+			if entries, err := os.ReadDir(concDst); err != nil || len(entries) != len(wantConc) {
+				t.Fatalf("concurrent entries=%d err=%v", len(entries), err)
+			}
+			return
+		default:
+		}
 	}
 }
