@@ -253,7 +253,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		var lookupErr error
 		switch diffMsg.Diff {
 		case differInFirst:
-			hidden, lookupErr = opts.scan.hidesTarget(targetRoot, srcSuffix)
+			hidden, lookupErr = opts.scan.hidesTarget(targetRoot, srcSuffix, nil)
 		case differInSecond:
 			// Local removals and file-to-directory replacements consult the
 			// completed scan. An early observation depends on listing order.

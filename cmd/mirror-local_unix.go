@@ -49,6 +49,18 @@ func removeMirrorDirectory(parent *os.Root, name string) error {
 	return withMirrorDirFD(parent, func(fd uintptr) error { return unix.Unlinkat(int(fd), name, unix.AT_REMOVEDIR) })
 }
 
+func removeCleanedMirrorStage(parent *os.Root, name string) error {
+	return ignoreMissingMirrorDir(removeMirrorDirectory(parent, name))
+}
+
+func isMirrorStageGone(_ *os.Root, _ string, err error) bool {
+	return os.IsNotExist(err)
+}
+
+func isMirrorStageDir(_ *os.Root, _ string) bool {
+	return false
+}
+
 func newMirrorSpill() (*os.File, error) {
 	f, err := os.CreateTemp("", "mcli-mirror-*")
 	if err != nil {
