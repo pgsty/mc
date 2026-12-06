@@ -1486,7 +1486,7 @@ func (mj *mirrorJob) mirror(ctx context.Context) bool {
 		mj.localSource = root
 	}
 	if mj.targetRoot.Type == fileSystem && !mj.opts.isFake {
-		anchor, err := openMirrorAnchor(mj.targetRoot.Path)
+		anchor, err := openMirrorAnchor(mj.targetRoot.Path, false)
 		if err != nil {
 			// Preflight may already have subscribed, before watchMirror
 			// takes ownership of stopping the watcher.

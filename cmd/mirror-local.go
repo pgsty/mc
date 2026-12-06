@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 
@@ -58,10 +59,14 @@ func (c *ClientContent) checkLocal(parent *os.Root, name string, moved bool) err
 
 // Pin the destination before listing. A missing root is created on demand
 // beneath its nearest existing ancestor, including for copy-only mirrors.
-func openMirrorAnchor(path string) (*os.Root, error) {
+func openMirrorAnchor(path string, inspect bool) (*os.Root, error) {
 	for path = filepath.Clean(path); ; path = filepath.Dir(path) {
 		r, err := os.OpenRoot(path)
-		if !os.IsNotExist(err) || filepath.Dir(path) == path {
+		// Windows also denies a path below a delete-pending directory.
+		// Start inspection from an accessible parent so the component's
+		// NT status can distinguish removal from a real permission error.
+		checkParent := os.IsNotExist(err) || inspect && runtime.GOOS == "windows" && os.IsPermission(err)
+		if !checkParent || filepath.Dir(path) == path {
 			return r, err
 		}
 	}
@@ -74,8 +79,9 @@ func verifyMirrorDir(r *os.Root) error {
 // Follow a configured destination-root symlink just as OpenRoot did, while
 // requiring every subdirectory beneath the anchor to remain a real directory.
 func verifyMirrorRoot(anchor, r *os.Root) error {
-	if anchor != nil && r.Name() == anchor.Name() {
-		return verifyNamedMirrorDir(r, r.Name(), os.Stat)
+	if anchor != nil && filepath.Clean(r.Name()) == filepath.Clean(anchor.Name()) {
+		// OpenRoot(".") may retain a trailing dot in the handle's name.
+		return verifyNamedMirrorDir(r, anchor.Name(), os.Stat)
 	}
 	return verifyMirrorDir(r)
 }
@@ -98,7 +104,7 @@ func verifyNamedMirrorDir(r *os.Root, name string, stat func(string) (os.FileInf
 func mirrorOpenDir(anchor *os.Root, path string, create bool) (*os.Root, error) {
 	if anchor == nil {
 		var err error
-		anchor, err = openMirrorAnchor(path)
+		anchor, err = openMirrorAnchor(path, !create)
 		if err != nil {
 			return nil, err
 		}
