@@ -33,9 +33,9 @@
 
 ## Latest release
 
-**[mcli 20261112](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-11-12T00-00-00Z)** · Package version: `20261112000000.0.0`.
+**[mcli 20261207](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-07T00-00-00Z)** · Package version: `20261207000000.0.0`.
 
-See the [changelog](CHANGELOG.md) for fixes and script compatibility changes.
+See the [changelog](CHANGELOG.md) and [release notes](https://silo.pgsty.com/release/mcli-20261207/) for fixes and script compatibility changes.
 
 ## Overview
 

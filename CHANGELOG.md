@@ -1,11 +1,11 @@
 # Changelog
 
-## RELEASE.2026-12-06T00-00-00Z — 2026-12-06
+## RELEASE.2026-12-07T00-00-00Z — 2026-12-07
 
-Package version: `20261206000000.0.0`. Publication status and artifacts are
+Package version: `20261207000000.0.0`. Publication status and artifacts are
 listed in [GitHub Releases](https://github.com/pgsty/mc/releases).
 
-- Update the shared policy library to silo-pkg v3.17.0.
+- Update the shared policy library to silo-pkg v3.17.2.
 - `ls --sort=size` lists objects in descending size within each target. Equal-size rows
   retain their listing order. Sorting buffers all matching rows for that
   target. A failed page can produce an error and sorted partial results
@@ -44,8 +44,16 @@ listed in [GitHub Releases](https://github.com/pgsty/mc/releases).
   object. Text and JSON errors identify the rejected key
   and its version ID when present. A failed delete request stops further
   batches. Success receipts preserve the acknowledged S3 key, including
-  trailing and repeated slashes.
-- Plain `rb` uses a non-recursive bucket deletion or a local directory removal.
+  trailing and repeated slashes. Namespace preflight validates resolved S3
+  target scope across platforms before issuing requests, and `rm --purge --fake`
+  previews prefix purges without deleting.
+- Plain `rb` uses a non-recursive bucket deletion or a local directory removal,
+  and resolves every target client during preflight so invalid aliases or
+  namespace root guards abort before any earlier target is removed. Relative
+  local directories (including `./<alias>`) stay local while filesystem roots
+  and parent-only relative paths (`.` / `..`) are refused; S3 empty bucket
+  names, malformed leading slashes, URI suffixes, and parent climbs to `/` are
+  rejected across Unix and Windows separators.
   If another writer adds an object, or the bucket still has versions or delete
   markers, the command exits with an error and preserves the data. Scripts
   that intend to remove contents must pass `--force`. Removing an entire S3
@@ -63,6 +71,13 @@ listed in [GitHub Releases](https://github.com/pgsty/mc/releases).
   Repeated uploads from a normalization-insensitive filesystem reuse an
   equivalent Unicode spelling already present in S3. Distinct S3 keys that
   would map to one local source entry cause a conflict.
+- Ordinary local downloads stage under the signed recovery marker lock and
+  publish exclusively. Retrying a local download (including copy-only retries)
+  reclaims abandoned, marked staging files (including delete-pending staging
+  ancestors on Windows) before listing entries, preserves configured
+  target-root directory symlinks while verifying directory identity, keeps
+  unsigned empty shells out of removal inventories, and rechecks previously
+  listed user entry identities before removal.
 - When downloading to a filesystem, a nonempty S3 key ending in a slash
   cannot be represented as a directory. Mirror reports the conflict and
   keeps the local backup. Replacing a file with a populated directory
