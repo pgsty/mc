@@ -277,9 +277,21 @@ func checkRmSyntax(_ context.Context, cliCtx *cli.Context) {
 // Check the resolved endpoint without a network lookup. A preceding bucket or
 // local directory must never hide a later site-wide target.
 func checkRmNamespace(url string, isDangerous, isForce bool) {
-	_, expanded, _ := mustExpandAlias(url)
+	_, expanded, aliasCfg, err := expandAlias(url)
+	fatalIf(err, "Invalid target `%s`.", url)
 	u := newClientURL(expanded)
-	if u.Type == objectStorage && path.Clean(u.Path) == "/" && (!isDangerous || !isForce) {
+	if u.Type != objectStorage {
+		return
+	}
+	var aliasURL string
+	if aliasCfg != nil {
+		aliasURL = aliasCfg.URL
+	}
+	siteRoot, invalid := classifyS3Removal(url, aliasURL, *u)
+	if invalid {
+		fatalIf(probe.NewError(BucketNameEmpty{}).Trace(url), "Invalid target `%s`.", url)
+	}
+	if siteRoot && (!isDangerous || !isForce) {
 		fatalIf(errDummy().Trace(),
 			"This operation results in site-wide removal of objects. If you are really sure, retry this command with ‘--dangerous’ and ‘--force’ flags.")
 	}

@@ -588,3 +588,74 @@ func TestMirrorConcurrentDownloadsAndRemove(t *testing.T) {
 		}
 	}
 }
+
+func TestMirrorConfiguredTargetRootSymlink(t *testing.T) {
+	src, realDst, other := t.TempDir(), t.TempDir(), t.TempDir()
+	linkDst := filepath.Join(t.TempDir(), "backups-link")
+	if err := os.Symlink(realDst, linkDst); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("directory symlink unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "root.txt"), []byte("root-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "nested", "child.txt"), []byte("child-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "empty-dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDst, "stale.txt"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--overwrite", src, linkDst)
+	if r.exitCode != 0 {
+		t.Fatalf("symlink target root mirror failed: exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+	}
+	for rel, want := range map[string]string{
+		"root.txt":         "root-v1",
+		"nested/child.txt": "child-v1",
+	} {
+		got, err := os.ReadFile(filepath.Join(realDst, filepath.FromSlash(rel)))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v", rel, got, err)
+		}
+	}
+	if info, err := os.Stat(filepath.Join(realDst, "empty-dir")); err != nil || !info.IsDir() {
+		t.Fatalf("empty-dir missing: %v, %v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(realDst, "stale.txt")); !os.IsNotExist(err) {
+		t.Fatalf("stale.txt still exists: %v", err)
+	}
+
+	// Retargeting the configured symlink mid-copy must fail closed without
+	// publishing into the swapped destination.
+	body := "retargeted"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Query().Has("list-type"):
+			fmt.Fprintf(w, "<ListBucketResult><Contents><Key>swap.txt</Key><Size>%d</Size></Contents></ListBucketResult>", len(body))
+		case r.Method == http.MethodHead:
+		case r.Method == http.MethodGet && r.URL.Path == "/bucket/swap.txt":
+			_ = os.Remove(linkDst)
+			if err := os.Symlink(other, linkDst); err != nil {
+				t.Error(err)
+			}
+			http.ServeContent(w, r, "swap.txt", time.Unix(2, 0), strings.NewReader(body))
+		}
+	}))
+	defer server.Close()
+	r = runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--skip-errors", "b4/bucket", linkDst)
+	if r.exitCode != 1 {
+		t.Fatalf("retargeted symlink mirror succeeded: exit=%d %s", r.exitCode, r.stdout)
+	}
+	if entries, err := os.ReadDir(other); err != nil || len(entries) != 0 {
+		t.Fatalf("retargeted destination modified: %v %v", entries, err)
+	}
+}

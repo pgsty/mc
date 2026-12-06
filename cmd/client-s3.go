@@ -1634,6 +1634,9 @@ func (c *S3Client) Stat(ctx context.Context, opts StatOptions) (*ClientContent, 
 
 	// Bucket name cannot be empty, stat on URL has no meaning.
 	if bucket == "" {
+		if path != "" {
+			return nil, probe.NewError(BucketNameEmpty{})
+		}
 		url := c.targetURL.Clone()
 		url.Path = string(c.targetURL.Separator)
 		return &ClientContent{
@@ -1981,6 +1984,12 @@ func (c *S3Client) versionedList(ctx context.Context, contentCh chan *ClientCont
 			}
 		}
 		return
+	case b == "":
+		select {
+		case <-ctx.Done():
+		case contentCh <- &ClientContent{Err: probe.NewError(BucketNameEmpty{})}:
+		}
+		return
 	default:
 		for objectVersion := range c.listVersions(ctx, b, o, opts) {
 			if objectVersion.Err != nil {
@@ -2077,6 +2086,11 @@ func (c *S3Client) listIncompleteInRoutine(ctx context.Context, contentCh chan *
 				}
 			}
 		}
+	case b == "":
+		select {
+		case <-ctx.Done():
+		case contentCh <- &ClientContent{Err: probe.NewError(BucketNameEmpty{})}:
+		}
 	default:
 		isRecursive := false
 		for object := range c.api.ListIncompleteUploads(ctx, b, o, isRecursive) {
@@ -2172,6 +2186,11 @@ func (c *S3Client) listIncompleteRecursiveInRoutine(ctx context.Context, content
 				case contentCh <- c.bucketInfo2ClientContent(bucket):
 				}
 			}
+		}
+	case b == "":
+		select {
+		case <-ctx.Done():
+		case contentCh <- &ClientContent{Err: probe.NewError(BucketNameEmpty{})}:
 		}
 	default:
 		isRecursive := true
@@ -2350,6 +2369,11 @@ func (c *S3Client) listInRoutine(ctx context.Context, contentCh chan *ClientCont
 		for _, bucket := range buckets {
 			contentCh <- c.bucketInfo2ClientContent(bucket)
 		}
+	case b == "":
+		select {
+		case <-ctx.Done():
+		case contentCh <- &ClientContent{Err: probe.NewError(BucketNameEmpty{})}:
+		}
 	case b != "" && !strings.HasSuffix(c.targetURL.Path, string(c.targetURL.Separator)) && o == "":
 		content, err := c.bucketStat(ctx, BucketStatOptions{bucket: b})
 		if err != nil {
@@ -2428,6 +2452,11 @@ func (c *S3Client) listRecursiveInRoutine(ctx context.Context, contentCh chan *C
 			if opts.ShowDir == DirLast {
 				contentCh <- c.bucketInfo2ClientContent(bucket)
 			}
+		}
+	case b == "":
+		select {
+		case <-ctx.Done():
+		case contentCh <- &ClientContent{Err: probe.NewError(BucketNameEmpty{})}:
 		}
 	default:
 		isRecursive := true

@@ -516,7 +516,7 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 		if parent == nil {
 			return sURLs.WithError(nil)
 		}
-		removed, err := removeMirrorLocal(parent, target)
+		removed, err := removeMirrorLocal(mj.opts.localRoot, parent, target)
 		if removed {
 			kind := event.Type
 			if kind == "" {

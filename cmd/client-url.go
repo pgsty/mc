@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -60,19 +61,12 @@ const (
 	fileSystem           // POSIX compatible file systems
 )
 
-// Maybe rawurl is of the form scheme:path. (Scheme must be [a-zA-Z][a-zA-Z0-9+-.]*)
-// If so, return scheme, path; else return "", rawurl.
+var urlSchemeRE = regexp.MustCompile("^[a-zA-Z]+$")
+
+// Only the first delimiter introduces a scheme. Object keys may contain URLs.
 func getScheme(rawurl string) (scheme, path string) {
-	urlSplits := strings.Split(rawurl, "://")
-	if len(urlSplits) == 2 {
-		scheme, uri := urlSplits[0], "//"+urlSplits[1]
-		// ignore numbers in scheme
-		validScheme := regexp.MustCompile("^[a-zA-Z]+$")
-		if uri != "" {
-			if validScheme.MatchString(scheme) {
-				return scheme, uri
-			}
-		}
+	if scheme, rest, ok := strings.Cut(rawurl, "://"); ok && urlSchemeRE.MatchString(scheme) {
+		return scheme, "//" + rest
 	}
 	return "", rawurl
 }
@@ -107,20 +101,18 @@ func getHost(authority string) (host string) {
 // newClientURL returns an abstracted URL for filesystems and object storage.
 func newClientURL(urlStr string) *ClientURL {
 	scheme, rest := getScheme(urlStr)
-	if strings.HasPrefix(rest, "//") {
+	if (scheme == "http" || scheme == "https") && strings.HasPrefix(rest, "//") {
 		// if rest has '//' prefix, skip them
-		var authority string
-		authority, rest = splitSpecial(rest[2:], "/", false)
-		if rest == "" {
-			rest = "/"
+		authority, urlPath := splitSpecial(rest[2:], "/", false)
+		if urlPath == "" {
+			urlPath = "/"
 		}
-		host := getHost(authority)
-		if host != "" && (scheme == "http" || scheme == "https") {
+		if host := getHost(authority); host != "" {
 			return &ClientURL{
 				Scheme:          scheme,
 				Type:            objectStorage,
 				Host:            host,
-				Path:            rest,
+				Path:            urlPath,
 				SchemeSeparator: "://",
 				Separator:       '/',
 			}
@@ -258,6 +250,37 @@ func url2Alias(aliasedURL string) (alias, path string) {
 		return urlParts[0], urlParts[1]
 	}
 	return urlParts[0], ""
+}
+
+// S3 removal must stay within the bucket the caller actually named. Alias
+// expansion also accepts URL-shaped paths, so the resolved URL alone cannot
+// establish intent to remove an entire site.
+func classifyS3Removal(raw, aliasURL string, u ClientURL) (siteRoot, invalid bool) {
+	bucket, object := url2BucketAndObject(&u)
+	if scheme, _ := getScheme(raw); scheme == "http" || scheme == "https" {
+		if (bucket == "" || bucket == ".") && object == "" {
+			explicit := u.Path == "" || u.Path == "/" || u.Path == "/."
+			return explicit, !explicit
+		}
+		return false, bucket == "" || bucket == "." || bucket == ".." || strings.Contains(bucket, ":") || path.Clean(u.Path) == "/"
+	}
+	_, suffix := url2Alias(raw)
+	if aliasURL != "" {
+		if baseBucket, _ := url2BucketAndObject(newClientURL(aliasURL)); baseBucket != "" {
+			subScheme, _ := getScheme(suffix)
+			invalidSuffix := strings.HasPrefix(filepath.ToSlash(suffix), "/") || subScheme != ""
+			return false, invalidSuffix || bucket != baseBucket || path.Clean(u.Path) == "/"
+		}
+	}
+	rawBucket, _, _ := strings.Cut(filepath.ToSlash(suffix), "/")
+	if (bucket == "" || bucket == ".") && object == "" {
+		explicit := suffix == "" || suffix == "."
+		return explicit, !explicit
+	}
+	if bucket == "" || bucket == "." || bucket == ".." || strings.Contains(bucket, ":") {
+		return false, true
+	}
+	return false, bucket != rawBucket || path.Clean(u.Path) == "/"
 }
 
 // guessURLContentType - guess content-type of the URL.

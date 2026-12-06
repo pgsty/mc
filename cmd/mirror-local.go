@@ -71,6 +71,15 @@ func verifyMirrorDir(r *os.Root) error {
 	return verifyNamedMirrorDir(r, r.Name(), os.Lstat)
 }
 
+// Follow a configured destination-root symlink just as OpenRoot did, while
+// requiring every subdirectory beneath the anchor to remain a real directory.
+func verifyMirrorRoot(anchor, r *os.Root) error {
+	if anchor != nil && r.Name() == anchor.Name() {
+		return verifyNamedMirrorDir(r, r.Name(), os.Stat)
+	}
+	return verifyMirrorDir(r)
+}
+
 func verifyNamedMirrorDir(r *os.Root, name string, stat func(string) (os.FileInfo, error)) error {
 	opened, err := r.Stat(".")
 	if err != nil {
@@ -99,7 +108,7 @@ func mirrorOpenDir(anchor *os.Root, path string, create bool) (*os.Root, error) 
 	if err != nil || !filepath.IsLocal(rel) {
 		return nil, fmt.Errorf("invalid local mirror directory %q under %s", path, anchor.Name())
 	}
-	if err := verifyMirrorDir(anchor); err != nil {
+	if err := verifyMirrorRoot(anchor, anchor); err != nil {
 		return nil, err
 	}
 	r, err := anchor.OpenRoot(".")
@@ -148,6 +157,7 @@ func mirrorOpenDir(anchor *os.Root, path string, create bool) (*os.Root, error) 
 }
 
 type mirrorPublication struct {
+	anchor *os.Root
 	parent *os.Root
 	name   string
 	listed *ClientContent
@@ -177,11 +187,11 @@ func prepareMirrorPublication(anchor *os.Root, listed *ClientContent, snapshotEx
 			return nil, err
 		}
 	}
-	return &mirrorPublication{parent, name, listed}, nil
+	return &mirrorPublication{anchor, parent, name, listed}, nil
 }
 
 func (p *mirrorPublication) makeDir() error {
-	if err := verifyMirrorDir(p.parent); err != nil {
+	if err := verifyMirrorRoot(p.anchor, p.parent); err != nil {
 		return err
 	}
 	err := p.parent.Mkdir(p.name, 0o777)
@@ -198,7 +208,7 @@ func (p *mirrorPublication) makeDir() error {
 }
 
 func (p *mirrorPublication) publish(stage *mirrorStage) error {
-	if err := verifyMirrorDir(p.parent); err != nil {
+	if err := verifyMirrorRoot(p.anchor, p.parent); err != nil {
 		return err
 	}
 	publish := func() error {
@@ -456,8 +466,8 @@ func openMirrorRemoval(anchor *os.Root, root, key string, listed *ClientContent,
 	return parent, nil
 }
 
-func removeMirrorLocal(parent *os.Root, listed *ClientContent) (bool, error) {
-	if err := verifyMirrorDir(parent); err != nil {
+func removeMirrorLocal(anchor, parent *os.Root, listed *ClientContent) (bool, error) {
+	if err := verifyMirrorRoot(anchor, parent); err != nil {
 		return false, err
 	}
 	name := filepath.Base(listed.URL.Path)

@@ -145,11 +145,14 @@ func TestRmNamespaceGuardChecksEveryTarget(t *testing.T) {
 		name  string
 		args  []string
 		stdin string
+		want  string
 	}{
-		{"bucket-first", []string{"b4/bucket/", "b4/"}, ""},
-		{"namespace-first", []string{"b4/", "b4/bucket/"}, ""},
-		{"normalized", []string{"b4/bucket/", "b4/."}, ""},
-		{"stdin", nil, "b4/\n"},
+		{"bucket-first", []string{"b4/bucket/", "b4/"}, "", "site-wide"},
+		{"namespace-first", []string{"b4/", "b4/bucket/"}, "", "site-wide"},
+		{"normalized", []string{"b4/bucket/", "b4/."}, "", "site-wide"},
+		{"stdin", nil, "b4/\n", "site-wide"},
+		{"empty-components", []string{"--dangerous", "b4/bucket/", "b4///"}, "", "Invalid target"},
+		{"uri-suffix-stdin", []string{"--dangerous"}, "b4/https://archive.invalid\n", "Invalid target"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests atomic.Int32
@@ -167,7 +170,7 @@ func TestRmNamespaceGuardChecksEveryTarget(t *testing.T) {
 			command.Stdin = strings.NewReader(tc.stdin)
 			var output bytes.Buffer
 			command.Stdout, command.Stderr = &output, &output
-			if code := cliExitCode(t, command); code != 1 || !strings.Contains(output.String(), "site-wide") {
+			if code := cliExitCode(t, command); code != 1 || !strings.Contains(output.String(), tc.want) {
 				t.Fatalf("exit=%d output=%s", code, &output)
 			}
 			if requests.Load() != 0 {

@@ -157,17 +157,118 @@ func TestRbLocalDirectoryAndAliasRoot(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(nonempty, "keep")); err != nil || string(data) != "keep" {
 		t.Fatalf("invalid later target removed earlier directory: %q, %v", data, err)
 	}
-	for _, root := range []string{"b4", "b4/", "b4/.", "b4/bucket/..", "b4///bucket"} {
+	for _, root := range []string{"b4", "b4/", "b4/."} {
 		r := runCLI(t, "http://127.0.0.1:1", nil, "--json", "rb", "--force", root)
 		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("site-wide")) {
 			t.Fatalf("rb --force %s: exit=%d %s", root, r.exitCode, r.stdout)
 		}
 	}
-	for _, root := range []string{".", "..", strings.Repeat("../", 32)} {
-		// A guard regression must never authorize recursive removal on the test host.
-		r := runCLI(t, "http://127.0.0.1:1", nil, "--json", "rb", root)
-		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("site-wide")) {
-			t.Fatalf("rb %s: exit=%d %s", root, r.exitCode, r.stdout)
+	// Malformed empty-bucket and parent-climbing S3 paths must never expand into
+	// site-wide bucket deletion even when --force and --dangerous are both passed.
+	var listBucketsCalls atomic.Int32
+	guardServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listBucketsCalls.Add(1)
+		t.Errorf("unexpected server call on malformed target: %s %s", r.Method, r.URL)
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer guardServer.Close()
+	for _, invalid := range []string{"b4///bucket", "b4/bucket/..", "b4/..", "b4///", "b4/https://archive.invalid"} {
+		for _, flags := range [][]string{{"--force"}, {"--force", "--dangerous"}} {
+			if err := os.MkdirAll(filepath.Join(dir, "preflight-keep"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			args := append([]string{"--json", "rb"}, flags...)
+			args = append(args, filepath.Join(dir, "preflight-keep"), invalid)
+			r := runCLI(t, guardServer.URL, []string{"MC_REGION=us-east-1"}, args...)
+			if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("Invalid target")) || listBucketsCalls.Load() != 0 {
+				t.Fatalf("rb %v %s: exit=%d calls=%d %s", flags, invalid, r.exitCode, listBucketsCalls.Load(), r.stdout)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "preflight-keep")); err != nil {
+				t.Fatalf("malformed later target removed earlier directory: %v", err)
+			}
+		}
+	}
+	for _, cmdArgs := range [][]string{
+		{"--json", "ls", "--versions", "b4///prefix"},
+		{"--json", "ls", "b4///prefix"},
+		{"--json", "ls", "--incomplete", "b4///prefix"},
+		{"--json", "rm", "--recursive", "--force", "--versions", "b4///prefix"},
+		{"--json", "rm", "--recursive", "--force", "--dangerous", "--versions", "b4///prefix"},
+	} {
+		r := runCLI(t, guardServer.URL, []string{"MC_REGION=us-east-1"}, cmdArgs...)
+		if r.exitCode != 1 || bytes.Contains(r.stderr, []byte("panic:")) || listBucketsCalls.Load() != 0 {
+			t.Fatalf("%v: exit=%d calls=%d stdout=%s stderr=%s", cmdArgs, r.exitCode, listBucketsCalls.Load(), r.stdout, r.stderr)
+		}
+	}
+}
+
+func TestRbLocalRootPreflight(t *testing.T) {
+	// Exercise path resolution and the guard without giving a remover a real root.
+	for _, raw := range []string{".", "..", string(filepath.Separator), strings.Repeat("../", 64)} {
+		client, err := fsNew(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if site, invalid := classifyRbTarget(raw, "", client.GetURL()); site || !invalid {
+			t.Errorf("local target %q: site=%v invalid=%v", raw, site, invalid)
+		}
+	}
+}
+
+func TestS3RemovalScope(t *testing.T) {
+	for _, tc := range []struct {
+		target        string
+		root, invalid bool
+	}{
+		{"b4", true, false},
+		{"b4/", true, false},
+		{"b4/.", true, false},
+		{"b4/bucket", false, false},
+		{"b4/bucket//one/./two", false, false},
+		{"b4/bucket/https://archive.invalid", false, false},
+		{"b4//bucket", false, true},
+		{"b4///", false, true},
+		{"b4/bucket/..", false, true},
+		{"b4/https://archive.invalid/bucket", false, true},
+	} {
+		_, suffix := url2Alias(tc.target)
+		u := newClientURL(urlJoinPath("https://example.invalid", suffix))
+		if root, invalid := classifyS3Removal(tc.target, "https://example.invalid", *u); root != tc.root || invalid != tc.invalid {
+			t.Errorf("%q resolved to %q: root=%v invalid=%v", tc.target, u.Path, root, invalid)
+		}
+	}
+
+	for _, tc := range []struct {
+		target        string
+		root, invalid bool
+	}{
+		{"logs", false, false},
+		{"logs/2026/report.txt", false, false},
+		{"logs/..", false, true},
+		{"logs///report.txt", false, true},
+		{"logs/https://archive.invalid", false, true},
+	} {
+		_, suffix := url2Alias(tc.target)
+		u := newClientURL(urlJoinPath("https://example.invalid/mybucket", suffix))
+		if root, invalid := classifyS3Removal(tc.target, "https://example.invalid/mybucket", *u); root != tc.root || invalid != tc.invalid {
+			t.Errorf("bucket alias %q resolved to %q: root=%v invalid=%v", tc.target, u.Path, root, invalid)
+		}
+	}
+
+	for _, tc := range []struct {
+		raw           string
+		root, invalid bool
+	}{
+		{"https://example.invalid", true, false},
+		{"https://example.invalid/", true, false},
+		{"https://example.invalid/bucket", false, false},
+		{"https://example.invalid/bucket/key", false, false},
+		{"https://example.invalid///bucket", false, true},
+		{"https://example.invalid/bucket/..", false, true},
+	} {
+		u := newClientURL(tc.raw)
+		if root, invalid := classifyS3Removal(tc.raw, "", *u); root != tc.root || invalid != tc.invalid {
+			t.Errorf("direct URL %q resolved to %q: root=%v invalid=%v", tc.raw, u.Path, root, invalid)
 		}
 	}
 }

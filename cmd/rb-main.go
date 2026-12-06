@@ -121,7 +121,22 @@ func resolveRbTargets(cliCtx *cli.Context) ([]rbTarget, error) {
 			cErr = exitStatus(globalErrorExitStatus)
 			continue
 		}
-		root := isRbClientRoot(raw, clnt.GetURL())
+		var aliasURL string
+		if clnt.GetURL().Type == objectStorage {
+			if _, _, aliasCfg, _ := expandAlias(raw); aliasCfg != nil {
+				aliasURL = aliasCfg.URL
+			}
+		}
+		root, invalid := classifyRbTarget(raw, aliasURL, clnt.GetURL())
+		if invalid {
+			if clnt.GetURL().Type == fileSystem {
+				fatalIf(errInvalidArgument().Trace(raw),
+					"Refusing to remove local root or relative directory `%s`.", raw)
+			}
+			errorIf(probe.NewError(BucketNameEmpty{}).Trace(raw), "Invalid target `%s`.", raw)
+			cErr = exitStatus(globalErrorExitStatus)
+			continue
+		}
 		if root && (!isForce || !isDangerous) {
 			fatalIf(errDummy().Trace(),
 				"This operation results in **site-wide** removal of buckets. If you are really sure, retry this command with ‘--force’ and ‘--dangerous’ flags.")
@@ -239,19 +254,19 @@ func deleteBucket(ctx context.Context, clnt Client, url string, isForce bool) *p
 	return err
 }
 
-// Classify against the resolved client URL so ./alias stays a local directory
-// while S3 root spellings (including // segments) and parent climbs to / match
-// what execution actually targets.
-func isRbClientRoot(raw string, u ClientURL) bool {
+// Classify against the resolved client URL so ./alias stays a local directory,
+// genuine S3 site roots require --force --dangerous, and malformed empty-bucket
+// S3 paths or local filesystem roots are rejected unconditionally.
+func classifyRbTarget(raw, aliasURL string, u ClientURL) (siteRoot, invalid bool) {
 	if u.Type == objectStorage {
-		// S3 Stat treats every URL with an empty bucket as the site root.
-		// A Windows alias with repeated separators can resolve to //bucket.
-		bucket, _ := url2BucketAndObject(&u)
-		return bucket == "" || path.Clean(u.Path) == "/"
+		return classifyS3Removal(raw, aliasURL, u)
 	}
 	clean := filepath.Clean(raw)
 	resolved := filepath.Clean(u.Path)
-	return clean == "." || clean == ".." || filepath.Dir(resolved) == resolved
+	if clean == "." || clean == ".." || filepath.Dir(resolved) == resolved {
+		return false, true
+	}
+	return false, false
 }
 
 // mainRemoveBucket is entry point for rb command.
