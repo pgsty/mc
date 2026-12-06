@@ -480,17 +480,18 @@ func installAutoCompletion() {
 func registerBefore(ctx *cli.Context) error {
 	deprecatedFlagsWarning(ctx)
 
-	if ctx.IsSet("config-dir") {
-		// Set the config directory.
-		setMcConfigDir(ctx.String("config-dir"))
-	} else if ctx.GlobalIsSet("config-dir") {
-		// Set the config directory.
-		setMcConfigDir(ctx.GlobalString("config-dir"))
-	}
+	return setGlobalsFromContext(ctx)
+}
 
-	// Set global flags. A malformed app-level --custom-header, --resolve or
-	// --limit-* value stops the command here; it used to be silently ignored.
-	setGlobalsFromContext(ctx)
+// Resolve the directory after the leaf command has parsed its flags, before
+// consulting or migrating any configuration on disk.
+func initCommandConfig(ctx *cli.Context) {
+	for c := ctx; c != nil; c = c.Parent() {
+		if c.IsSet("config-dir") {
+			setMcConfigDir(c.String("config-dir"))
+			break
+		}
+	}
 
 	// Migrate any old version of config / state files to newer format.
 	migrate()
@@ -500,8 +501,6 @@ func registerBefore(ctx *cli.Context) error {
 
 	// Check if config can be read.
 	checkConfig()
-
-	return nil
 }
 
 // findClosestCommands to match a given string with commands trie tree.
@@ -577,6 +576,29 @@ func printMCVersion(c *cli.Context) {
 	fmt.Fprintf(c.App.Writer, "License GNU AGPLv3 <https://www.gnu.org/licenses/agpl-3.0.html>\n")
 }
 
+func bindCommandConfig(commands []cli.Command) []cli.Command {
+	out := append([]cli.Command(nil), commands...)
+	for i := range out {
+		out[i].Flags = append([]cli.Flag(nil), out[i].Flags...)
+		for j, f := range out[i].Flags {
+			if flag, ok := f.(cli.StringFlag); ok && flag.Name == "config-dir, C" {
+				// The root parser already applied MC_CONFIG_DIR. A default
+				// at each command level would shadow an explicit parent -C.
+				flag.EnvVar = ""
+				out[i].Flags[j] = flag
+			}
+		}
+		if action := out[i].Action; action != nil {
+			out[i].Action = func(ctx *cli.Context) error {
+				initCommandConfig(ctx)
+				return cli.HandleAction(action, ctx)
+			}
+		}
+		out[i].Subcommands = bindCommandConfig(out[i].Subcommands)
+	}
+	return out
+}
+
 func registerApp(name string) *cli.App {
 	cli.HelpFlag = cli.BoolFlag{
 		Name:  "help, h",
@@ -606,7 +628,7 @@ func registerApp(name string) *cli.App {
 	app.Before = registerBefore
 	app.HideHelpCommand = true
 	app.Usage = "Silo client for object storage and filesystems."
-	app.Commands = appCmds
+	app.Commands = bindCommandConfig(appCmds)
 	app.Author = "The Silo Project (upstream client by MinIO, Inc.)"
 	app.Version = ReleaseTag
 	app.Flags = append(mcFlags, globalFlags...)

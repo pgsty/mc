@@ -487,10 +487,15 @@ func redactURL(u *url.URL) {
 	if u.User != nil {
 		u.User = url.User(redactedMarker)
 	}
+	u.Fragment, u.RawFragment = "", ""
 	if u.RawQuery == "" {
 		return
 	}
-	query := u.Query()
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		u.RawQuery = redactedMarker
+		return
+	}
 	changed := false
 	for name := range query {
 		if isSecretQueryParam(name) {

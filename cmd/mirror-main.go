@@ -528,7 +528,7 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 	}
 
 	// Construct proper path with alias.
-	targetWithAlias := filepath.Join(sURLs.TargetAlias, sURLs.TargetContent.URL.Path)
+	targetWithAlias := sURLs.TargetAlias + sURLs.TargetContent.URL.Path
 	config, pErr := s3AliasConfig(targetWithAlias)
 	if pErr != nil {
 		return sURLs.WithError(pErr)
@@ -555,13 +555,17 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 		if result.Err != nil {
 			return sURLs.WithError(result.Err)
 		}
-		targetPath := filepath.ToSlash(filepath.Join(sURLs.TargetAlias, sURLs.TargetContent.URL.Path))
+		targetPath := targetWithAlias
+		kind := event.Type
+		if kind == "" {
+			kind = notification.ObjectRemovedDelete
+		}
 		mj.status.PrintMsg(mirrorMessage{
 			Target:     targetPath,
 			TotalCount: sURLs.TotalCount,
 			TotalSize:  sURLs.TotalSize,
 			EventTime:  event.Time,
-			EventType:  event.Type,
+			EventType:  kind,
 		})
 	}
 
@@ -569,10 +573,10 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 }
 
 // doMirror - Mirror an object to multiple destination. URLs status contains a copy of sURLs and error if any.
-func (mj *mirrorJob) doMirrorWatch(ctx context.Context, targetPath string, tgtSSE encrypt.ServerSide, sURLs URLs, event EventInfo) URLs {
+func (mj *mirrorJob) doMirrorWatch(ctx context.Context, tgtSSE encrypt.ServerSide, sURLs URLs, event EventInfo) URLs {
 	shouldQueue := false
 	if !mj.opts.isOverwrite && !mj.opts.activeActive {
-		targetClient, err := newClient(targetPath)
+		targetClient, err := newClientFromAlias(sURLs.TargetAlias, sURLs.TargetContent.URL.String())
 		if err != nil {
 			// cannot create targetclient
 			return sURLs.WithError(err)
@@ -672,36 +676,37 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	// Initialize additional target user metadata.
 	sURLs.TargetContent.UserMetadata = mj.opts.userMetadata
 
-	sourcePath := filepath.ToSlash(filepath.Join(sourceAlias, sourceURL.Path))
-	targetPath := filepath.ToSlash(filepath.Join(targetAlias, displayTarget))
-	if !mj.opts.isSummary {
-		mj.status.PrintMsg(mirrorMessage{
-			Source:     sourcePath,
-			Target:     targetPath,
-			Size:       length,
-			TotalCount: sURLs.TotalCount,
-			TotalSize:  sURLs.TotalSize,
-			EventTime:  event.Time,
-			EventType:  event.Type,
-		})
+	msg := mirrorMessage{
+		Source:     sourceAlias + mirrorKey(sourceURL, sourceURL.Path),
+		Target:     targetAlias + mirrorKey(targetURL, displayTarget),
+		Size:       length,
+		TotalCount: sURLs.TotalCount,
+		TotalSize:  sURLs.TotalSize,
+		EventTime:  event.Time,
+		EventType:  event.Type,
+	}
+	if !mj.opts.isSummary && !globalJSON {
+		mj.status.PrintMsg(msg)
 	}
 	sURLs.MD5 = mj.opts.md5
 	sURLs.checksum = mj.opts.checksum
 	sURLs.DisableMultipart = mj.opts.disableMultipart
 
-	var ret URLs
-
-	if !mj.opts.isRetriable {
-		now := time.Now()
-		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
-		if ret.Error == nil {
-			durationMs := time.Since(now).Milliseconds()
-			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(sURLs.SourceContent.Size)}).Observe(float64(durationMs))
+	transfer := func() URLs {
+		start := time.Now()
+		result := uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
+		if result.Error == nil {
+			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(length)}).Observe(float64(time.Since(start).Milliseconds()))
+			if !mj.opts.isSummary && globalJSON {
+				mj.status.PrintMsg(msg)
+			}
 		}
-
-		return ret
+		return result
 	}
-
+	if !mj.opts.isRetriable {
+		return transfer()
+	}
+	var ret URLs
 	newRetryManager(ctx, time.Second, 3).retry(func(rm *retryManager) *probe.Error {
 		if rm.retries > 0 {
 			printMsg(retryMessage{
@@ -710,14 +715,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 				Retries:   rm.retries,
 			})
 		}
-
-		now := time.Now()
-		ret = uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
-		if ret.Error == nil {
-			durationMs := time.Since(now).Milliseconds()
-			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(sURLs.SourceContent.Size)}).Observe(float64(durationMs))
-		}
-
+		ret = transfer()
 		return ret.Error
 	})
 
@@ -881,7 +879,7 @@ func (mj *mirrorJob) sourceObjectGone(ctx context.Context, alias string, url Cli
 }
 
 func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) {
-	_, targetRootPath, _ := mustExpandAlias(mj.targetURL)
+	targetAlias, targetRootPath, _ := mustExpandAlias(mj.targetURL)
 	targetRoot := newClientURL(targetRootPath)
 	if mj.watchReady != nil {
 		select {
@@ -895,7 +893,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		watchNorm = mj.watchNames.remap
 	}
 	queue := mj.parallel.queueTask
-	if targetRoot.Type == fileSystem && mj.opts.isRemove {
+	if targetRoot.Type == fileSystem {
 		// Two event keys can resolve to one local entry. Check each spelling
 		// after the preceding local write has published its directory entry.
 		queue = mj.parallel.queueTaskWithBarrier
@@ -917,8 +915,22 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		eventPath := event.Path
 		switch runtime.GOOS {
 		case "darwin":
-			// Strip the prefixes in the event path. Happens in darwin OS only
-			eventPath = eventPath[strings.Index(eventPath, sourceURLFull):]
+			if sourceAlias == "" {
+				resolved, err := filepath.EvalSymlinks(sourceURLFull)
+				if err != nil {
+					mj.statusCh <- URLs{Error: probe.NewError(err)}
+					continue
+				}
+				rel, err := filepath.Rel(resolved, eventPath)
+				if err != nil || !filepath.IsLocal(rel) {
+					// Some watchers return the configured spelling.
+					rel, err = filepath.Rel(sourceURLFull, eventPath)
+				}
+				if err != nil || !filepath.IsLocal(rel) || rel == "." {
+					continue
+				}
+				eventPath = filepath.Join(sourceURLFull, rel)
+			}
 		case "windows":
 			// Shared folder as source URL and if event path is an absolute path.
 			eventPath = getEventPathURLWin(mj.sourceURL, eventPath)
@@ -928,14 +940,13 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 
 		// build target path, it is the relative of the eventPath with the sourceUrl
 		// joined to the targetURL.
-		sourceSuffix := strings.TrimPrefix(eventPath, sourceURLFull)
-		// Skip the object, if it matches the Exclude options provided
-		bucketEvent := event.Type == notification.BucketCreatedAll || event.Type == notification.BucketRemovedAll
-		objectKey := mirrorKey(*sourceURL, sourceSuffix)
-		if !strings.HasSuffix(mirrorKey(*sourceURL, sourceURLFull), "/") {
-			objectKey = strings.TrimPrefix(objectKey, "/")
+		base := appendURLKey(mirrorKey(*sourceURL, sourceURLFull), "")
+		objectKey, ok := strings.CutPrefix(mirrorKey(*sourceURL, eventPath), base)
+		if !ok || objectKey == "" {
+			continue
 		}
-		if mj.opts.excludesBucket(sourceSuffix) {
+		bucketEvent := event.Type == notification.BucketCreatedAll || event.Type == notification.BucketRemovedAll
+		if mj.opts.excludesBucket(objectKey) {
 			continue
 		}
 		deleteEvent := event.Type == notification.ObjectRemovedDelete ||
@@ -963,6 +974,15 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 						isOlder(current.Time, mj.opts.olderThan) || isNewer(current.Time, mj.opts.newerThan)
 				}
 			}
+			if sourceAlias == "" && created && hasMetadataExclusions {
+				info, err := os.Stat(eventPath)
+				if err != nil {
+					statErr = probe.NewError(err)
+				} else {
+					excluded = excluded || isOlder(info.ModTime(), mj.opts.olderThan) || isNewer(info.ModTime(), mj.opts.newerThan)
+				}
+			}
+
 			// With --skip-errors, even a newly seen spelling must guard its aliases until HEAD succeeds.
 			if protect := statErr != nil || (present && excluded); protect != tracked {
 				mj.parallel.barrierSync.Lock()
@@ -982,8 +1002,8 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			continue
 		}
 
-		targetPath := urlJoinPath(mj.targetURL, sourceSuffix)
-		if targetRoot.Type == objectStorage && mj.watchNames != nil {
+		targetKey := objectKey
+		if targetRoot.Type == objectStorage && mj.sourceRoot.Type == fileSystem && mj.watchNames != nil {
 			remote := watchNorm.mappedKey(mj.sourceRoot.Path, objectKey, false)
 			if err := mj.watchNames.conflict(remote); err != nil {
 				mj.statusCh <- URLs{Error: probe.NewError(err), ErrorCond: differInLocalName}
@@ -992,12 +1012,10 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			if matchExcludeOptions(mj.opts.excludeOptions, remote, objectStorage) {
 				continue
 			}
-			targetPath = urlJoinPath(mj.targetURL, remote)
+			targetKey = remote
 		}
 
-		// newClient needs the unexpanded  path, newCLientURL needs the expanded path
-		targetAlias, expandedTargetPath, _ := mustExpandAlias(targetPath)
-		targetURL := newClientURL(expandedTargetPath)
+		targetURL := newClientURL(appendURLKey(mirrorKey(*targetRoot, targetRoot.String()), targetKey))
 		// Permissions and directory contents can change between watch events.
 		var scan *mirrorScan
 		hidden, lookupErr := scan.hides(*newClientURL(sourceURLFull), objectKey)
@@ -1016,7 +1034,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			continue
 		}
 		guard := func() *probe.Error {
-			if targetRoot.Type != fileSystem || !mj.opts.isRemove {
+			if targetRoot.Type != fileSystem {
 				return nil
 			}
 			key := mirrorRelative(*targetRoot, *targetURL)
@@ -1039,7 +1057,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			}
 			return probe.NewError(checkMirrorEventName(targetRoot.Path, key, mj.opts.localBucketNames, watchNorm))
 		}
-		tgtSSE := getSSE(targetPath, mj.opts.encKeyDB[targetAlias])
+		tgtSSE := getSSE(targetAlias+targetURL.Path, mj.opts.encKeyDB[targetAlias])
 
 		if created {
 			sourceModTime, _ := time.Parse(time.RFC3339Nano, event.Time)
@@ -1075,7 +1093,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 					mirrorURL.ErrorCond = differInLocalName
 					return mirrorURL.WithError(err)
 				}
-				return mj.doMirrorWatch(ctx, targetPath, tgtSSE, mirrorURL, event)
+				return mj.doMirrorWatch(ctx, tgtSSE, mirrorURL, event)
 			}, mirrorURL.SourceContent.Size)
 		} else if deleteEvent {
 			if targetAlias != "" && strings.Contains(event.UserAgent, uaMirrorAppName+":"+targetAlias) {
@@ -1126,6 +1144,28 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				if err := guard(); err != nil {
 					mirrorURL.ErrorCond = differInLocalName
 					return mirrorURL.WithError(err)
+				}
+				if mj.sourceRoot.Type != objectStorage || mj.sourceRoot.Path != "/" {
+					return mirrorURL
+				}
+				bucket := strings.TrimSuffix(objectKey, "/")
+				if bucket == "" || bucket == "." || bucket == ".." || strings.Contains(bucket, "/") {
+					return mirrorURL.WithError(probe.NewError(BucketInvalid{bucket}))
+				}
+				if gone, err := mj.removalSourceGone(ctx, bucket, event.Path); !gone {
+					return mirrorURL.WithError(err)
+				}
+				if targetURL.Type == fileSystem {
+					target := mirrorURL.TargetContent
+					parent, err := openMirrorRemoval(mj.opts.localRoot, targetRoot.Path, bucket+"/", target, true)
+					if err != nil || parent == nil {
+						return mirrorURL.WithError(probe.NewError(err))
+					}
+					defer parent.Close()
+					if !mj.opts.isFake {
+						_, err = removeMirrorLocal(mj.opts.localRoot, parent, target)
+					}
+					return mirrorURL.WithError(probe.NewError(err))
 				}
 				return mj.doDeleteBucket(ctx, mirrorURL)
 			}, 0)
@@ -1326,7 +1366,7 @@ func (mj *mirrorJob) startMirror(ctx context.Context) bool {
 	if mj.sourceRoot.Type == fileSystem || mj.targetRoot.Type == fileSystem {
 		opts.scan = &mirrorScan{}
 	}
-	deferDeletes := opts.isRemove
+	deferDeletes := opts.isRemove || mj.watchReady != nil
 	for {
 		if deferDeletes && mj.targetRoot.Type == fileSystem {
 			opts.names = &mirrorNames{
@@ -1334,11 +1374,12 @@ func (mj *mirrorJob) startMirror(ctx context.Context) bool {
 				blocked: make(map[string]error), fileDirs: set.NewStringSet(), keepTargets: set.NewStringSet(),
 				discoverNorm: opts.normNames == nil, aligned: opts.normNames,
 			}
-			if mj.watchReady != nil {
-				opts.names.watchExcluded = &mirrorExcludedNames{}
-			}
 		} else if deferDeletes && mj.sourceRoot.Type == fileSystem {
 			opts.sourceNames = &mirrorNames{root: filepath.Clean(mj.sourceRoot.Path), discoverNorm: opts.normNames == nil, aligned: opts.normNames, blocked: make(map[string]error)}
+		}
+
+		if mj.watchReady != nil && (len(opts.excludeOptions) != 0 || len(opts.excludeStorageClasses) != 0 || opts.olderThan != "" || opts.newerThan != "") {
+			opts.watchExcluded = &mirrorExcludedNames{remote: mj.targetRoot.Type == objectStorage}
 		}
 
 		relist, complete := mj.runMirrorPass(ctx, opts, deferDeletes)
@@ -1352,7 +1393,9 @@ func (mj *mirrorJob) startMirror(ctx context.Context) bool {
 					names = opts.sourceNames
 				}
 				if names != nil {
-					mj.watchNames = &mirrorNames{blocked: names.blocked, watchExcluded: names.watchExcluded, remap: opts.normNames}
+					mj.watchNames = &mirrorNames{blocked: names.blocked, watchExcluded: opts.watchExcluded, remap: opts.normNames}
+				} else if opts.watchExcluded != nil {
+					mj.watchNames = &mirrorNames{watchExcluded: opts.watchExcluded}
 				}
 				close(mj.watchReady)
 				mj.parallel.barrierSync.Unlock()
@@ -1435,7 +1478,7 @@ func (mj *mirrorJob) runMirrorPass(ctx context.Context, opts mirrorOptions, defe
 		if opts.sourceNames != nil && len(opts.sourceNames.remap) != 0 {
 			return true, false
 		}
-		if opts.names != nil && opts.isOverwrite && len(opts.names.fileDirs) > 0 {
+		if opts.isRemove && opts.names != nil && opts.isOverwrite && len(opts.names.fileDirs) > 0 {
 			opts.names.protectReplacements(mj.sourceRoot, opts.scan)
 			if !opts.isFake {
 				planErr = deletes.replay(ctx, func(u URLs) {
@@ -1546,7 +1589,7 @@ func newMirrorJob(srcURL, dstURL string, opts mirrorOptions) *mirrorJob {
 		watcher:   NewWatcher(UTCNow()),
 	}
 
-	if opts.isRemove && (opts.isWatch || opts.activeActive) {
+	if opts.isWatch || opts.activeActive {
 		mj.watchReady = make(chan struct{})
 	}
 	mj.parallel = newParallelManager(mj.statusCh, opts.maxWorkers)
@@ -1707,7 +1750,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 	// If we are not using active/active and we are not removing
 	// files from the remote, then we can exit the listing once
 	// local files have been checked for diff.
-	if !mopts.activeActive && !mopts.isRemove {
+	if !mopts.activeActive && !mopts.isRemove && !mopts.isWatch {
 		mopts.sourceListingOnly = true
 	}
 

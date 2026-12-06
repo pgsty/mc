@@ -52,6 +52,7 @@ type url2StatOptions struct {
 	timeRef                 time.Time
 	isZip                   bool
 	headOnly                bool
+	incomplete              bool
 	ignoreBucketExistsCheck bool
 }
 
@@ -165,18 +166,10 @@ func (u ClientURL) String() string {
 		if h := u.Host; h != "" {
 			buf.WriteString(h)
 		}
-		switch runtime.GOOS {
-		case "windows":
-			if u.Path != "" && u.Path[0] != '\\' && u.Host != "" && u.Path[0] != '/' {
-				buf.WriteByte('/')
-			}
-			buf.WriteString(strings.ReplaceAll(u.Path, "\\", "/"))
-		default:
-			if u.Path != "" && u.Path[0] != '/' && u.Host != "" {
-				buf.WriteByte('/')
-			}
-			buf.WriteString(u.Path)
+		if u.Path != "" && u.Path[0] != '/' && u.Host != "" {
+			buf.WriteByte('/')
 		}
+		buf.WriteString(u.Path)
 	}
 	return buf.String()
 }
@@ -186,6 +179,15 @@ func urlJoinPath(url1, url2 string) string {
 	u1 := newClientURL(url1)
 	u2 := newClientURL(url2)
 	return joinURLs(u1, u2).String()
+}
+
+// appendURLKey appends an already relative key. Its slashes and any URL
+// syntax belong to the object name.
+func appendURLKey(base, key string) string {
+	if !strings.HasSuffix(base, "/") {
+		base += "/"
+	}
+	return base + key
 }
 
 // url2Stat returns stat info for URL - supports bucket, object and a prefixe with or without a trailing slash
@@ -199,6 +201,7 @@ func url2Stat(ctx context.Context, opts url2StatOptions) (client Client, content
 
 	content, err = client.Stat(ctx, StatOptions{
 		preserve:           opts.fileAttr,
+		incomplete:         opts.incomplete,
 		sse:                sse,
 		timeRef:            opts.timeRef,
 		versionID:          opts.versionID,
@@ -259,26 +262,29 @@ func classifyS3Removal(raw, aliasURL string, u ClientURL) (siteRoot, invalid boo
 	bucket, object := url2BucketAndObject(&u)
 	if scheme, _ := getScheme(raw); scheme == "http" || scheme == "https" {
 		if (bucket == "" || bucket == ".") && object == "" {
-			explicit := u.Path == "" || u.Path == "/" || u.Path == "/."
+			explicit := u.Path == "" || u.Path == "/"
 			return explicit, !explicit
 		}
-		return false, bucket == "" || bucket == "." || bucket == ".." || strings.Contains(bucket, ":") || path.Clean(u.Path) == "/"
+		return false, bucket == "" || bucket == "." || bucket == ".." || (strings.HasSuffix(bucket, ":") && strings.HasPrefix(object, "/")) || path.Clean(u.Path) == "/"
 	}
 	_, suffix := url2Alias(raw)
 	suffix = filepath.ToSlash(suffix)
 	if aliasURL != "" {
 		if baseBucket, _ := url2BucketAndObject(newClientURL(aliasURL)); baseBucket != "" {
-			subScheme, _ := getScheme(suffix)
-			invalidSuffix := strings.HasPrefix(suffix, "/") || subScheme != ""
+			part, rest, _ := strings.Cut(suffix, "/")
+			invalidSuffix := strings.HasPrefix(suffix, "/") || strings.HasSuffix(part, ":") && strings.HasPrefix(rest, "/")
 			return false, invalidSuffix || bucket != baseBucket || path.Clean(u.Path) == "/"
 		}
 	}
-	rawBucket, _, _ := strings.Cut(suffix, "/")
+	rawBucket, rest, _ := strings.Cut(suffix, "/")
+	if strings.HasSuffix(rawBucket, ":") && strings.HasPrefix(rest, "/") {
+		return false, true
+	}
 	if (bucket == "" || bucket == ".") && object == "" {
-		explicit := suffix == "" || suffix == "."
+		explicit := suffix == ""
 		return explicit, !explicit
 	}
-	if bucket == "" || bucket == "." || bucket == ".." || strings.Contains(bucket, ":") {
+	if bucket == "" || bucket == "." || bucket == ".." || (strings.HasSuffix(bucket, ":") && strings.HasPrefix(object, "/")) {
 		return false, true
 	}
 	return false, bucket != rawBucket || path.Clean(u.Path) == "/"

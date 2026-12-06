@@ -368,33 +368,33 @@ func mainAliasSet(cli *cli.Context, deprecated bool) error {
 // TLS root CAs of s3Config. Once configured, any client
 // initialized with this config trusts the given peer certificate.
 func configurePeerCertificate(s3Config *Config, peerCert *x509.Certificate) {
-	tr, ok := s3Config.Transport.(*http.Transport)
-	if !ok {
+	tr, custom := s3Config.Transport.(*http.Transport)
+	if !custom && s3Config.Transport != nil {
 		return
 	}
-	switch {
-	case tr == nil:
-		if globalRootCAs != nil {
-			globalRootCAs.AddCert(peerCert)
+	settings := snapshotTransport(s3Config, s3Config.isTLS()).clone()
+	if tr != nil {
+		tr = tr.Clone()
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
-		tr = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           newCustomDialContext(&Config{}),
-			DialTLSContext:        newCustomDialTLSContext(&tls.Config{RootCAs: globalRootCAs}),
-			MaxIdleConnsPerHost:   256,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 10 * time.Second,
-			DisableCompression:    true,
+		if roots := tr.TLSClientConfig.RootCAs; roots != nil {
+			settings.rootCAs = roots.Clone()
 		}
-	case tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs == nil:
-		if globalRootCAs != nil {
-			globalRootCAs.AddCert(peerCert)
-		}
-		tr.DialTLSContext = newCustomDialTLSContext(&tls.Config{RootCAs: globalRootCAs})
-	default:
-		tr.TLSClientConfig.RootCAs.AddCert(peerCert)
-		tr.DialTLSContext = newCustomDialTLSContext(tr.TLSClientConfig)
 	}
-	s3Config.Transport = tr
+	if settings.rootCAs == nil {
+		settings.rootCAs, _ = x509.SystemCertPool()
+		if settings.rootCAs == nil {
+			settings.rootCAs = x509.NewCertPool()
+		}
+	}
+	settings.rootCAs.AddCert(peerCert)
+	if tr != nil {
+		tr.TLSClientConfig.RootCAs = settings.rootCAs
+		tr.DialTLSContext = dialTLSOver(tr.DialContext, tr.TLSClientConfig)
+		s3Config.Transport = endpointTLSTransport(tr, tr.TLSClientConfig)
+		return
+	}
+	s3Config.Transport = nil
+	s3Config.Transport = s3Config.wrapTransport(s3Config.buildBaseTransport(settings), settings)
 }

@@ -131,30 +131,36 @@ func newCustomDialContextWithResolvers(c *Config, resolvers map[string]netip.Add
 
 // newCustomDialTLSContext setups a custom TLS dialer for any external communication and proxies.
 func newCustomDialTLSContext(tlsConf *tls.Config) dialContext {
-	return newCustomDialTLSContextWithResolvers(tlsConf, maps.Clone(globalResolvers))
+	return dialTLSOver(newCustomDialContext(&Config{
+		ConnReadDeadline: globalConnReadDeadline, ConnWriteDeadline: globalConnWriteDeadline,
+	}), tlsConf)
 }
 
-func newCustomDialTLSContextWithResolvers(tlsConf *tls.Config, resolvers map[string]netip.Addr) dialContext {
+func dialTLSOver(dial dialContext, config *tls.Config) dialContext {
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		dialer := &tls.Dialer{
-			NetDialer: &net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 15 * time.Second,
-			},
-			Config: tlsConf,
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
 		}
-
-		if ip, ok := resolvers[addr]; ok {
-			dialer.Config = dialer.Config.Clone()
-			if host, port, err := net.SplitHostPort(addr); err == nil {
-				dialer.Config.ServerName = host // Set SNI
-				addr = net.JoinHostPort(ip.String(), port)
-			} else {
-				dialer.Config.ServerName = addr // Set SNI
-				addr = ip.String()
-			}
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
 		}
-		return dialer.DialContext(ctx, network, addr)
+		cfg := config.Clone()
+		if cfg.ServerName == "" {
+			cfg.ServerName = host
+		}
+		tconn := tls.Client(conn, cfg)
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := tconn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return tconn, nil
 	}
 }
 
@@ -1382,8 +1388,17 @@ func (c *S3Client) remove(ctx context.Context, opts s3RemoveOptions, contents <-
 					continue
 				}
 				if opts.incomplete {
-					if err := c.api.RemoveIncompleteUpload(ctx, bucket, key); err != nil {
-						results <- s3RemoveResult(bucket, minio.RemoveObjectResult{ObjectName: key, Err: err})
+					var err error
+					if content.uploadID != "" {
+						err = (minio.Core{Client: c.api}).AbortMultipartUpload(ctx, bucket, key, content.uploadID)
+					} else {
+						err = c.api.RemoveIncompleteUpload(ctx, bucket, key)
+					}
+					result := s3RemoveResult(bucket, minio.RemoveObjectResult{ObjectName: key, Err: err})
+					result.singleDelete = content.uploadID != ""
+					results <- result
+					if opts.stopOnRequestError && err != nil && !result.isObjectRejection() {
+						return
 					}
 					continue
 				}
@@ -1599,7 +1614,14 @@ func (c *S3Client) statIncompleteUpload(ctx context.Context, bucket, object stri
 	// Prefix to pass to minio-go listing in order to fetch a given object/directory
 	prefix := strings.TrimRight(object, string(c.targetURL.Separator))
 
-	for objectMultipartInfo := range c.api.ListIncompleteUploads(ctx, bucket, prefix, nonRecursive) {
+	listCtx, cancel := context.WithCancel(ctx)
+	uploads := c.api.ListIncompleteUploads(listCtx, bucket, prefix, nonRecursive)
+	defer func() {
+		cancel()
+		for range uploads {
+		}
+	}()
+	for objectMultipartInfo := range uploads {
 		if objectMultipartInfo.Err != nil {
 			return nil, probe.NewError(objectMultipartInfo.Err)
 		}
@@ -2063,7 +2085,7 @@ func (c *S3Client) listIncompleteInRoutine(ctx context.Context, contentCh chan *
 					}
 					return
 				}
-				content := &ClientContent{}
+				content := &ClientContent{uploadID: object.UploadID}
 				url := c.targetURL.Clone()
 				// Join bucket with - incoming object key.
 				url.Path = c.buildAbsPath(bucket.Name, object.Key)
@@ -2103,7 +2125,7 @@ func (c *S3Client) listIncompleteInRoutine(ctx context.Context, contentCh chan *
 				}
 				return
 			}
-			content := &ClientContent{}
+			content := &ClientContent{uploadID: object.UploadID}
 			url := c.targetURL.Clone()
 			// Join bucket with - incoming object key.
 			url.Path = c.buildAbsPath(b, object.Key)
@@ -2167,7 +2189,7 @@ func (c *S3Client) listIncompleteRecursiveInRoutine(ctx context.Context, content
 				}
 				url := c.targetURL.Clone()
 				url.Path = c.buildAbsPath(bucket.Name, object.Key)
-				content := &ClientContent{}
+				content := &ClientContent{uploadID: object.UploadID}
 				content.URL = url
 				content.Size = object.Size
 				content.Time = object.Initiated
@@ -2208,7 +2230,7 @@ func (c *S3Client) listIncompleteRecursiveInRoutine(ctx context.Context, content
 			url := c.targetURL.Clone()
 			// Join bucket and incoming object key.
 			url.Path = c.buildAbsPath(b, object.Key)
-			content := &ClientContent{}
+			content := &ClientContent{uploadID: object.UploadID}
 			content.URL = url
 			content.Size = object.Size
 			content.Time = object.Initiated

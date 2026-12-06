@@ -471,12 +471,13 @@ func (n *mirrorNames) keepsExcludedTarget(key string) bool {
 // Keep the spelling of each excluded source key while watching. Counts let
 // one child disappear without unprotecting a directory shared by its siblings.
 type mirrorExcludedNames struct {
+	remote   bool // S3 destinations need only exact key lookups.
 	keys     set.StringSet
 	prefixes map[string]map[string]int
 }
 
 func (e *mirrorExcludedNames) update(key string, present bool) {
-	if e == nil || e.keys.Contains(key) == present || !validMirrorLocalKey(strings.TrimSuffix(key, "/")) {
+	if e == nil || e.keys.Contains(key) == present {
 		return
 	}
 	if e.keys == nil {
@@ -487,6 +488,9 @@ func (e *mirrorExcludedNames) update(key string, present bool) {
 		e.keys.Add(key)
 	} else {
 		delete(e.keys, key)
+	}
+	if e.remote || !validMirrorLocalKey(strings.TrimSuffix(key, "/")) {
+		return
 	}
 	for prefix := strings.TrimSuffix(key, "/"); prefix != ""; prefix = mirrorParent(prefix) {
 		fold := mirrorFoldName(prefix)
@@ -671,7 +675,7 @@ func mirrorKey(root ClientURL, key string) string {
 }
 
 func mirrorRelative(root, child ClientURL) string {
-	base := strings.TrimRight(mirrorKey(root, root.Path), "/") + "/"
+	base := appendURLKey(mirrorKey(root, root.Path), "")
 	return strings.TrimPrefix(mirrorKey(child, child.Path), base)
 }
 

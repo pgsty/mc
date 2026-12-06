@@ -169,8 +169,8 @@ github.com/olekukonko/tablewriter v0.0.5 h1:P2Ga83D34wi1o9J6Wh1mRuqd4mF/x/lgBS7N
 github.com/olekukonko/tablewriter v0.0.5/go.mod h1:hPp6KlRPjbx+hW8ykQs1w3UBbZlj6HuIJcUGPhkA7kY=
 github.com/pandatix/go-abnf v0.5.5 h1:EXex5KkRQx4Dm6GnpAcQnIMBs9KiK0uf8p/wq+4t9PM=
 github.com/pandatix/go-abnf v0.5.5/go.mod h1:AE0KD3/VNoCjGzc1gqetRKshbI4SYErXQ/8kPenR5mc=
-github.com/pgsty/silo-pkg/v3 v3.17.2 h1:ajshGOMWq3jjYGwz+s2uEUGBltNn2oixeaY5H/8aS9Y=
-github.com/pgsty/silo-pkg/v3 v3.17.2/go.mod h1:/fVuZY92789ntVTrnkeMl+OGTI+1JDcXn22YqHAOrKo=
+github.com/pgsty/silo-pkg/v3 v3.17.3 h1:+xyx69XJ0KRzJ/UN2hBb1ycHCGO5+MQ/mxxV2+7Lf1w=
+github.com/pgsty/silo-pkg/v3 v3.17.3/go.mod h1:/fVuZY92789ntVTrnkeMl+OGTI+1JDcXn22YqHAOrKo=
 github.com/philhofer/fwd v1.2.1 h1:UtpS73q8bFgy/yH3gCq8LSNvj5gv/FowNOiWZa7uKwQ=
 github.com/philhofer/fwd v1.2.1/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=
 github.com/pkg/diff v0.0.0-20210226163009-20ebb0f2a09e/go.mod h1:pJLUxLENpZxwdsKMEsNbx1VGcRFpLqf3715MtcvvzbA=

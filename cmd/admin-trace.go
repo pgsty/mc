@@ -1069,7 +1069,7 @@ func redactServiceTrace(t madmin.TraceInfo) madmin.TraceInfo {
 		httpCopy := *t.HTTP
 		httpCopy.ReqInfo.Headers = redactHeaderMap(httpCopy.ReqInfo.Headers)
 		httpCopy.ReqInfo.RawQuery = redactTraceQuery(httpCopy.ReqInfo.RawQuery, eventSecrets)
-		httpCopy.ReqInfo.Body = []byte(scrubText(string(httpCopy.ReqInfo.Body), eventSecrets...))
+		httpCopy.ReqInfo.Body = []byte(redactTraceQuery(string(httpCopy.ReqInfo.Body), eventSecrets))
 		httpCopy.RespInfo.Headers = redactHeaderMap(httpCopy.RespInfo.Headers)
 		httpCopy.RespInfo.Body = []byte(scrubText(string(httpCopy.RespInfo.Body), eventSecrets...))
 		t.HTTP = &httpCopy

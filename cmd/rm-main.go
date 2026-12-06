@@ -327,6 +327,7 @@ func removeSingle(url, versionID string, opts removeOpts) error {
 			urlStr:                  url,
 			versionID:               versionID,
 			fileAttr:                false,
+			incomplete:              opts.isIncomplete,
 			timeRef:                 time.Time{},
 			isZip:                   false,
 			ignoreBucketExistsCheck: false,
@@ -467,8 +468,8 @@ func listAndRemove(url string, opts removeOpts) error {
 	var resultCh <-chan RemoveResult
 	if s3, ok := clnt.(interface {
 		remove(context.Context, s3RemoveOptions, <-chan *ClientContent) <-chan RemoveResult
-	}); ok && !opts.isIncomplete {
-		resultCh = s3.remove(ctx, s3RemoveOptions{bypass: opts.isBypass, stopOnRequestError: true}, contentCh)
+	}); ok {
+		resultCh = s3.remove(ctx, s3RemoveOptions{incomplete: opts.isIncomplete, bypass: opts.isBypass, stopOnRequestError: true}, contentCh)
 	} else {
 		resultCh = clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, false, contentCh)
 	}

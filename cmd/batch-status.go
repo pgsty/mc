@@ -335,7 +335,7 @@ func liveBatchStatusMessage(ctx context.Context, client *madmin.AdminClient, met
 	if terminal && savedStatusSupersedesTerminal(saved.metric, live) {
 		return batchJobStatusMessage{}, false
 	}
-	if metric.detailsPresent {
+	if !terminal && metric.detailsPresent {
 		return newBatchStatusMessage(live, &metric.batchStatusDetails), true
 	}
 	if !terminal {
@@ -350,6 +350,10 @@ func liveBatchStatusMessage(ctx context.Context, client *madmin.AdminClient, met
 		*saved = batchStatusDetailsResult{metric: persisted, details: details}
 		return batchJobStatusMessage{}, false
 	}
+	if metric.detailsPresent {
+		return newBatchStatusMessage(live, &metric.batchStatusDetails), true
+	}
+
 	msg, valid := batchStatusSnapshotMessage(live, persisted, details)
 	if err != nil || !valid {
 		msg = newBatchStatusMessage(live, nil)
@@ -429,16 +433,28 @@ func watchBatchJobStatus(ctx context.Context, client *madmin.AdminClient, jobID 
 
 	timer := time.NewTimer(idleTimeout)
 	defer timer.Stop()
+	definitionCheck := time.NewTicker(idleTimeout)
+	defer definitionCheck.Stop()
 	pending := false
 	var liveMetric madmin.JobMetric
 	var liveDetails bool
 	var saved batchStatusDetailsResult
 	var cause error
+	var missingDefinition bool
 observe:
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-definitionCheck.C:
+			if liveMetric.JobID != "" {
+				err := describeBatchStatus(streamCtx, client, jobID)
+				if err != nil {
+					missingDefinition = madmin.ToErrorResponse(err).Code == "XMinioAdminNoSuchJob"
+					cause = fmt.Errorf("checking active job definition: %w", err)
+					break observe
+				}
+			}
 		case <-timer.C:
 			cause = fmt.Errorf("no live metrics for job %q for %s", jobID, idleTimeout)
 			break observe
@@ -532,7 +548,7 @@ observe:
 	}
 	// The saved status read now must not be older than anything already
 	// observed, from the live stream or from an earlier poll.
-	return batchStatusFallback(ctx, client, jobID, newestBatchMetric(liveMetric, saved.metric), false, cause, emit)
+	return batchStatusFallback(ctx, client, jobID, newestBatchMetric(liveMetric, saved.metric), missingDefinition, cause, emit)
 }
 
 func batchStatusFallback(ctx context.Context, client *madmin.AdminClient, jobID string, observed madmin.JobMetric, missingDefinition bool, cause error, emit func(batchJobStatusMessage)) error {
@@ -551,6 +567,9 @@ func batchStatusFallback(ctx context.Context, client *madmin.AdminClient, jobID 
 		}
 		if job.Complete && job.Failed {
 			return fmt.Errorf("job %q status unavailable: %w; persisted status reports both complete and failed", jobID, cause)
+		}
+		if missingDefinition && !job.Complete && !job.Failed {
+			return fmt.Errorf("job %q has no active definition or terminal report (canceled or expired): %w", jobID, cause)
 		}
 		emit(newBatchStatusMessage(job, details))
 		if job.Complete || job.Failed {

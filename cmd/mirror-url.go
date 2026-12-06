@@ -153,7 +153,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 
 	// Use the same canonical roots as the listing when trimming relative keys.
 	sourceRoot, targetRoot := sourceClnt.GetURL(), targetClnt.GetURL()
-	sourceURL, targetURL = sourceRoot.String(), targetRoot.String()
+	targetURL = targetRoot.String()
 	if opts.scan == nil && (sourceRoot.Type == fileSystem || targetRoot.Type == fileSystem) {
 		opts.scan = &mirrorScan{}
 	}
@@ -166,8 +166,13 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 			continue
 		}
 
-		srcSuffix := strings.TrimPrefix(diffMsg.FirstURL, sourceURL)
-		tgtSuffix := strings.TrimPrefix(diffMsg.SecondURL, targetURL)
+		var srcSuffix, tgtSuffix string
+		if diffMsg.firstContent != nil {
+			srcSuffix = mirrorRelative(sourceRoot, diffMsg.firstContent.URL)
+		}
+		if diffMsg.secondContent != nil {
+			tgtSuffix = mirrorRelative(targetRoot, diffMsg.secondContent.URL)
+		}
 		source := diffMsg.firstContent
 		excluded := opts.excludesBucket(srcSuffix) || opts.excludesBucket(tgtSuffix)
 		if source != nil {
@@ -207,6 +212,9 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				excluded = excluded || matchExcludeOptions(opts.excludeOptions, local, fileSystem)
 			}
 		}
+		if excluded && source != nil {
+			opts.watchExcluded.update(mirrorKey(sourceRoot, srcSuffix), true)
+		}
 		if opts.names != nil {
 			// Even an excluded target occupies its local path. An included
 			// source must not overwrite it through another spelling.
@@ -217,7 +225,6 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				side := sourceName
 				if excluded {
 					side = excludedSourceName
-					opts.names.watchExcluded.update(mirrorKey(sourceRoot, srcSuffix), true)
 				}
 				opts.names.observe(mirrorKey(sourceRoot, srcSuffix), side, source.Type.IsDir())
 			}
@@ -284,9 +291,8 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				continue
 			}
 
-			sourceSuffix := strings.TrimPrefix(diffMsg.FirstURL, sourceURL)
 			// Either available only in source or size differs and force is set
-			targetPath := urlJoinPath(targetURL, sourceSuffix)
+			targetPath := appendURLKey(mirrorKey(targetRoot, targetURL), srcSuffix)
 			sourceContent := diffMsg.firstContent
 			targetContent := &ClientContent{URL: *newClientURL(targetPath)}
 			if targetRoot.Type == fileSystem {
@@ -302,14 +308,13 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				TargetContent: targetContent,
 			}
 		case differInFirst:
-			sourceSuffix := strings.TrimPrefix(diffMsg.FirstURL, sourceURL)
-			targetPath := urlJoinPath(targetURL, sourceSuffix)
+			targetPath := appendURLKey(mirrorKey(targetRoot, targetURL), srcSuffix)
 			sourceContent := diffMsg.firstContent
 			targetContent := &ClientContent{URL: *newClientURL(targetPath)}
 			// A streaming copy-only listing can miss an existing local alias.
 			// Apply its overwrite policy here and carry the observed identity
 			// through any wait for a worker and through the transfer.
-			if targetRoot.Type == fileSystem && !opts.isRemove && !strings.HasSuffix(sourceSuffix, "/") {
+			if targetRoot.Type == fileSystem && !opts.isRemove && !strings.HasSuffix(srcSuffix, "/") {
 				info, e := os.Lstat(targetContent.URL.Path)
 				if e == nil && info.Mode().IsRegular() {
 					if !opts.isOverwrite && !opts.activeActive {
@@ -348,6 +353,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 }
 
 type mirrorOptions struct {
+	watchExcluded                                         *mirrorExcludedNames
 	localRoot                                             *os.Root
 	includeEmptyDirs                                      bool
 	scan                                                  *mirrorScan

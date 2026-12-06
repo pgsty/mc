@@ -659,3 +659,136 @@ func TestMirrorConfiguredTargetRootSymlink(t *testing.T) {
 		t.Fatalf("retargeted destination modified: %v %v", entries, err)
 	}
 }
+
+func TestMirrorLocklessStageLifecycle(t *testing.T) {
+	const child = "MCLI_TEST_LOCKLESS_STAGE_CHILD"
+	if dst := os.Getenv(child); dst != "" {
+		const id = "11111111-2222-4333-8444-555555555555"
+		name := mirrorStagePrefix + id
+		stageDir := filepath.Join(dst, name)
+		if err := os.Mkdir(stageDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		marker := fmt.Sprintf("%s%s\n%s\n%d\nfile.txt", mirrorLocklessMagic, name, mirrorStageHostToken(), os.Getpid())
+		if err := os.WriteFile(filepath.Join(stageDir, "restore-target"), []byte(marker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stageDir, "new"), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if os.Getenv(child+"_WITH_ORIGINAL") == "1" {
+			if err := os.WriteFile(filepath.Join(stageDir, "original"), []byte("backup"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		os.Exit(0)
+	}
+
+	// 1. Live same-host PID keeps the lockless stage active and hidden.
+	liveRoot := t.TempDir()
+	const liveID = "22222222-3333-4444-8555-666666666666"
+	liveName := mirrorStagePrefix + liveID
+	liveDir := filepath.Join(liveRoot, liveName)
+	if err := os.Mkdir(liveDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	liveMarker := fmt.Sprintf("%s%s\n%s\n%d\nlive.txt", mirrorLocklessMagic, liveName, mirrorStageHostToken(), os.Getpid())
+	if err := os.WriteFile(filepath.Join(liveDir, "restore-target"), []byte(liveMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := inspectMirrorStage(nil, liveDir, true); err != nil || state != activeMirrorStage {
+		t.Fatalf("live lockless stage: state=%v err=%v", state, err)
+	}
+
+	// 2. Dead same-host PID without "original" is reclaimed cleanly; with "original" fails closed.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, withOriginal := range []bool{false, true} {
+		src, dst := t.TempDir(), t.TempDir()
+		if err := os.WriteFile(filepath.Join(src, "file.txt"), []byte("fresh"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestMirrorLocklessStageLifecycle$")
+		cmd.Env = append(os.Environ(), child+"="+dst)
+		if withOriginal {
+			cmd.Env = append(cmd.Env, child+"_WITH_ORIGINAL=1")
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child setup failed: %v: %s", err, out)
+		}
+		stagePath := filepath.Join(dst, mirrorStagePrefix+"11111111-2222-4333-8444-555555555555")
+		// Dry-run must not delete the stage.
+		_ = runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", "--dry-run", src, dst)
+		if _, err := os.Stat(stagePath); err != nil {
+			t.Fatalf("dry-run removed lockless stage: %v", err)
+		}
+		r := runCLI(t, "http://localhost", nil, "--json", "mirror", "--remove", src, dst)
+		if withOriginal {
+			got, err := os.ReadFile(filepath.Join(stagePath, "original"))
+			if r.exitCode != 1 || err != nil || string(got) != "backup" {
+				t.Fatalf("lockless stage with original: exit=%d got=%q err=%v out=%s", r.exitCode, got, err, r.stdout)
+			}
+		} else {
+			got, err := os.ReadFile(filepath.Join(dst, "file.txt"))
+			if r.exitCode != 0 || err != nil || string(got) != "fresh" {
+				t.Fatalf("lockless stage reclaim failed: exit=%d got=%q err=%v out=%s", r.exitCode, got, err, r.stdout)
+			}
+			if _, err := os.Stat(stagePath); !os.IsNotExist(err) {
+				t.Fatalf("reclaimed lockless stage still exists: %v", err)
+			}
+		}
+	}
+}
+
+func TestMirrorExFATPublicationAndOverwrite(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS hdiutil exFAT volume test")
+	}
+	if _, err := exec.LookPath("hdiutil"); err != nil {
+		t.Skip("hdiutil unavailable")
+	}
+	work := t.TempDir()
+	dmg := filepath.Join(work, "exfat.dmg")
+	mnt := filepath.Join(work, "mnt")
+	if err := os.Mkdir(mnt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), "hdiutil", "create", "-size", "16m", "-fs", "ExFAT", "-volname", "MCLIEXFAT", dmg).CombinedOutput(); err != nil {
+		t.Skipf("hdiutil create exFAT unavailable: %v (%s)", err, out)
+	}
+	if out, err := exec.CommandContext(t.Context(), "hdiutil", "attach", "-nobrowse", "-mountpoint", mnt, dmg).CombinedOutput(); err != nil {
+		t.Skipf("hdiutil attach exFAT unavailable: %v (%s)", err, out)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("hdiutil", "detach", "-force", mnt).Run()
+	})
+
+	src := t.TempDir()
+	dst := filepath.Join(mnt, "backup")
+	if err := os.WriteFile(filepath.Join(src, "sample.txt"), []byte("version-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := runCLI(t, "http://localhost", nil, "--json", "mirror", src, dst)
+	if got, err := os.ReadFile(filepath.Join(dst, "sample.txt")); r.exitCode != 0 || err != nil || string(got) != "version-1" {
+		t.Fatalf("exFAT create failed: exit=%d got=%q err=%v out=%s stderr=%s", r.exitCode, got, err, r.stdout, r.stderr)
+	}
+	if err := os.WriteFile(filepath.Join(src, "sample.txt"), []byte("version-2-longer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = runCLI(t, "http://localhost", nil, "--json", "mirror", "--overwrite", src, dst)
+	if got, err := os.ReadFile(filepath.Join(dst, "sample.txt")); r.exitCode != 0 || err != nil || string(got) != "version-2-longer" {
+		t.Fatalf("exFAT overwrite failed: exit=%d got=%q err=%v out=%s stderr=%s", r.exitCode, got, err, r.stdout, r.stderr)
+	}
+	entries, err := os.ReadDir(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "._") || e.Name() == "sample.txt" {
+			continue
+		}
+		t.Fatalf("unexpected staging residue on exFAT: %s", e.Name())
+	}
+}

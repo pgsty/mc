@@ -146,3 +146,20 @@ func newTestAdminClient(t *testing.T, endpoint string) *madmin.AdminClient {
 	}
 	return client
 }
+
+func TestCommandLocalConfigDirectory(t *testing.T) {
+	bad := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(bad, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dirFlag := range []string{"-C", "--config-dir"} {
+		good := t.TempDir()
+		r := runCLI(t, "", []string{"MC_CONFIG_DIR=" + bad}, "alias", "list", dirFlag, good)
+		if r.exitCode != 0 {
+			t.Fatalf("%s: exit=%d %s %s", dirFlag, r.exitCode, r.stdout, r.stderr)
+		}
+		if _, err := os.Stat(filepath.Join(good, globalMCConfigFile)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

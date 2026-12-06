@@ -99,3 +99,28 @@ func tryMirrorLock(f *os.File) (bool, error) {
 	}
 	return err == nil, err
 }
+
+func mirrorLockUnsupported(err error) bool {
+	return errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOLCK)
+}
+
+func mirrorPublishExclusiveUnsupported(linkErr, renameErr error) bool {
+	linkUnsupported := errors.Is(linkErr, errors.ErrUnsupported) ||
+		errors.Is(linkErr, unix.ENOTSUP) || errors.Is(linkErr, unix.EOPNOTSUPP) ||
+		errors.Is(linkErr, unix.ENOSYS) || errors.Is(linkErr, unix.EPERM)
+	renameUnsupported := errors.Is(renameErr, errors.ErrUnsupported) ||
+		errors.Is(renameErr, unix.ENOTSUP) || errors.Is(renameErr, unix.EOPNOTSUPP) ||
+		errors.Is(renameErr, unix.ENOSYS) || errors.Is(renameErr, unix.EINVAL)
+	return linkUnsupported && renameUnsupported
+}
+
+func mirrorRenameReplace(src *os.Root, old string, dst *os.Root, name string) error {
+	return withMirrorDirFD(src, func(from uintptr) error {
+		return withMirrorDirFD(dst, func(to uintptr) error { return unix.Renameat(int(from), old, int(to), name) })
+	})
+}
+
+func mirrorProcessAlive(pid int) bool {
+	err := unix.Kill(pid, 0)
+	return err == nil || errors.Is(err, unix.EPERM)
+}

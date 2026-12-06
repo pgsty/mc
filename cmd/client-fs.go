@@ -1476,10 +1476,26 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 				continue
 			}
 			// Recursive filesystem listings follow links to regular files only.
-			entry, err = os.Stat(name)
-			if err != nil {
+			target, statErr := os.Stat(name)
+			if statErr != nil {
+				opts.mirrorScan.record(name, entry)
+				if os.IsNotExist(statErr) {
+					continue // A dangling link still occupies its source name.
+				}
+				e := f.toClientError(statErr, name)
+				if !opts.skipMirrorErrors {
+					return e
+				}
+				opts.mirrorScan.mu.Lock()
+				opts.mirrorScan.errs = append(opts.mirrorScan.errs, e)
+				opts.mirrorScan.mu.Unlock()
 				continue
 			}
+			if !target.Mode().IsRegular() {
+				opts.mirrorScan.record(name, entry)
+				continue
+			}
+			entry = target
 		}
 		if entry.Mode().IsRegular() {
 			if err := emit(name, entry, entry.Size()); err != nil {

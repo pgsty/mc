@@ -248,15 +248,15 @@ func doList(ctx context.Context, clnt Client, o doListOptions) error {
 
 	emitObjectVersions(perObjectVersions, o.withVersions, prefix, targetURL, emit)
 	if o.sortBySize {
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return exitStatus(globalErrorExitStatus)
 		}
 		sort.SliceStable(buffered, func(i, j int) bool {
 			return buffered[i].Size > buffered[j].Size
 		})
 		for i, msg := range buffered {
-			if err := ctx.Err(); err != nil {
-				return err
+			if ctx.Err() != nil {
+				return exitStatus(globalErrorExitStatus)
 			}
 			printMsg(msg)
 			buffered[i] = nil // Allow printed rows to be collected while a slow consumer drains the list.

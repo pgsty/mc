@@ -51,7 +51,7 @@ func TestMirrorWindowsStageDeletionRaces(t *testing.T) {
 
 		// Force classic delete-on-close while pinned holds the directory open,
 		// reproducing STATUS_DELETE_PENDING -> ERROR_ACCESS_DENIED deterministically.
-		err = withMirrorDeleteHandle(parent, name, windows.FILE_DIRECTORY_FILE, func(h windows.Handle) error {
+		err = withMirrorHandle(parent, name, windows.DELETE, windows.FILE_DIRECTORY_FILE, func(h windows.Handle) error {
 			del := byte(1)
 			return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &del, 1)
 		})
@@ -102,7 +102,7 @@ func TestMirrorWindowsStageDeletionRaces(t *testing.T) {
 
 		// Simulate a filesystem without POSIX delete (e.g. FAT32/exFAT) where
 		// unlinking the marker defers directory entry removal until reader closes.
-		err = withMirrorDeleteHandle(stage.dir, "restore-target", 0, func(h windows.Handle) error {
+		err = withMirrorHandle(stage.dir, "restore-target", windows.DELETE, 0, func(h windows.Handle) error {
 			del := byte(1)
 			return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &del, 1)
 		})

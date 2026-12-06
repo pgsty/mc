@@ -255,13 +255,17 @@ func prepareCopyURLsTypeC(ctx context.Context, cc copyURLsContent, o prepareCopy
 func makeCopyContentTypeC(cc copyURLsContent, sourceClientURL ClientURL) URLs {
 	newSourceURL := cc.sourceContent.URL
 	pathSeparatorIndex := strings.LastIndex(sourceClientURL.Path, string(sourceClientURL.Separator))
-	newSourceSuffix := filepath.ToSlash(newSourceURL.Path)
+	newSourceSuffix := mirrorKey(newSourceURL, newSourceURL.Path)
 	if pathSeparatorIndex > 1 {
-		sourcePrefix := filepath.ToSlash(sourceClientURL.Path[:pathSeparatorIndex])
+		sourcePrefix := mirrorKey(sourceClientURL, sourceClientURL.Path[:pathSeparatorIndex])
 		newSourceSuffix = strings.TrimPrefix(newSourceSuffix, sourcePrefix)
 	}
-	newTargetURL := urlJoinPath(cc.targetURL, newSourceSuffix)
-	cc.targetURL = newTargetURL
+	relKey := strings.TrimPrefix(newSourceSuffix, "/")
+	if targetRoot := newClientURL(cc.targetURL); targetRoot.Type == objectStorage {
+		cc.targetURL = appendURLKey(strings.TrimSuffix(cc.targetURL, "/"), relKey)
+	} else {
+		cc.targetURL = urlJoinPath(cc.targetURL, newSourceSuffix)
+	}
 	return makeCopyContentTypeA(cc)
 }
 

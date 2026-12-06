@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -31,43 +32,107 @@ import (
 )
 
 func listedMirrorID(path string, info os.FileInfo) (*mirrorFileID, error) {
-	f, err := os.Open(path)
+	parent, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer parent.Close()
 	if wrapped, ok := info.(mirrorNamedInfo); ok {
 		info = wrapped.FileInfo
 	}
-	return mirrorHandleID(f, info)
+	return currentMirrorID(parent, filepath.Base(path), info)
 }
 
-func currentMirrorID(parent *os.Root, name string, info os.FileInfo) (*mirrorFileID, error) {
-	f, err := parent.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return mirrorHandleID(f, info)
+func currentMirrorID(parent *os.Root, name string, info os.FileInfo) (id *mirrorFileID, err error) {
+	err = withMirrorHandle(parent, name, windows.FILE_READ_ATTRIBUTES, 0, func(h windows.Handle) error {
+		var st windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(h, &st); err != nil {
+			return err
+		}
+		if st.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			info.IsDir() != (st.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) ||
+			!info.IsDir() && (uint64(info.Size()) != uint64(st.FileSizeHigh)<<32|uint64(st.FileSizeLow) ||
+				info.ModTime().UnixNano() != st.LastWriteTime.Nanoseconds()) {
+			return fmt.Errorf("mirror entry %s changed", name)
+		}
+		var full struct {
+			Volume uint64
+			ID     [16]byte
+		}
+		id = &mirrorFileID{ChangeNS: st.CreationTime.Nanoseconds()}
+		err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, (*byte)(unsafe.Pointer(&full)), uint32(unsafe.Sizeof(full)))
+		switch err {
+		case nil:
+			id.Device = full.Volume
+			id.Inode, id.InodeHigh = binary.LittleEndian.Uint64(full.ID[:8]), binary.LittleEndian.Uint64(full.ID[8:])
+		case windows.ERROR_NOT_SUPPORTED, windows.ERROR_INVALID_PARAMETER, windows.ERROR_INVALID_FUNCTION:
+			id.Device = uint64(st.VolumeSerialNumber)
+			id.Inode = uint64(st.FileIndexHigh)<<32 | uint64(st.FileIndexLow)
+		default:
+			return err
+		}
+		if id.Inode == 0 && id.InodeHigh == 0 {
+			return fmt.Errorf("cannot identify mirror entry %s", name)
+		}
+		return nil
+	})
+	return id, err
 }
 
-func mirrorHandleID(f *os.File, info os.FileInfo) (*mirrorFileID, error) {
-	opened, err := f.Stat()
+func mirrorLockUnsupported(err error) bool {
+	return errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION)
+}
+
+func mirrorPublishExclusiveUnsupported(linkErr, renameErr error) bool {
+	unsupported := func(err error) bool {
+		return errors.Is(err, errors.ErrUnsupported) ||
+			errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
+			errors.Is(err, windows.ERROR_INVALID_FUNCTION) ||
+			errors.Is(err, windows.ERROR_INVALID_PARAMETER)
+	}
+	return unsupported(linkErr) && unsupported(renameErr)
+}
+
+func mirrorRenameReplace(src *os.Root, old string, dest *os.Root, target string) error {
+	return withMirrorHandle(src, old, windows.DELETE, 0, func(h windows.Handle) error {
+		return withMirrorDirFD(dest, func(dst uintptr) error {
+			name, err := windows.UTF16FromString(target)
+			if err != nil {
+				return err
+			}
+			var rename struct {
+				Replace uint32
+				Parent  windows.Handle
+				Length  uint32
+				Name    [256]uint16
+			}
+			if len(name)-1 > len(rename.Name) {
+				return windows.ERROR_FILENAME_EXCED_RANGE
+			}
+			rename.Replace = 1
+			rename.Parent = windows.Handle(dst)
+			rename.Length = uint32(copy(rename.Name[:], name[:len(name)-1]) * 2)
+			err = windows.NtSetInformationFile(h, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&rename)), uint32(unsafe.Sizeof(rename)), windows.FileRenameInformation)
+			if status, ok := err.(windows.NTStatus); ok {
+				return status.Errno()
+			}
+			return err
+		})
+	})
+}
+
+func mirrorProcessAlive(pid int) bool {
+	const stillActive = 259
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
-		return nil, err
+		return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 	}
-	if !os.SameFile(info, opened) {
-		return nil, fmt.Errorf("mirror entry %s changed", f.Name())
+	defer windows.CloseHandle(h)
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
+		return true
 	}
-	var st windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &st); err != nil {
-		return nil, err
-	}
-	ino := uint64(st.FileIndexHigh)<<32 | uint64(st.FileIndexLow)
-	if ino == 0 {
-		return nil, fmt.Errorf("cannot identify mirror entry %s", f.Name())
-	}
-	return &mirrorFileID{Device: uint64(st.VolumeSerialNumber), Inode: ino, ChangeNS: st.CreationTime.Nanoseconds()}, nil
+	return code == stillActive
 }
 
 func newMirrorSpill() (*os.File, error) {
@@ -84,7 +149,7 @@ func tryMirrorLock(f *os.File) (bool, error) {
 	return err == nil, err
 }
 
-func withMirrorDeleteHandle(parent *os.Root, name string, requiredType uint32, op func(windows.Handle) error) error {
+func withMirrorHandle(parent *os.Root, name string, access, requiredType uint32, op func(windows.Handle) error) error {
 	return withMirrorDirFD(parent, func(fd uintptr) error {
 		n, err := windows.NewNTUnicodeString(name)
 		if err != nil {
@@ -93,7 +158,7 @@ func withMirrorDeleteHandle(parent *os.Root, name string, requiredType uint32, o
 		attrs := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(fd), ObjectName: n, Attributes: windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE}
 		attrs.Length = uint32(unsafe.Sizeof(attrs))
 		var h windows.Handle
-		err = windows.NtCreateFile(&h, windows.DELETE|windows.SYNCHRONIZE, &attrs, &windows.IO_STATUS_BLOCK{}, nil, 0,
+		err = windows.NtCreateFile(&h, access|windows.SYNCHRONIZE, &attrs, &windows.IO_STATUS_BLOCK{}, nil, 0,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
 			requiredType|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 		if status, ok := err.(windows.NTStatus); ok {
@@ -108,7 +173,7 @@ func withMirrorDeleteHandle(parent *os.Root, name string, requiredType uint32, o
 }
 
 func removeMirrorDirectory(parent *os.Root, name string) error {
-	err := withMirrorDeleteHandle(parent, name, windows.FILE_DIRECTORY_FILE, func(h windows.Handle) error {
+	err := withMirrorHandle(parent, name, windows.DELETE, windows.FILE_DIRECTORY_FILE, func(h windows.Handle) error {
 		// Prefer POSIX unlink so a concurrent inspector's open directory handle
 		// does not keep the stage visible in the parent directory listing.
 		flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS | windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
@@ -263,7 +328,7 @@ func isMirrorStageDir(parent *os.Root, name string) bool {
 }
 
 func mirrorRenameExclusive(src *os.Root, old string, dest *os.Root, target string) error {
-	return withMirrorDeleteHandle(src, old, 0, func(h windows.Handle) error {
+	return withMirrorHandle(src, old, windows.DELETE, 0, func(h windows.Handle) error {
 		return withMirrorDirFD(dest, func(dst uintptr) error {
 			name, err := windows.UTF16FromString(target)
 			if err != nil {

@@ -33,7 +33,7 @@
 
 ## 最新版本
 
-**[mcli 20261207](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-07T00-00-00Z)** · 软件包版本：`20261207000000.0.0`。
+**[mcli 20261207070000](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-07T07-00-00Z)** · 软件包版本：`20261207070000.0.0`。
 
 修复内容与脚本兼容性变化见[更新日志](CHANGELOG.md)与[发布说明](https://silo.pgsty.com/zh/release/mcli-20261207/)。
 

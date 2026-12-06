@@ -28,7 +28,6 @@ import (
 	// golang does not support flat keys for path matching, find does
 
 	"github.com/minio/mc/pkg/probe"
-	"golang.org/x/text/unicode/norm"
 )
 
 // differType difference in type.
@@ -195,7 +194,7 @@ func objectDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 	listOpts.listMirrorParents = opts.includeEmptyDirs && opts.isRemove
 	targetCh := targetClnt.List(ctx, listOpts)
 
-	return difference(sourceURL, sourceCh, targetURL, targetCh, opts, opts.names != nil || opts.sourceNames != nil, cancel)
+	return difference(sourceURL, sourceCh, targetURL, targetCh, opts, opts.names != nil || opts.sourceNames != nil || opts.watchExcluded != nil, cancel)
 }
 
 func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts mirrorOptions) (diffCh chan diffMessage) {
@@ -246,6 +245,8 @@ func differenceInternal(sourceURL string,
 	returnSimilar bool,
 	diffCh chan<- diffMessage,
 ) *probe.Error {
+	sourceURL = appendURLKey(mirrorKey(*newClientURL(sourceURL), sourceURL), "")
+	targetURL = appendURLKey(mirrorKey(*newClientURL(targetURL), targetURL), "")
 	// Pop first entries from the source and targets
 	srcCtnt, srcOk := <-srcCh
 	tgtCtnt, tgtOk := <-tgtCh
@@ -297,32 +298,24 @@ func differenceInternal(sourceURL string,
 			continue
 		}
 
-		srcSuffix := strings.TrimPrefix(srcCtnt.URL.String(), sourceURL)
-		tgtSuffix := strings.TrimPrefix(tgtCtnt.URL.String(), targetURL)
-
-		current := urlJoinPath(targetURL, srcSuffix)
-		expected := urlJoinPath(targetURL, tgtSuffix)
+		srcSuffix := strings.TrimPrefix(mirrorKey(srcCtnt.URL, srcCtnt.URL.String()), sourceURL)
+		tgtSuffix := strings.TrimPrefix(mirrorKey(tgtCtnt.URL, tgtCtnt.URL.String()), targetURL)
 
 		if !utf8.ValidString(srcSuffix) {
 			// Error. Keys must be valid UTF-8.
-			diffCh <- diffMessage{Error: errInvalidSource(current).Trace()}
+			diffCh <- diffMessage{Error: errInvalidSource(srcCtnt.URL.String()).Trace()}
 			srcCtnt, srcOk = <-srcCh
 			continue
 		}
 		if !utf8.ValidString(tgtSuffix) {
 			// Error. Keys must be valid UTF-8.
-			diffCh <- diffMessage{Error: errInvalidTarget(expected).Trace()}
+			diffCh <- diffMessage{Error: errInvalidTarget(tgtCtnt.URL.String()).Trace()}
 			tgtCtnt, tgtOk = <-tgtCh
 			continue
 		}
 
-		normalizedCurrent, normalizedExpected := current, expected
-		// A removal pass merges byte-ordered listings. Rewriting a comparison
-		// key here can move it past other entries in its own input stream.
-		if !opts.isRemove {
-			normalizedCurrent, normalizedExpected = norm.NFC.String(current), norm.NFC.String(expected)
-		}
-		if normalizedExpected > normalizedCurrent {
+		// Both input streams are sorted by the bytes of their relative keys.
+		if tgtSuffix > srcSuffix {
 			diffCh <- diffMessage{
 				FirstURL:     srcCtnt.URL.String(),
 				Diff:         differInFirst,
@@ -331,7 +324,7 @@ func differenceInternal(sourceURL string,
 			srcCtnt, srcOk = <-srcCh
 			continue
 		}
-		if normalizedExpected == normalizedCurrent {
+		if tgtSuffix == srcSuffix {
 			srcType, tgtType := srcCtnt.Type, tgtCtnt.Type
 			srcSize, tgtSize := srcCtnt.Size, tgtCtnt.Size
 			if srcType.IsRegular() && !tgtType.IsRegular() ||
@@ -390,7 +383,7 @@ func differenceInternal(sourceURL string,
 		// child. Removing it while creating those children can lose its mode
 		// or race the copy. S3 directory markers are independent objects.
 		if opts.includeEmptyDirs && tgtCtnt.URL.Type == fileSystem && tgtCtnt.Type.IsDir() &&
-			strings.HasPrefix(normalizedCurrent, normalizedExpected) {
+			strings.HasPrefix(srcSuffix, tgtSuffix) {
 			if opts.names != nil {
 				// The directory stays in place even if this particular source
 				// child is excluded. Its actual spelling still occupies the path.

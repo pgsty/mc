@@ -1,5 +1,47 @@
 # Changelog
 
+## RELEASE.2026-12-07T07-00-00Z — 2026-12-07
+
+Package version: `20261207070000.0.0`. Publication status and artifacts are
+listed in [GitHub Releases](https://github.com/pgsty/mc/releases).
+
+- Update the shared policy library to silo-pkg v3.17.3, rejecting ambiguous
+  wildcard resources on policy writes while failing closed on stored ones and
+  preserving explicit S3, S3 Tables, and KMS resource isolation across
+  `NotAction` statements.
+- Preserve raw relative S3 object keys (including URL-shaped keys, leading and
+  repeated slashes, and decomposed Unicode sequences) during `mirror` byte-order
+  comparison, destination path construction, and recursive `cp`, preventing
+  out-of-order merge deletions (`mirror --remove`) and unintended overwrites.
+- Treat unreadable or I/O-failing source symlink targets as scan errors in
+  `mirror` while keeping dangling source symlinks as occupied names so backups
+  are never silently deleted.
+- Extend `mirror --watch` baseline barriers, name-collision checks, and
+  exclusion tracking to watch runs without `--remove`, serialize local
+  destination watch updates across rapid writes, and resolve symlinked source
+  watch roots on macOS via relative paths.
+- Open stage markers read-write before acquiring exclusive `flock` locks on NFS,
+  reclaim interrupted same-host lockless staging directories when no original
+  file was claimed, fall back to anchored atomic rename after `Lstat`
+  verification on filesystems without hard links or no-replace rename (such as
+  macOS exFAT), open Windows target identity handles with `FILE_SHARE_DELETE`
+  and 128-bit `FileIdInfo`, and emit `--json` mirror success receipts only
+  after destination publication succeeds.
+- Recheck active batch job definitions during `batch status` live observation so
+  canceled jobs exit cleanly, and verify terminal live metrics carrying lock
+  skip counters against persisted job status.
+- Reject S3 object and prefix targets during `rb` preflight even with `--force`,
+  allow tenant-qualified bucket names (`tenant:bucket`) in S3 removal preflight,
+  reject `alias/.` ambiguity, and report S3 `mirror --remove` deletion events in
+  text output.
+- Apply target custom CAs, `MinVersion: TLS1.2`, `--conn-read-deadline` /
+  `--conn-write-deadline` (both root and subcommand flags), and endpoint-scoped
+  `--insecure` across direct TLS and HTTP/HTTPS `CONNECT` proxies, isolate peer
+  certificate trust per alias, redact URL fragments, malformed queries, and
+  verbose trace form bodies, preserve `UploadId` receipts on `rm --incomplete`,
+  and reload configuration when `-C` / `--config-dir` is passed after a
+  subcommand.
+
 ## RELEASE.2026-12-07T00-00-00Z — 2026-12-07
 
 Package version: `20261207000000.0.0`. Publication status and artifacts are

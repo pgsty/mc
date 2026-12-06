@@ -371,7 +371,7 @@ func TestBatchStatusCLIPersisted(t *testing.T) {
 	}{
 		{name: "complete", status: "complete", wantStatus: "complete"},
 		{name: "failed", status: "failed", wantStatus: "failed"},
-		{name: "nonterminal", status: "in-progress", wantExit: 1, wantCause: "persisted status is still in-progress"},
+		{name: "nonterminal", status: "in-progress", wantExit: 1, wantCause: "no active definition or terminal report"},
 		{name: "missing", httpCode: http.StatusNotFound, wantExit: 1, wantCause: "missing or expired"},
 		{name: "unavailable", httpCode: http.StatusForbidden, body: `{"Code":"AccessDenied","Message":"persisted status denied"}`, wantExit: 1, wantCause: "persisted status denied"},
 		{name: "empty_response", body: `{}`, wantExit: 1, wantCause: "persisted status returned job ID"},
@@ -861,7 +861,11 @@ func TestBatchStatusPersistedPausedAndFailedReasons(t *testing.T) {
 	for _, state := range []string{"paused", "failed"} {
 		t.Run(state, func(t *testing.T) {
 			server := newBatchStatusServer(t, batchStatusFixture{
-				describe: batchStatusNoSuchJob,
+				metrics: func(w http.ResponseWriter, _ *http.Request) {
+					sample := batchStatusTestSample("empty")
+					sample.Final = true
+					_ = json.NewEncoder(w).Encode(sample)
+				},
 				status: func(w http.ResponseWriter, _ *http.Request) {
 					field := "pausedReason"
 					if state == "failed" {
@@ -874,6 +878,9 @@ func TestBatchStatusPersistedPausedAndFailedReasons(t *testing.T) {
 			})
 			result := runBatchStatusCLI(t, server.URL, true)
 			records := batchStatusRecords(t, result.stdout)
+			if len(records) > 0 && records[0].Status == "pending" {
+				records = records[1:]
+			}
 			if len(records) == 0 || records[0].Status != state || records[0].Details == nil {
 				t.Fatalf("missing %s: %s", state, result.stdout)
 			}
@@ -1269,8 +1276,8 @@ func TestBatchStatusCLILiveDetails(t *testing.T) {
 					},
 				})
 				result := runBatchStatusCLI(t, server.URL, jsonMode)
-				if result.exitCode != 0 || savedRequests.Load() != 0 {
-					t.Fatalf("live details depended on saved status: exit=%d requests=%d stdout=%s stderr=%s",
+				if result.exitCode != 0 || savedRequests.Load() < 1 {
+					t.Fatalf("terminal check or live details failed: exit=%d requests=%d stdout=%s stderr=%s",
 						result.exitCode, savedRequests.Load(), result.stdout, result.stderr)
 				}
 				if jsonMode {
@@ -1425,8 +1432,14 @@ func TestBatchStatusTerminalProbeRejectsNewerRunningStatus(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(sample)
 			w.(http.Flusher).Flush()
 			<-released
-			sample.Aggregated.BatchJobs.Jobs["job"] = stale
-			_ = json.NewEncoder(w).Encode(sample)
+			// SILO sends this field even when its value is zero.
+			metric := struct {
+				madmin.JobMetric
+				VersionsSkippedLocked int `json:"versionsSkippedLocked"`
+			}{JobMetric: stale}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"aggregated": map[string]any{"batchJobs": map[string]any{"Jobs": map[string]any{"job": metric}}},
+			})
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
 		},
@@ -1565,5 +1578,27 @@ func TestBatchReplicateMetricsViewRates(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestBatchStatusRepeatedMetricsAfterCancellation(t *testing.T) {
+	var checks atomic.Int32
+	metric := batchStatusTestMetric("in-progress")
+	server := newBatchStatusServer(t, batchStatusFixture{
+		describe: func(w http.ResponseWriter, r *http.Request) {
+			if checks.Add(1) == 1 {
+				_, _ = io.WriteString(w, "version: v1\n")
+				return
+			}
+			batchStatusNoSuchJob(w, r)
+		},
+		metrics: batchStatusLiveStream(func() madmin.JobMetric { return metric }),
+		status:  batchStatusPersisted(metric, nil),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	err := watchBatchJobStatus(ctx, newTestAdminClient(t, server.URL), "job", 350*time.Millisecond, func(batchJobStatusMessage) {})
+	if err == nil || !strings.Contains(err.Error(), "canceled or expired") {
+		t.Fatalf("status after cancellation: %v", err)
 	}
 }

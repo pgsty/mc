@@ -131,26 +131,13 @@ func newAnonymousClient(aliasedURL string) (*madmin.AnonymousClient, *probe.Erro
 	}
 
 	// Set custom transport
-	var transport http.RoundTripper = &http.Transport{
-		Proxy:       ieproxy.GetProxyFunc(),
-		DialContext: newCustomDialContext(&Config{}),
-		DialTLSContext: newCustomDialTLSContext(&tls.Config{
-			RootCAs:            globalRootCAs,
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: globalInsecure,
-		}),
-		MaxIdleConnsPerHost:   256,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 10 * time.Second,
-		// Set this value so that the underlying transport round-tripper
-		// doesn't try to auto decode the body of objects with
-		// content-encoding set to `gzip`.
-		//
-		// Refer:
-		//    https://golang.org/src/net/http/transport.go?h=roundTrip#L1843
+	cfg := &Config{ConnReadDeadline: globalConnReadDeadline, ConnWriteDeadline: globalConnWriteDeadline}
+	transport := endpointTLSTransport(&http.Transport{
+		Proxy: ieproxy.GetProxyFunc(), DialContext: newCustomDialContext(cfg),
+		MaxIdleConnsPerHost: 256, IdleConnTimeout: 90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second, ExpectContinueTimeout: 10 * time.Second,
 		DisableCompression: true,
-	}
+	}, &tls.Config{RootCAs: globalRootCAs, MinVersion: tls.VersionTLS12, InsecureSkipVerify: globalInsecure && useTLS})
 	if globalDebug {
 		transport = httptracer.GetNewTraceTransport(newHTTPDebugTracer(), transport)
 	}

@@ -130,7 +130,9 @@ func (p *ParallelManager) Read(b []byte) (n int, err error) {
 // threads or notice there is no apparent enhancement of
 // transfer speed.
 func (p *ParallelManager) monitorProgress() {
+	p.wg.Add(1)
 	go func() {
+		defer p.wg.Done()
 		ticker := time.NewTicker(monitorPeriod)
 		defer ticker.Stop()
 
@@ -228,8 +230,8 @@ func (p *ParallelManager) doQueueTask(t task) {
 // Wait for all workers to finish tasks before shutting down Parallel
 func (p *ParallelManager) stopAndWait() {
 	close(p.queueCh)
-	p.wg.Wait()
 	close(p.stopMonitorCh)
+	p.wg.Wait()
 }
 
 const cgroupLimitFile = "/sys/fs/cgroup/memory/memory.limit_in_bytes"

@@ -157,7 +157,7 @@ func TestRbLocalDirectoryAndAliasRoot(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(nonempty, "keep")); err != nil || string(data) != "keep" {
 		t.Fatalf("invalid later target removed earlier directory: %q, %v", data, err)
 	}
-	for _, root := range []string{"b4", "b4/", "b4/."} {
+	for _, root := range []string{"b4", "b4/"} {
 		r := runCLI(t, "http://127.0.0.1:1", nil, "--json", "rb", "--force", root)
 		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("site-wide")) {
 			t.Fatalf("rb --force %s: exit=%d %s", root, r.exitCode, r.stdout)
@@ -172,7 +172,7 @@ func TestRbLocalDirectoryAndAliasRoot(t *testing.T) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 	}))
 	defer guardServer.Close()
-	for _, invalid := range []string{"b4///bucket", "b4/bucket/..", "b4/..", "b4///", "b4/https://archive.invalid"} {
+	for _, invalid := range []string{"b4/.", "b4/bucket/prefix", "b4///bucket", "b4/bucket/..", "b4/..", "b4///", "b4/https://archive.invalid"} {
 		for _, flags := range [][]string{{"--force"}, {"--force", "--dangerous"}} {
 			if err := os.MkdirAll(filepath.Join(dir, "preflight-keep"), 0o700); err != nil {
 				t.Fatal(err)
@@ -204,7 +204,7 @@ func TestRbLocalDirectoryAndAliasRoot(t *testing.T) {
 
 func TestRbLocalRootPreflight(t *testing.T) {
 	// Exercise path resolution and the guard without giving a remover a real root.
-	for _, raw := range []string{".", "..", "../..", "child/../../..", string(filepath.Separator), strings.Repeat("../", 64)} {
+	for _, raw := range []string{".", "..", "../..", "child/../../..", filepath.Join(t.TempDir(), "child") + string(filepath.Separator) + "..", string(filepath.Separator), strings.Repeat("../", 64)} {
 		client, err := fsNew(raw)
 		if err != nil {
 			t.Fatal(err)
@@ -230,7 +230,8 @@ func TestS3RemovalScope(t *testing.T) {
 	}{
 		{"b4", true, false},
 		{"b4/", true, false},
-		{"b4/.", true, false},
+		{"b4/.", false, true},
+		{"b4/tenant:archive", false, false},
 		{"b4/bucket", false, false},
 		{"b4/bucket//one/./two", false, false},
 		{"b4/bucket/https://archive.invalid", false, false},
@@ -240,7 +241,7 @@ func TestS3RemovalScope(t *testing.T) {
 		{"b4/https://archive.invalid/bucket", false, true},
 	} {
 		_, suffix := url2Alias(tc.target)
-		u := newClientURL(urlJoinPath("https://example.invalid", suffix))
+		u := newClientURL(appendURLKey("https://example.invalid", filepath.ToSlash(suffix)))
 		if u.Type != objectStorage {
 			t.Fatalf("%q did not resolve to object storage", tc.target)
 		}
@@ -268,7 +269,7 @@ func TestS3RemovalScope(t *testing.T) {
 		{prefixURL, "logs/https://archive.invalid", "", true},
 	} {
 		_, suffix := url2Alias(tc.target)
-		u := newClientURL(urlJoinPath(tc.base, suffix))
+		u := newClientURL(appendURLKey(tc.base, filepath.ToSlash(suffix)))
 		if root, invalid := classifyS3Removal(tc.target, tc.base, *u); root || invalid != tc.invalid {
 			t.Errorf("%s: %q resolved to %q: root=%v invalid=%v", tc.base, tc.target, u.Path, root, invalid)
 		}
@@ -291,6 +292,19 @@ func TestS3RemovalScope(t *testing.T) {
 		u := newClientURL(tc.raw)
 		if root, invalid := classifyS3Removal(tc.raw, "", *u); root != tc.root || invalid != tc.invalid {
 			t.Errorf("direct URL %q resolved to %q: root=%v invalid=%v", tc.raw, u.Path, root, invalid)
+		}
+	}
+}
+
+func TestRbRejectsPrefixDuringAllTargetPreflight(t *testing.T) {
+	for _, suffix := range []string{"/reports", "/reports/"} {
+		dir := t.TempDir()
+		result := runCLI(t, "http://127.0.0.1:1", nil, "--json", "rb", "--force", dir, "b4/bucket"+suffix)
+		if result.exitCode == 0 {
+			t.Fatal("accepted a bucket prefix")
+		}
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("earlier directory changed: %v", err)
 		}
 	}
 }

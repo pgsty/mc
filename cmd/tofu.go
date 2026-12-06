@@ -37,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/fatih/color"
 	"github.com/minio/mc/pkg/probe"
@@ -90,17 +91,16 @@ func promptTrustSelfSignedCert(ctx context.Context, endpoint, alias string) (*x5
 		return nil, nil
 	}
 
-	client := http.Client{
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialTLSContext: newCustomDialTLSContext(&tls.Config{
-				RootCAs: globalRootCAs, // make sure to use loaded certs before probing
-			}),
-		},
-	}
+	client := http.Client{Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         newCustomDialContext(&Config{ConnReadDeadline: globalConnReadDeadline, ConnWriteDeadline: globalConnWriteDeadline}),
+		TLSClientConfig:     &tls.Config{RootCAs: globalRootCAs, MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout: 10 * time.Second,
+	}}
 
-	_, te := client.Do(req)
+	response, te := client.Do(req)
 	if te == nil {
+		response.Body.Close()
 		// certs are already trusted system wide, nothing to do.
 		return nil, nil
 	}
@@ -176,6 +176,7 @@ func fetchPeerCertificate(ctx context.Context, endpoint string) (*x509.Certifica
 	if e != nil {
 		return nil, e
 	}
+	defer resp.Body.Close()
 	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
 		return nil, fmt.Errorf("Unable to read remote TLS certificate")
 	}

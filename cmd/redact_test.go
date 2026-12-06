@@ -1088,8 +1088,9 @@ func TestShortTraceRedactsQueryErrorAndCustom(t *testing.T) {
 func TestVerboseTraceRedactsLeadingQueryTokenAndAnnotations(t *testing.T) {
 	const sentinel = "VERBOSETRACESENTINEL0123456789"
 	msg := traceMessage{Status: "success", ServiceTraceInfo: shortTraceProbeEvent(sentinel)}
+	msg.Trace.HTTP.ReqInfo.Body = []byte("LDAPPassword=form-field-sample&format=text")
 	for name, out := range map[string]string{"text": msg.String(), "json": msg.JSON()} {
-		if strings.Contains(out, sentinel) {
+		if strings.Contains(out, sentinel) || strings.Contains(out, "form-field-sample") {
 			t.Errorf("verbose trace %s output leaks the sentinel:\n%s", name, out)
 		}
 		if !strings.Contains(out, "versionId=keep-version") || !strings.Contains(out, "keep-user-agent") {
@@ -1414,5 +1415,15 @@ func TestParseSSEKeyDoesNotEchoAKeyPassedWithoutAPrefix(t *testing.T) {
 				t.Fatalf("key material leaked into the error: %s", rendered)
 			}
 		})
+	}
+}
+
+func TestRedactURLDiscardsFragmentsAndMalformedQuery(t *testing.T) {
+	for _, query := range []string{"safe=x&bad=%zz", "safe=x;bad=y", "safe=x"} {
+		u := url.URL{Scheme: "https", Host: "example.test", RawQuery: query, Fragment: "fragment-value"}
+		redactURL(&u)
+		if u.Fragment != "" || (query != "safe=x" && u.RawQuery != redactedMarker) || (query == "safe=x" && u.RawQuery != query) {
+			t.Fatalf("unexpected URL %s", &u)
+		}
 	}
 }

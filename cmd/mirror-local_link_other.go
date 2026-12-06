@@ -19,11 +19,17 @@
 
 package cmd
 
-import "path/filepath"
+import (
+	"os"
+	"path/filepath"
+)
 
-func linkMirrorDownload(s *mirrorStage) error {
+func linkMirrorDownload(s *mirrorStage, source string, dst *os.Root, name string) error {
 	if err := verifyNamedMirrorDir(s.dir, s.name, s.parent.Lstat); err != nil {
 		return err
 	}
-	return s.parent.Link(filepath.Join(s.name, "new"), s.target)
+	if dst == s.dir {
+		return dst.Link(source, name)
+	}
+	return dst.Link(filepath.Join(s.name, source), name)
 }

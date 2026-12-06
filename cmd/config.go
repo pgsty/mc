@@ -340,17 +340,17 @@ func expandAlias(aliasedURL string) (alias, urlStr string, aliasCfg *aliasConfig
 		if err != nil {
 			return "", "", nil, err.Trace(aliasedURL)
 		}
-		return alias, urlJoinPath(aliasCfg.URL, path), aliasCfg, nil
+		return alias, appendURLKey(aliasCfg.URL, filepath.ToSlash(path)), aliasCfg, nil
 	}
 
 	aliasCfg = aliasToConfigMap[alias]
 	if aliasCfg != nil {
-		return alias, urlJoinPath(aliasCfg.URL, path), aliasCfg, nil
+		return alias, appendURLKey(aliasCfg.URL, filepath.ToSlash(path)), aliasCfg, nil
 	}
 
 	// Find the matching alias entry and expand the URL.
 	if aliasCfg = mustGetHostConfig(alias); aliasCfg != nil {
-		return alias, urlJoinPath(aliasCfg.URL, path), aliasCfg, nil
+		return alias, appendURLKey(aliasCfg.URL, filepath.ToSlash(path)), aliasCfg, nil
 	}
 
 	return "", aliasedURL, nil, nil // No matching entry found. Return original URL as is.

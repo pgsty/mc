@@ -223,6 +223,7 @@ type Client interface {
 
 // ClientContent - Content container for content metadata
 type ClientContent struct {
+	uploadID     string        // multipart upload returned by an incomplete listing
 	LocalID      *mirrorFileID `json:"-"` // Filesystem identity from the mirror inventory, including spilled plans.
 	URL          ClientURL
 	BucketName   string // only valid and set for client-type objectStorage
@@ -314,25 +315,51 @@ func (config *Config) buildBaseTransport(settings transportSettings) http.RoundT
 			//    https://golang.org/src/net/http/transport.go?h=roundTrip#L1843
 			DisableCompression: true,
 		}
-		if settings.key.tls {
-			tr.DialTLSContext = newCustomDialTLSContextWithResolvers(&tls.Config{
-				RootCAs:            settings.rootCAs,
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: config.Insecure,
-			}, settings.resolvers)
-		}
+		transport = endpointTLSTransport(tr, &tls.Config{
+			RootCAs:            settings.rootCAs,
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: settings.key.tls && config.Insecure,
+		})
 
 		if len(settings.customHeader) > 0 {
 			transport = &headerTransport{
-				RoundTripper: tr,
+				RoundTripper: transport,
 				customHeader: settings.customHeader,
 			}
-		} else {
-			transport = tr
 		}
 	}
 
 	return limiter.New(config.UploadLimit, config.DownloadLimit, transport)
+}
+
+// A CONNECT tunnel to an HTTPS proxy has two TLS sessions. The endpoint's
+// verification setting applies only to the session inside the tunnel.
+func endpointTLSTransport(tr *http.Transport, cfg *tls.Config) http.RoundTripper {
+	tr.TLSClientConfig = cfg
+	if !cfg.InsecureSkipVerify || tr.Proxy == nil {
+		return tr
+	}
+	proxied := tr.Clone()
+	proxyTLS := cfg.Clone()
+	proxyTLS.InsecureSkipVerify = false
+	proxyTLS.ServerName = "" // The first TLS peer is the proxy.
+	proxied.DialTLSContext = dialTLSOver(tr.DialContext, proxyTLS)
+	return &httpsProxyTransport{direct: tr, proxied: proxied}
+}
+
+type httpsProxyTransport struct {
+	direct, proxied *http.Transport
+}
+
+func (t *httpsProxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxy, err := t.direct.Proxy(req)
+	if err != nil {
+		return nil, err
+	}
+	if proxy != nil && proxy.Scheme == "https" {
+		return t.proxied.RoundTrip(req)
+	}
+	return t.direct.RoundTrip(req)
 }
 
 func (config *Config) wrapTransport(base http.RoundTripper, settings transportSettings) http.RoundTripper {

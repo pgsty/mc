@@ -140,6 +140,15 @@ func cliBoolFlag(ctx *cli.Context, name string) bool {
 	return false
 }
 
+func cliDurationFlag(ctx *cli.Context, name string) time.Duration {
+	for current := ctx; current != nil; current = current.Parent() {
+		if current.IsSet(name) || current.Parent() == nil {
+			return current.Duration(name)
+		}
+	}
+	return ctx.Duration(name)
+}
+
 // Set global states. NOTE: It is deliberately kept monolithic to ensure we dont miss out any flags.
 func applyGlobalsFromContext(ctx *cli.Context) error {
 	// The offline compatibility flag can still appear in diagnostics.
@@ -165,15 +174,8 @@ func applyGlobalsFromContext(ctx *cli.Context) error {
 		lipgloss.SetColorProfile(termenv.Ascii)
 	}
 
-	globalConnReadDeadline = ctx.Duration("conn-read-deadline")
-	if globalConnReadDeadline <= 0 {
-		globalConnReadDeadline = ctx.GlobalDuration("conn-read-deadline")
-	}
-
-	globalConnWriteDeadline = ctx.Duration("conn-write-deadline")
-	if globalConnWriteDeadline <= 0 {
-		globalConnWriteDeadline = ctx.GlobalDuration("conn-write-deadline")
-	}
+	globalConnReadDeadline = cliDurationFlag(ctx, "conn-read-deadline")
+	globalConnWriteDeadline = cliDurationFlag(ctx, "conn-write-deadline")
 
 	limitUploadStr := ctx.String("limit-upload")
 	if limitUploadStr == "" {

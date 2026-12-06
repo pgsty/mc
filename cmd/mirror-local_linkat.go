@@ -19,12 +19,16 @@
 
 package cmd
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
 
-func linkMirrorDownload(s *mirrorStage) error {
+	"golang.org/x/sys/unix"
+)
+
+func linkMirrorDownload(s *mirrorStage, source string, dst *os.Root, name string) error {
 	return withMirrorDirFD(s.dir, func(from uintptr) error {
-		return withMirrorDirFD(s.parent, func(to uintptr) error {
-			return unix.Linkat(int(from), "new", int(to), s.target, 0)
+		return withMirrorDirFD(dst, func(to uintptr) error {
+			return unix.Linkat(int(from), source, int(to), name, 0)
 		})
 	})
 }

@@ -137,6 +137,14 @@ func resolveRbTargets(cliCtx *cli.Context) ([]rbTarget, error) {
 			cErr = exitStatus(globalErrorExitStatus)
 			continue
 		}
+		if !root && clnt.GetURL().Type == objectStorage {
+			u := clnt.GetURL()
+			if _, object := url2BucketAndObject(&u); object != "" {
+				errorIf(probe.NewError(BucketInvalid{u.Path}), "Invalid target %s. Use mcli rm for objects and prefixes.", raw)
+				cErr = exitStatus(globalErrorExitStatus)
+				continue
+			}
+		}
 		if root && (!isForce || !isDangerous) {
 			fatalIf(errDummy().Trace(),
 				"This operation results in **site-wide** removal of buckets. If you are really sure, retry this command with ‘--force’ and ‘--dangerous’ flags.")
@@ -203,8 +211,8 @@ func deleteBucket(ctx context.Context, clnt Client, url string, isForce bool) *p
 
 			// list internally mimics recursive directory listing of object prefixes for s3 similar to FS.
 			// The rmMessage needs to be printed only for actual buckets being deleted and not objects.
-			tgt := strings.TrimPrefix(urlString, string(filepath.Separator))
-			if !strings.Contains(tgt, string(filepath.Separator)) && tgt != targetAlias {
+			tgt := strings.TrimPrefix(urlString, "/")
+			if !strings.Contains(tgt, "/") && tgt != targetAlias {
 				printMsg(removeBucketMessage{
 					Bucket: targetAlias + urlString, Status: "success",
 				})
@@ -231,16 +239,6 @@ func deleteBucket(ctx context.Context, clnt Client, url string, isForce bool) *p
 	if ctx.Err() != nil {
 		return probe.NewError(ctx.Err())
 	}
-	// Return early if prefix delete
-	switch c := clnt.(type) {
-	case *S3Client:
-		_, object := c.url2BucketAndObject()
-		if object != "" && isForce {
-			return nil
-		}
-	default:
-	}
-
 	// Remove a bucket without force flag first because force
 	// won't work if a bucket has some locking rules, that's
 	// why we start with regular bucket removal first.
@@ -261,7 +259,7 @@ func classifyRbTarget(raw, aliasURL string, u ClientURL) (siteRoot, invalid bool
 	if u.Type == objectStorage {
 		return classifyS3Removal(raw, aliasURL, u)
 	}
-	name := filepath.Base(filepath.Clean(raw))
+	name := filepath.Base(raw)
 	resolved := filepath.Clean(u.Path)
 	if name == "." || name == ".." || filepath.Dir(resolved) == resolved {
 		return false, true

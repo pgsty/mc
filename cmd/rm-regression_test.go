@@ -149,7 +149,7 @@ func TestRmNamespaceGuardChecksEveryTarget(t *testing.T) {
 	}{
 		{"bucket-first", []string{"b4/bucket/", "b4/"}, "", "site-wide"},
 		{"namespace-first", []string{"b4/", "b4/bucket/"}, "", "site-wide"},
-		{"normalized", []string{"b4/bucket/", "b4/."}, "", "site-wide"},
+		{"normalized", []string{"b4/bucket/", "b4/."}, "", "Invalid target"},
 		{"stdin", nil, "b4/\n", "site-wide"},
 		{"empty-components", []string{"--dangerous", "b4/bucket/", "b4///"}, "", "Invalid target"},
 		{"uri-suffix-stdin", []string{"--dangerous"}, "b4/https://archive.invalid\n", "Invalid target"},
@@ -743,5 +743,29 @@ func TestRmForceErrorOnlyListing(t *testing.T) {
 				t.Errorf("dryRun=%v: --force erased a listing failure", dryRun)
 			}
 		})
+	}
+}
+
+func TestRmIncompleteReceipts(t *testing.T) {
+	var aborted atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Has("uploads"):
+			_, _ = io.WriteString(w, "<ListMultipartUploadsResult><Bucket>bucket</Bucket><Upload><Key>first</Key><UploadId>A</UploadId><Initiated>2026-01-01T00:00:00Z</Initiated></Upload><Upload><Key>second</Key><UploadId>B</UploadId><Initiated>2026-01-01T00:00:00Z</Initiated></Upload></ListMultipartUploadsResult>")
+		case r.Method == http.MethodDelete && r.URL.Path == "/bucket/first" && r.URL.Query().Get("uploadId") == "A":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>access denied</Message></Error>")
+		case r.Method == http.MethodDelete && r.URL.Path == "/bucket/second" && r.URL.Query().Get("uploadId") == "B":
+			aborted.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "rm", "--incomplete", "--recursive", "--force", "b4/bucket/")
+	if r.exitCode != 1 || aborted.Load() != 1 || !bytes.Contains(r.stdout, []byte("b4/bucket/second")) || !strings.Contains(string(r.stdout)+string(r.stderr), "b4/bucket/first") {
+		t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
 	}
 }

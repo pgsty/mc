@@ -298,8 +298,8 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	targetAlias := uploadOpts.urls.TargetAlias
 	targetURL := uploadOpts.urls.TargetContent.URL
 	length := uploadOpts.urls.SourceContent.Size
-	sourcePath := filepath.ToSlash(filepath.Join(sourceAlias, uploadOpts.urls.SourceContent.URL.Path))
-	targetPath := filepath.ToSlash(filepath.Join(targetAlias, uploadOpts.urls.TargetContent.URL.Path))
+	sourcePath := sourceAlias + mirrorKey(sourceURL, sourceURL.Path)
+	targetPath := targetAlias + mirrorKey(targetURL, targetURL.Path)
 
 	srcSSE := getSSE(sourcePath, uploadOpts.encKeyDB[sourceAlias])
 	tgtSSE := getSSE(targetPath, uploadOpts.encKeyDB[targetAlias])
@@ -377,7 +377,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			metadata[http.CanonicalHeaderKey(k)] = v
 		}
 
-		sourcePath := filepath.ToSlash(sourceURL.Path)
+		sourcePath := mirrorKey(sourceURL, sourceURL.Path)
 		if uploadOpts.urls.SourceContent.RetentionEnabled {
 			err = putTargetRetention(ctx, targetAlias, targetURL.String(), metadata)
 			return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))

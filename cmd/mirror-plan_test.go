@@ -267,7 +267,7 @@ func TestMirrorReplaceFileWithDirectory(t *testing.T) {
 			if err := os.Mkdir(filepath.Join(src, "tree"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			leaf := filepath.Join(src, "tree", "file")
+			leaf := filepath.Join(src, "tree", ".mcli-replace-user-file")
 			if err := os.WriteFile(leaf, []byte("incoming"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -299,7 +299,7 @@ func TestMirrorReplaceFileWithDirectory(t *testing.T) {
 				if r.exitCode != 1 || err != nil || statErr != nil || !os.SameFile(old, now) || string(got) != "previous" {
 					t.Fatalf("failed replacement: exit=%d %q %v %v", r.exitCode, got, err, statErr)
 				}
-			} else if got, err := os.ReadFile(filepath.Join(target, "file")); r.exitCode != 0 || err != nil || string(got) != "incoming" {
+			} else if got, err := os.ReadFile(filepath.Join(target, ".mcli-replace-user-file")); r.exitCode != 0 || err != nil || string(got) != "incoming" {
 				t.Fatalf("replacement: exit=%d %q %v: %s", r.exitCode, got, err, r.stdout)
 			}
 			entries, err := os.ReadDir(dst)
