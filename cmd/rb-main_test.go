@@ -107,3 +107,61 @@ func TestRbLocalDirectoryChangesAfterStat(t *testing.T) {
 		}
 	}
 }
+
+func TestRbLocalDirectoryAndAliasRoot(t *testing.T) {
+	dir := t.TempDir()
+	for _, target := range []string{"./bare", "bare", "./b4", filepath.Join(dir, "bare")} {
+		name := filepath.Base(target)
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		command := cliCommand(t, "http://127.0.0.1:1", nil, "rb", target)
+		command.Dir = dir
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("rb %s: %v: %s", target, err, output)
+		}
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("rb %s left directory: %v", target, err)
+		}
+	}
+	nonempty := filepath.Join(dir, "nonempty")
+	if err := os.Mkdir(nonempty, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonempty, "keep"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := cliCommand(t, "http://127.0.0.1:1", nil, "rb", "./nonempty")
+	command.Dir = dir
+	if output, err := command.CombinedOutput(); err == nil {
+		t.Fatalf("rb ./nonempty succeeded: %s", output)
+	}
+	if data, err := os.ReadFile(filepath.Join(nonempty, "keep")); err != nil || string(data) != "keep" {
+		t.Fatalf("nonempty contents lost: %q, %v", data, err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "preflight"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	command = cliCommand(t, "http://127.0.0.1:1", nil, "--json", "rb", "--force", "./preflight", "b4")
+	command.Dir = dir
+	if output, err := command.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("site-wide")) {
+		t.Fatalf("rb --force ./preflight b4: err=%v %s", err, output)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "preflight")); err != nil {
+		t.Fatalf("preflight removed local directory before rejecting alias root: %v", err)
+	}
+	r := runCLI(t, "http://127.0.0.1:1", []string{"MC_HOST_bad=%zz"}, "--json", "rb", "--force", nonempty, "bad")
+	if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("Invalid target")) {
+		t.Fatalf("rb --force nonempty bad: exit=%d %s", r.exitCode, r.stdout)
+	}
+	if data, err := os.ReadFile(filepath.Join(nonempty, "keep")); err != nil || string(data) != "keep" {
+		t.Fatalf("invalid later target removed earlier directory: %q, %v", data, err)
+	}
+	climbToRoot := strings.Repeat("../", 32)
+	for _, root := range []string{"b4", "b4/", "b4/.", "b4/bucket/..", "b4///bucket", climbToRoot} {
+		r := runCLI(t, "http://127.0.0.1:1", nil, "--json", "rb", "--force", root)
+		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("site-wide")) {
+			t.Fatalf("rb --force %s: exit=%d %s", root, r.exitCode, r.stdout)
+		}
+	}
+}

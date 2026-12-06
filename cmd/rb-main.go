@@ -97,32 +97,45 @@ func (s removeBucketMessage) JSON() string {
 	return string(removeBucketJSONBytes)
 }
 
-// Validate command line arguments.
-func checkRbSyntax(cliCtx *cli.Context) {
+type rbTarget struct {
+	raw    string
+	client Client
+	root   bool
+}
+
+// Resolve every target before removing anything so invalid aliases or later
+// root targets abort preflight without partially deleting earlier arguments.
+func resolveRbTargets(cliCtx *cli.Context) ([]rbTarget, error) {
 	if !cliCtx.Args().Present() {
-		exitCode := 1
-		showCommandHelpAndExit(cliCtx, exitCode)
+		showCommandHelpAndExit(cliCtx, 1)
 	}
-	// Set command flags from context.
 	isForce := cliCtx.Bool("force")
 	isDangerous := cliCtx.Bool("dangerous")
 
-	for _, url := range cliCtx.Args() {
-		if isS3NamespaceRemoval(url) {
-			if isForce && isDangerous {
-				continue
-			}
+	targets := make([]rbTarget, 0, len(cliCtx.Args()))
+	var cErr error
+	for _, raw := range cliCtx.Args() {
+		clnt, err := newClient(raw)
+		if err != nil {
+			errorIf(err.Trace(raw), "Invalid target `%s`.", raw)
+			cErr = exitStatus(globalErrorExitStatus)
+			continue
+		}
+		root := isRbClientRoot(raw, clnt.GetURL())
+		if root && (!isForce || !isDangerous) {
 			fatalIf(errDummy().Trace(),
 				"This operation results in **site-wide** removal of buckets. If you are really sure, retry this command with ‘--force’ and ‘--dangerous’ flags.")
 		}
+		targets = append(targets, rbTarget{raw: raw, client: clnt, root: root})
 	}
+	return targets, cErr
 }
 
 // Return a list of aliased urls of buckets under the passed url
-func listBucketsURLs(ctx context.Context, url string) ([]string, *probe.Error) {
-	clnt, err := newClient(url)
-	if err != nil {
-		return nil, err
+func listBucketsURLs(ctx context.Context, clnt Client, url string) ([]string, *probe.Error) {
+	alias, _ := url2Alias(url)
+	if alias == "" {
+		alias = url
 	}
 	entries, err := clnt.ListBuckets(ctx)
 	if err != nil {
@@ -130,7 +143,7 @@ func listBucketsURLs(ctx context.Context, url string) ([]string, *probe.Error) {
 	}
 	buckets := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		buckets = append(buckets, path.Join(url, entry.URL.Path))
+		buckets = append(buckets, path.Join(alias, entry.URL.Path))
 	}
 	return buckets, nil
 }
@@ -230,15 +243,16 @@ func deleteBucket(ctx context.Context, url string, isForce bool) *probe.Error {
 	return err
 }
 
-// isS3NamespaceRemoval returns true if alias
-// is not qualified by bucket
-func isS3NamespaceRemoval(url string) bool {
-	// clean path for aliases like s3/.
-	// Note: UNC path using / works properly in go 1.9.2 even though it breaks the UNC specification.
-	url = filepath.ToSlash(filepath.Clean(url))
-	// namespace removal applies only for non FS. So filter out if passed url represents a directory
-	_, path := url2Alias(url)
-	return (path == "")
+// Classify against the resolved client URL so ./alias stays a local directory
+// while S3 root spellings (including // segments) and parent climbs to / match
+// what execution actually targets.
+func isRbClientRoot(raw string, u ClientURL) bool {
+	if u.Type == objectStorage {
+		return path.Clean(u.Path) == "/"
+	}
+	clean := filepath.Clean(raw)
+	resolved := filepath.Clean(u.Path)
+	return clean == "." || clean == ".." || filepath.Dir(resolved) == resolved
 }
 
 // mainRemoveBucket is entry point for rb command.
@@ -246,22 +260,17 @@ func mainRemoveBucket(cliCtx *cli.Context) error {
 	ctx, cancelRemoveBucket := context.WithCancel(globalContext)
 	defer cancelRemoveBucket()
 
-	// check 'rb' cli arguments.
-	checkRbSyntax(cliCtx)
-	isForce := cliCtx.Bool("force")
-
 	// Additional command specific theme customization.
 	console.SetColor("RemoveBucket", color.New(color.FgGreen, color.Bold))
 
-	var cErr error
-	for _, targetURL := range cliCtx.Args() {
-		// Instantiate client for URL.
-		clnt, err := newClient(targetURL)
-		if err != nil {
-			errorIf(err.Trace(targetURL), "Invalid target `%s`.", targetURL)
-			cErr = exitStatus(globalErrorExitStatus)
-			continue
-		}
+	targets, cErr := resolveRbTargets(cliCtx)
+	if cErr != nil {
+		return cErr
+	}
+	isForce := cliCtx.Bool("force")
+
+	for _, t := range targets {
+		targetURL, clnt := t.raw, t.client
 		info, err := clnt.Stat(ctx, StatOptions{})
 		if err != nil {
 			switch err.ToGoError().(type) {
@@ -296,8 +305,8 @@ func mainRemoveBucket(cliCtx *cli.Context) error {
 		}
 
 		var bucketsURL []string
-		if isS3NamespaceRemoval(targetURL) {
-			bucketsURL, err = listBucketsURLs(ctx, targetURL)
+		if t.root {
+			bucketsURL, err = listBucketsURLs(ctx, clnt, targetURL)
 			fatalIf(err.Trace(targetURL), "Failed to remove `"+targetURL+"`.")
 		} else {
 			bucketsURL = []string{targetURL}
