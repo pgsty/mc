@@ -121,7 +121,7 @@ Use [Download & Install](https://silo.pgsty.com/download/#client) to choose a cl
 
 ### Go and TLS compatibility
 
-Building the current source requires Go 1.27.4 or later.
+Building the current source requires Go 1.27.5 or later.
 
 Go 1.27 builds require macOS 13 or later. On macOS, builds targeting Go 1.27
 replace Keychain trust with on-disk roots and Go's verifier when either
