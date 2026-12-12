@@ -1615,7 +1615,9 @@ func (c *S3Client) SetAccess(ctx context.Context, bucketPolicy string, isJSON bo
 // listObjectWrapper - select ObjectList mode depending on arguments
 func (c *S3Client) listObjectWrapper(ctx context.Context, bucket, object string, isRecursive bool, timeRef time.Time, withVersions, withDeleteMarkers, metadata bool, maxKeys int, zip bool) <-chan minio.ObjectInfo {
 	if !timeRef.IsZero() || withVersions {
-		return c.listVersions(ctx, bucket, object, ListOptions{Recursive: isRecursive, TimeRef: timeRef, WithOlderVersions: withVersions, WithDeleteMarkers: withDeleteMarkers})
+		return c.listVersions(ctx, bucket, object, ListOptions{
+			Recursive: isRecursive, TimeRef: timeRef, WithOlderVersions: withVersions, WithDeleteMarkers: withDeleteMarkers, Count: maxKeys,
+		})
 	}
 
 	if isGoogle(c.targetURL.Host) {
@@ -1733,14 +1735,18 @@ func (c *S3Client) Stat(ctx context.Context, opts StatOptions) (*ClientContent, 
 			return ctnt, nil
 		}
 
-		// Ignore object missing error but return for other errors
-		if !errors.As(err.ToGoError(), &ObjectMissing{}) && !errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
+		// A current delete marker is itself part of a version listing.
+		// It cannot satisfy an exact body or current-only lookup.
+		if errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
+			if opts.includeVersions && opts.versionID == "" && !opts.headOnly {
+				return ctnt, nil
+			}
+			return nil, probe.NewError(ObjectMissing{opts.timeRef})
+		}
+		if !errors.As(err.ToGoError(), &ObjectMissing{}) {
 			return ctnt, err
 		}
-
-		// when versionID is specified we do not have to perform List() operation
-		// when headOnly is specified we do not have to perform List() operation
-		if (opts.versionID != "" || opts.headOnly) && errors.As(err.ToGoError(), &ObjectMissing{}) || errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
+		if opts.versionID != "" || opts.headOnly {
 			return nil, probe.NewError(ObjectMissing{opts.timeRef})
 		}
 
@@ -1802,7 +1808,8 @@ func (c *S3Client) getObjectStat(ctx context.Context, bucket, object string, opt
 		}
 		if errResponse.Code == "NoSuchKey" {
 			if objectMetadata.IsDeleteMarker {
-				return nil, probe.NewError(ObjectIsDeleteMarker{})
+				objectMetadata.URL = c.targetURL.Clone()
+				return objectMetadata, probe.NewError(ObjectIsDeleteMarker{})
 			}
 			return nil, probe.NewError(ObjectMissing{})
 		}
@@ -1914,9 +1921,16 @@ func rewindObject(ctx context.Context, clnt Client, at time.Time) (*ClientConten
 func (c *S3Client) selectedVersions(ctx context.Context, bucket, prefix string, opts ListOptions) iter.Seq[minio.ObjectInfo] {
 	return func(yield func(minio.ObjectInfo) bool) {
 		exact := opts.versionAction && !opts.Recursive
+		// A history probe can stop at the first entry. Rewind lookups
+		// may skip many newer versions before finding a visible one.
+		maxKeys := 0
+		if opts.TimeRef.IsZero() && opts.WithOlderVersions && opts.WithDeleteMarkers {
+			maxKeys = opts.Count
+		}
 		var skipKey string
 		for v := range c.api.ListObjectsIter(ctx, bucket, minio.ListObjectsOptions{
 			Prefix:       prefix,
+			MaxKeys:      maxKeys,
 			Recursive:    opts.Recursive || exact, // include real keys ending in a slash
 			WithVersions: true,
 			WithMetadata: opts.WithMetadata,

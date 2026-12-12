@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -226,6 +227,30 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 	return size, objects, err
 }
 
+// isDuDir checks the namespace that du will traverse. A historical
+// directory may have no current children or be shadowed by a live object.
+// Probe the literal directory prefix in history, then apply the cutoff
+// only when counting. An explicit trailing slash still permits an empty view.
+func isDuDir(ctx context.Context, target string, history bool) bool {
+	if history {
+		if _, expanded, cfg := mustExpandAlias(target); cfg != nil {
+			// Alias, bucket and explicit directory roots can be listed
+			// directly. Only bare keys need disambiguation.
+			if _, key := url2BucketAndObject(newClientURL(expanded)); key == "" || strings.HasSuffix(key, "/") {
+				return true
+			}
+			_, entry, err := url2Stat(ctx, url2StatOptions{urlStr: target + "/", includeVersions: true})
+			if err != nil && errors.As(err.ToGoError(), &ObjectMissing{}) {
+				return false
+			}
+			fatalIf(err, "Unable to stat `"+target+"`.")
+			return entry.Type.IsDir()
+		}
+	}
+	isDir, _ := isAliasURLDir(ctx, target, nil, time.Time{}, false)
+	return isDir
+}
+
 // main for du command.
 func mainDu(cliCtx *cli.Context) error {
 	if !cliCtx.Args().Present() {
@@ -257,10 +282,8 @@ func mainDu(cliCtx *cli.Context) error {
 	timeRef := parseRewindFlag(cliCtx.String("rewind"))
 
 	var duErr error
-	var isDir bool
 	for _, urlStr := range cliCtx.Args() {
-		isDir, _ = isAliasURLDir(ctx, urlStr, nil, time.Time{}, false)
-		if !isDir {
+		if !isDuDir(ctx, urlStr, withVersions || !timeRef.IsZero()) {
 			fatalIf(errInvalidArgument().Trace(urlStr), fmt.Sprintf("Source `%s` is not a folder. Only folders are supported by 'du' command.", urlStr))
 		}
 

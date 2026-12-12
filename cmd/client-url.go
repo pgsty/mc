@@ -51,6 +51,7 @@ type url2StatOptions struct {
 	fileAttr                bool
 	encKeyDB                map[string][]prefixSSEPair
 	timeRef                 time.Time
+	includeVersions         bool
 	isZip                   bool
 	headOnly                bool
 	incomplete              bool
@@ -219,6 +220,7 @@ func url2Stat(ctx context.Context, opts url2StatOptions) (client Client, content
 		incomplete:         opts.incomplete,
 		sse:                sse,
 		timeRef:            opts.timeRef,
+		includeVersions:    opts.includeVersions,
 		versionID:          opts.versionID,
 		isZip:              opts.isZip,
 		ignoreBucketExists: opts.ignoreBucketExistsCheck,
