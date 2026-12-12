@@ -582,3 +582,25 @@ func TestCopyCancellationDrainsWorkers(t *testing.T) {
 		t.Fatalf("canceled copy left destination: %v", err)
 	}
 }
+
+func TestCopyRejectsConflictingVersionSelectors(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	for _, flags := range [][]string{
+		{"--version-id", "old", "--recursive"},
+		{"-r", "--vid", "old"},
+		{"--version-id", "old", "--rewind", "1d"},
+		{"--version-id="},
+		{"--vid="},
+	} {
+		args := append([]string{"--json", "cp"}, flags...)
+		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/key", "b4/target/")...)
+		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("--version-id")) || requests.Load() != 0 {
+			t.Errorf("flags=%v exit=%d requests=%d stdout=%s stderr=%s", flags, r.exitCode, requests.Load(), r.stdout, r.stderr)
+		}
+	}
+}

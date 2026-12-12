@@ -41,8 +41,11 @@ func checkCopySyntax(cliCtx *cli.Context) {
 	isZip := cliCtx.Bool("zip")
 	versionID := cliCtx.String("version-id")
 
-	if versionID != "" && len(srcURLs) > 1 {
-		fatalIf(errDummy().Trace(cliCtx.Args()...), "Unable to pass --version flag with multiple copy sources arguments.")
+	if versionID == "" && (cliCtx.IsSet("version-id") || cliCtx.IsSet("vid")) {
+		fatalIf(errInvalidArgument().Trace(), "--version-id must not be empty.")
+	}
+	if versionID != "" && (len(srcURLs) > 1 || cliCtx.Bool("recursive") || cliCtx.IsSet("rewind")) {
+		fatalIf(errInvalidArgument().Trace(), "--version-id requires one non-recursive source and cannot be used with --rewind.")
 	}
 
 	if isZip && cliCtx.String("rewind") != "" {
