@@ -18,6 +18,7 @@
 package ilm
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"time"
@@ -81,64 +82,68 @@ func getTransitionDays(rule lifecycle.Rule) int {
 	return int(rule.Transition.Days)
 }
 
+// A single size predicate is stored directly on the filter. Combined
+// predicates live under And. Display the same bounds the editor preserves.
+func sizeBounds(f *lifecycle.Filter) (gt, lt int64) {
+	return cmp.Or(f.ObjectSizeGreaterThan, f.And.ObjectSizeGreaterThan),
+		cmp.Or(f.ObjectSizeLessThan, f.And.ObjectSizeLessThan)
+}
+
+func formatSizeBounds(f *lifecycle.Filter) string {
+	gt, lt := sizeBounds(f)
+	switch {
+	case gt != 0 && lt != 0:
+		return fmt.Sprintf(">%d, <%d", gt, lt)
+	case gt != 0:
+		return fmt.Sprintf(">%d", gt)
+	case lt != 0:
+		return fmt.Sprintf("<%d", lt)
+	}
+	return ""
+}
+
 // ToTables converts a lifecycle.Configuration into its tabular representation.
 func ToTables(cfg *lifecycle.Configuration) []Table {
-	var tierCur tierCurrentTable
-	var tierNoncur tierNoncurrentTable
-	var expCur expirationCurrentTable
-	var expNoncur expirationNoncurrentTable
+	expCur := ruleTable{
+		title:      "Expiration for latest version (Expiration)",
+		daysHeader: "Days to Expire", actionHeader: "Expire DeleteMarker",
+	}
+	expNoncur := ruleTable{
+		title:      "Expiration for older versions (NoncurrentVersionExpiration)",
+		daysHeader: "Days to Expire", actionHeader: "Keep Versions",
+	}
+	tierCur := ruleTable{
+		title:      "Transition for latest version (Transition)",
+		daysHeader: "Days to Tier", actionHeader: "Tier",
+	}
+	tierNoncur := ruleTable{
+		title:      "Transition for older versions (NoncurrentVersionTransition)",
+		daysHeader: "Days to Tier", actionHeader: "Tier",
+	}
 	for _, rule := range cfg.Rules {
-		if !rule.Expiration.IsNull() {
-			expCur = append(expCur, expirationCurrentRow{
-				ID:              rule.ID,
-				Status:          rule.Status,
-				Prefix:          getPrefix(rule),
-				Tags:            getTags(rule),
-				Days:            getExpirationDays(rule),
-				ExpireDelMarker: bool(rule.Expiration.DeleteMarker),
-			})
+		row := ruleRow{
+			id: rule.ID, status: rule.Status,
+			prefix: getPrefix(rule), tags: getTags(rule), size: formatSizeBounds(&rule.RuleFilter),
 		}
-		if !rule.NoncurrentVersionExpiration.IsDaysNull() || rule.NoncurrentVersionExpiration.NewerNoncurrentVersions > 0 {
-			expNoncur = append(expNoncur, expirationNoncurrentRow{
-				ID:           rule.ID,
-				Status:       rule.Status,
-				Prefix:       getPrefix(rule),
-				Tags:         getTags(rule),
-				Days:         int(rule.NoncurrentVersionExpiration.NoncurrentDays),
-				KeepVersions: rule.NoncurrentVersionExpiration.NewerNoncurrentVersions,
-			})
+		if !rule.Expiration.IsNull() {
+			expCur.add(row, getExpirationDays(rule), bool(rule.Expiration.DeleteMarker))
+		}
+		if exp := rule.NoncurrentVersionExpiration; !exp.IsDaysNull() || exp.NewerNoncurrentVersions > 0 {
+			expNoncur.add(row, int(exp.NoncurrentDays), exp.NewerNoncurrentVersions)
 		}
 		if !rule.Transition.IsNull() {
-			tierCur = append(tierCur, tierCurrentRow{
-				ID:     rule.ID,
-				Status: rule.Status,
-				Prefix: getPrefix(rule),
-				Tags:   getTags(rule),
-				Days:   getTransitionDays(rule),
-				Tier:   rule.Transition.StorageClass,
-			})
+			tierCur.add(row, getTransitionDays(rule), rule.Transition.StorageClass)
 		}
-		if !rule.NoncurrentVersionTransition.IsStorageClassEmpty() {
-			tierNoncur = append(tierNoncur, tierNoncurrentRow{
-				ID:     rule.ID,
-				Status: rule.Status,
-				Prefix: getPrefix(rule),
-				Tags:   getTags(rule),
-				Days:   int(rule.NoncurrentVersionTransition.NoncurrentDays),
-				Tier:   rule.NoncurrentVersionTransition.StorageClass,
-			})
+		if tier := rule.NoncurrentVersionTransition; !tier.IsStorageClassEmpty() {
+			tierNoncur.add(row, int(tier.NoncurrentDays), tier.StorageClass)
 		}
 	}
 
-	var table []Table
-	inclTbl := func(tbl Table) {
-		if len(tbl.Rows()) > 0 {
-			table = append(table, tbl)
+	var tables []Table
+	for _, tbl := range []ruleTable{expCur, expNoncur, tierCur, tierNoncur} {
+		if tbl.Len() > 0 {
+			tables = append(tables, tbl)
 		}
 	}
-	inclTbl(expCur)
-	inclTbl(expNoncur)
-	inclTbl(tierCur)
-	inclTbl(tierNoncur)
-	return table
+	return tables
 }

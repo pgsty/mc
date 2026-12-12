@@ -18,7 +18,6 @@
 package ilm
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -438,14 +437,15 @@ func editedFilter(rule *lifecycle.Rule, opts LifecycleOptions) (lifecycle.Filter
 	if prefix != "" {
 		merged.Prefix = &prefix
 	}
+	gt, lt := sizeBounds(f)
 	if opts.ObjectSizeLessThan != nil {
 		merged.ObjectSizeLessThan = opts.ObjectSizeLessThan
-	} else if lt := cmp.Or(f.ObjectSizeLessThan, f.And.ObjectSizeLessThan); lt != 0 {
+	} else if lt != 0 {
 		merged.ObjectSizeLessThan = &lt
 	}
 	if opts.ObjectSizeGreaterThan != nil {
 		merged.ObjectSizeGreaterThan = opts.ObjectSizeGreaterThan
-	} else if gt := cmp.Or(f.ObjectSizeGreaterThan, f.And.ObjectSizeGreaterThan); gt != 0 {
+	} else if gt != 0 {
 		merged.ObjectSizeGreaterThan = &gt
 	}
 

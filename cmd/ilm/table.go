@@ -18,6 +18,8 @@
 package ilm
 
 import (
+	"cmp"
+
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/minio/minio-go/v7/pkg/lifecycle"
 )
@@ -67,140 +69,46 @@ func (f LsFilter) Apply(rules []lifecycle.Rule) []lifecycle.Rule {
 	return rules
 }
 
-type expirationCurrentRow struct {
-	ID              string
-	Status          string
-	Prefix          string
-	Tags            string
-	Days            int
-	ExpireDelMarker bool
+// All four actions share the same filter columns. Decide whether to show
+// size per table, so unrelated actions keep their usual compact layout.
+type ruleTable struct {
+	title, daysHeader, actionHeader string
+	rows                            []ruleRow
+	showSize                        bool
 }
 
-type expirationCurrentTable []expirationCurrentRow
-
-func (e expirationCurrentTable) Len() int {
-	return len(e)
+type ruleRow struct {
+	id, status, prefix, tags, size string
+	days                           int
+	action                         any // delete-marker flag, number of versions to keep, or tier
 }
 
-func (e expirationCurrentTable) Title() string {
-	return "Expiration for latest version (Expiration)"
+func (t *ruleTable) add(row ruleRow, days int, action any) {
+	row.days, row.action = days, action
+	t.rows = append(t.rows, row)
+	t.showSize = t.showSize || row.size != ""
 }
 
-func (e expirationCurrentTable) Rows() (rows []table.Row) {
-	for _, row := range e {
-		if row.Prefix == "" {
-			row.Prefix = "-"
-		}
-		if row.Tags == "" {
-			row.Tags = "-"
-		}
-		rows = append(rows, table.Row{row.ID, row.Status, row.Prefix, row.Tags, row.Days, row.ExpireDelMarker})
+func (t ruleTable) Len() int { return len(t.rows) }
+
+func (t ruleTable) Title() string { return t.title }
+
+func (t ruleTable) ColumnHeaders() table.Row {
+	headers := table.Row{"ID", "Status", "Prefix", "Tags"}
+	if t.showSize {
+		headers = append(headers, "Size (B)")
 	}
-	return rows
+	return append(headers, t.daysHeader, t.actionHeader)
 }
 
-func (e expirationCurrentTable) ColumnHeaders() (headers table.Row) {
-	return table.Row{"ID", "Status", "Prefix", "Tags", "Days to Expire", "Expire DeleteMarker"}
-}
-
-type expirationNoncurrentTable []expirationNoncurrentRow
-
-type expirationNoncurrentRow struct {
-	ID           string
-	Status       string
-	Prefix       string
-	Tags         string
-	Days         int
-	KeepVersions int
-}
-
-func (e expirationNoncurrentTable) Len() int {
-	return len(e)
-}
-
-func (e expirationNoncurrentTable) Title() string {
-	return "Expiration for older versions (NoncurrentVersionExpiration)"
-}
-
-func (e expirationNoncurrentTable) Rows() (rows []table.Row) {
-	for _, row := range e {
-		if row.Prefix == "" {
-			row.Prefix = "-"
+func (t ruleTable) Rows() []table.Row {
+	rows := make([]table.Row, 0, len(t.rows))
+	for _, row := range t.rows {
+		values := table.Row{row.id, row.status, cmp.Or(row.prefix, "-"), cmp.Or(row.tags, "-")}
+		if t.showSize {
+			values = append(values, cmp.Or(row.size, "-"))
 		}
-		if row.Tags == "" {
-			row.Tags = "-"
-		}
-		rows = append(rows, table.Row{row.ID, row.Status, row.Prefix, row.Tags, row.Days, row.KeepVersions})
-	}
-	return rows
-}
-
-func (e expirationNoncurrentTable) ColumnHeaders() (headers table.Row) {
-	return table.Row{"ID", "Status", "Prefix", "Tags", "Days to Expire", "Keep Versions"}
-}
-
-type tierCurrentTable []tierCurrentRow
-
-type tierCurrentRow struct {
-	ID     string
-	Status string
-	Prefix string
-	Tags   string
-	Days   int
-	Tier   string
-}
-
-func (t tierCurrentTable) Len() int {
-	return len(t)
-}
-
-func (t tierCurrentTable) Title() string {
-	return "Transition for latest version (Transition)"
-}
-
-func (t tierCurrentTable) ColumnHeaders() (headers table.Row) {
-	return table.Row{"ID", "Status", "Prefix", "Tags", "Days to Tier", "Tier"}
-}
-
-func (t tierCurrentTable) Rows() (rows []table.Row) {
-	for _, row := range t {
-		if row.Prefix == "" {
-			row.Prefix = "-"
-		}
-		if row.Tags == "" {
-			row.Tags = "-"
-		}
-		rows = append(rows, table.Row{row.ID, row.Status, row.Prefix, row.Tags, row.Days, row.Tier})
-	}
-	return rows
-}
-
-type (
-	tierNoncurrentTable []tierNoncurrentRow
-	tierNoncurrentRow   tierCurrentRow
-)
-
-func (t tierNoncurrentTable) Len() int {
-	return len(t)
-}
-
-func (t tierNoncurrentTable) Title() string {
-	return "Transition for older versions (NoncurrentVersionTransition)"
-}
-
-func (t tierNoncurrentTable) ColumnHeaders() table.Row {
-	return table.Row{"ID", "Status", "Prefix", "Tags", "Days to Tier", "Tier"}
-}
-
-func (t tierNoncurrentTable) Rows() (rows []table.Row) {
-	for _, row := range t {
-		if row.Prefix == "" {
-			row.Prefix = "-"
-		}
-		if row.Tags == "" {
-			row.Tags = "-"
-		}
-		rows = append(rows, table.Row{row.ID, row.Status, row.Prefix, row.Tags, row.Days, row.Tier})
+		rows = append(rows, append(values, row.days, row.action))
 	}
 	return rows
 }
