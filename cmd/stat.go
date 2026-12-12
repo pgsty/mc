@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -184,6 +185,7 @@ func parseStat(c *ClientContent) statMessage {
 	}()
 	content.Size = c.Size
 	content.VersionID = c.VersionID
+	content.DeleteMarker = c.IsDeleteMarker
 	content.Key = getKey(c)
 	content.Metadata = c.Metadata
 	content.ETag = strings.TrimPrefix(c.ETag, "\"")
@@ -331,30 +333,33 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 			return errTargetNotFound(targetURL).Trace(url, standardizedURL)
 		}
 
-		statOpts := url2StatOptions{
-			urlStr: url, versionID: content.VersionID,
-			fileAttr: true, encKeyDB: encKeyDB,
-		}
-		// The listing already applied the cutoff. Rewinding again would
-		// select the newest matching version for every row of this key.
-		if content.VersionID == "" || content.IsDeleteMarker {
-			statOpts.timeRef = timeRef
-		}
-		if content.IsDeleteMarker && content.Type.IsDir() {
-			// Preserve the prefix lookup for delete markers on slash keys.
-			statOpts.versionID = ""
-		}
-		_, stat, err := url2Stat(ctx, statOpts)
-		if err != nil {
-			return err.Trace(url)
+		var stat *ClientContent
+		if includeOlderVersions && content.IsDeleteMarker {
+			// S3 rejects HEAD on delete markers. Trim the listed path on a copy.
+			marker := *content
+			stat = &marker
+		} else {
+			statOpts := url2StatOptions{urlStr: url, fileAttr: true, encKeyDB: encKeyDB}
+			// The listing already applied the cutoff to ordinary versions.
+			// A plain rewind still needs the missing-object lookup for a marker.
+			if content.VersionID != "" && !content.IsDeleteMarker {
+				statOpts.versionID = content.VersionID
+			} else {
+				statOpts.timeRef = timeRef
+			}
+			_, stat, err = url2Stat(ctx, statOpts)
+			if err != nil {
+				return err.Trace(url)
+			}
 		}
 
-		// Convert any os specific delimiters to "/".
 		contentURL := filepath.ToSlash(stat.URL.Path)
-		prefixPath = filepath.ToSlash(prefixPath)
-		// Trim prefix path from the content path.
-		contentURL = strings.TrimPrefix(contentURL, prefixPath)
-		stat.URL.Path = contentURL
+		prefix := filepath.ToSlash(prefixPath)
+		if includeOlderVersions && contentURL == prefix {
+			// Keep the same name for every version of the prefix itself.
+			prefix, _ = path.Split(strings.TrimSuffix(prefix, "/"))
+		}
+		stat.URL.Path = strings.TrimPrefix(contentURL, prefix)
 
 		printMsg(parseStat(stat))
 	}
