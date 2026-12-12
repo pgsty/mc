@@ -20,7 +20,6 @@ package cmd
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -92,20 +91,22 @@ type undoMessage struct {
 	Key            string `json:"key,omitempty"`
 	VersionID      string `json:"versionId,omitempty"`
 	IsDeleteMarker bool   `json:"isDeleteMarker,omitempty"`
+	DryRun         bool   `json:"dryRun,omitempty"`
 }
 
 // String colorized string message.
 func (c undoMessage) String() string {
-	var msg string
-	fmt.Print(color.GreenString("\u2713 "))
 	yellow := color.New(color.FgYellow).SprintFunc()
+	var msg string
 	if c.IsDeleteMarker {
-		msg += "Last " + color.RedString("delete") + " of `" + yellow(c.Key) + "` is reverted"
+		msg = color.RedString("delete") + " of `" + yellow(c.Key) + "`"
 	} else {
-		msg += "Last " + color.BlueString("upload") + " of `" + yellow(c.Key) + "` (vid=" + c.VersionID + ") is reverted"
+		msg = color.BlueString("upload") + " of `" + yellow(c.Key) + "` (vid=" + c.VersionID + ")"
 	}
-	msg += "."
-	return msg
+	if c.DryRun {
+		return "DRYRUN: Would revert last " + msg + "."
+	}
+	return color.GreenString("\u2713 ") + "Last " + msg + " is reverted."
 }
 
 // JSON jsonified content message.
@@ -146,58 +147,75 @@ func parseUndoSyntax(ctx *cli.Context) (targetAliasedURL string, last int, recur
 	return
 }
 
-func undoLastNOperations(ctx context.Context, clnt Client, objectVersions []*ClientContent, last int, dryRun bool) (exitErr error) {
-	if last == 0 {
-		return
+// undoVersions handles one batch of versions for a single key.
+func undoVersions(ctx context.Context, clnt Client, versions []*ClientContent, dryRun bool) (exitErr error) {
+	prefixPath := filepath.ToSlash(clnt.GetURL().Path)
+	prefixPath = strings.TrimPrefix(prefixPath[:strings.LastIndex(prefixPath, "/")+1], "./")
+	printVersion := func(v *ClientContent) {
+		key := strings.TrimPrefix(filepath.ToSlash(v.URL.Path), prefixPath)
+		printMsg(undoMessage{
+			Key:            getOSDependantKey(key, v.Type.IsDir()),
+			URL:            v.URL.String(),
+			VersionID:      v.VersionID,
+			IsDeleteMarker: v.IsDeleteMarker,
+			DryRun:         dryRun,
+		})
+	}
+	if dryRun {
+		for _, v := range versions {
+			printVersion(v)
+		}
+		return nil
 	}
 
-	sortObjectVersions(objectVersions)
-
-	if len(objectVersions) > last {
-		objectVersions = objectVersions[:last]
+	// The SDK can return successes before errors, regardless of request order.
+	// Close the bounded input up front so cancellation cannot strand a sender.
+	bucket, key := url2BucketAndObject(&versions[0].URL)
+	pending := make(map[string]*ClientContent, len(versions))
+	input := make(chan *ClientContent, len(versions))
+	for _, v := range versions {
+		if v.VersionID == "" {
+			errorIf(probe.NewError(errors.New("missing version ID")), "Unable to undo `%s`.", key)
+			return exitStatus(globalErrorExitStatus)
+		}
+		pending[v.VersionID] = v
+		input <- v
 	}
+	close(input)
 
-	contentCh := make(chan *ClientContent)
-	resultCh := clnt.Remove(ctx, false, false, false, false, contentCh)
-
-	prefixPath := clnt.GetURL().Path
-	prefixPath = filepath.ToSlash(prefixPath)
-	if !strings.HasSuffix(prefixPath, "/") {
-		prefixPath = prefixPath[:strings.LastIndex(prefixPath, "/")+1]
-	}
-	prefixPath = strings.TrimPrefix(prefixPath, "./")
-
-	go func() {
-		for _, objectVersion := range objectVersions {
-			if !dryRun {
-				contentCh <- objectVersion
+	for result := range clnt.Remove(ctx, false, false, false, false, input) {
+		id := result.ObjectVersionID
+		if id == "" && result.DeleteMarker {
+			id = result.DeleteMarkerVersionID
+		}
+		v := pending[id]
+		if result.BucketName != bucket || result.ObjectName != key || v == nil || (result.DeleteMarker && !v.IsDeleteMarker) {
+			if result.Err == nil {
+				result.Err = probe.NewError(errors.New("unexpected version removal result"))
 			}
-
-			// Convert any os specific delimiters to "/".
-			contentURL := filepath.ToSlash(objectVersion.URL.Path)
-			// Trim prefix path from the content path.
-			keyName := strings.TrimPrefix(contentURL, prefixPath)
-
-			printMsg(undoMessage{
-				Status:         "success",
-				Key:            getOSDependantKey(keyName, objectVersion.Type.IsDir()),
-				URL:            objectVersion.URL.String(),
-				VersionID:      objectVersion.VersionID,
-				IsDeleteMarker: objectVersion.IsDeleteMarker,
-			})
-
+			errorIf(result.Err.Trace(), "Unable to undo `%s`.", key)
+			exitErr = exitStatus(globalErrorExitStatus)
+			continue
 		}
-		close(contentCh)
-	}()
-
-	for result := range resultCh {
+		delete(pending, id)
 		if result.Err != nil {
-			errorIf(result.Err.Trace(), "Unable to undo")
-			exitErr = exitStatus(globalErrorExitStatus) // Set the exit status.
+			errorIf(result.Err.Trace(), "Unable to undo `%s` (versionId=%s).", key, id)
+			exitErr = exitStatus(globalErrorExitStatus)
+			continue
 		}
+		printVersion(v)
 	}
 
-	return
+	// Some per-version errors (e.g. NoSuchVersion) are omitted by the SDK.
+	if len(pending) != 0 && exitErr == nil {
+		for _, v := range versions {
+			if pending[v.VersionID] != nil {
+				errorIf(probe.NewError(errors.New("version removal was not confirmed")), "Unable to undo `%s` (versionId=%s).", key, v.VersionID)
+			}
+		}
+		exitErr = exitStatus(globalErrorExitStatus)
+	}
+	return exitErr
 }
 
 func undoURL(ctx context.Context, aliasedURL string, last int, recursive, dryRun bool, action string) (exitErr error) {
@@ -206,12 +224,24 @@ func undoURL(ctx context.Context, aliasedURL string, last int, recursive, dryRun
 
 	alias, _, _ := mustExpandAlias(aliasedURL)
 
+	// S3 lists each key newest first. Keep at most one DeleteObjects request
+	// in memory, even for a key with a long version history.
+	const maxDeleteObjects = 1000
 	var (
-		lastObjectPath        string
-		perObjectVersions     []*ClientContent
-		atLeastOneUndoApplied bool
+		lastObjectPath string
+		versions       []*ClientContent
+		remaining      int
+		found          bool
 	)
-	remove := true
+	flush := func() {
+		if len(versions) == 0 {
+			return
+		}
+		if err := undoVersions(ctx, clnt, versions, dryRun); err != nil {
+			exitErr = err
+		}
+		versions = versions[:0]
+	}
 	for content := range clnt.List(ctx, ListOptions{
 		Recursive:         recursive,
 		WithOlderVersions: true,
@@ -232,31 +262,26 @@ func undoURL(ctx context.Context, aliasedURL string, last int, recursive, dryRun
 			}
 		}
 		if lastObjectPath != content.URL.Path {
-			// Print any object in the current list before reinitializing it
-			if remove {
-				exitErr = undoLastNOperations(ctx, clnt, perObjectVersions, last, dryRun)
-			}
-			remove = true
+			flush()
 			lastObjectPath = content.URL.Path
-			perObjectVersions = []*ClientContent{}
+			remaining = last
+			if content.IsLatest && ((action == actionDelete && !content.IsDeleteMarker) || (action == actionPut && content.IsDeleteMarker)) {
+				remaining = 0
+			}
 		}
-		if !remove {
+		if remaining == 0 {
 			continue
 		}
-		if (content.IsLatest && action == actionDelete && !content.IsDeleteMarker) || (content.IsLatest && action == actionPut && content.IsDeleteMarker) {
-			remove = false
-			continue
+		if len(versions) == maxDeleteObjects {
+			flush()
 		}
-		perObjectVersions = append(perObjectVersions, content)
-		atLeastOneUndoApplied = true
+		versions = append(versions, content)
+		remaining--
+		found = true
 	}
+	flush()
 
-	// Undo the remaining versions found if any
-	if len(perObjectVersions) > 0 && remove {
-		exitErr = undoLastNOperations(ctx, clnt, perObjectVersions, last, dryRun)
-	}
-
-	if !atLeastOneUndoApplied {
+	if !found {
 		errorIf(errDummy().Trace(clnt.GetURL().String()), "Unable to find any object version to undo.")
 		exitErr = exitStatus(globalErrorExitStatus) // Set the exit status.
 	}
