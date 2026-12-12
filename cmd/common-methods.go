@@ -272,7 +272,7 @@ func getAllMetadata(ctx context.Context, sourceAlias, sourceURLStr string, srcSS
 		return nil, err.Trace(sourceAlias, sourceURLStr)
 	}
 
-	st, err := sourceClnt.Stat(ctx, StatOptions{preserve: true, sse: srcSSE})
+	st, err := sourceClnt.Stat(ctx, StatOptions{preserve: true, sse: srcSSE, versionID: urls.SourceContent.VersionID})
 	if err != nil {
 		return nil, err.Trace(sourceAlias, sourceURLStr)
 	}
@@ -372,9 +372,21 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			metadata[http.CanonicalHeaderKey(k)] = v
 		}
 
-		// Get userMetadata from target content as well
-		for k, v := range uploadOpts.urls.TargetContent.UserMetadata {
-			metadata[http.CanonicalHeaderKey(k)] = v
+		// CopyObject strips X-Amz-Meta- before merging keys. Remove the
+		// other spelling so map iteration cannot undo an explicit --attr.
+		const prefix = "X-Amz-Meta-"
+		attrs := uploadOpts.urls.TargetContent.UserMetadata
+		for k, v := range attrs {
+			key := http.CanonicalHeaderKey(k)
+			if bare, ok := strings.CutPrefix(key, prefix); ok {
+				delete(metadata, bare)
+			} else {
+				if _, explicit := attrs[prefix+key]; explicit {
+					continue
+				}
+				delete(metadata, prefix+key)
+			}
+			metadata[key] = v
 		}
 
 		sourcePath := mirrorKey(sourceURL, sourceURL.Path)

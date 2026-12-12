@@ -604,3 +604,60 @@ func TestCopyRejectsConflictingVersionSelectors(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyPreserveSelectedVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("--preserve is not supported on Windows")
+	}
+	for _, tc := range []struct{ attr, want string }{
+		{"", "v1"},
+		{"rev=override", "override"},
+		{"X-Amz-Meta-Rev=override", "override"},
+		{"rev=short;X-Amz-Meta-Rev=explicit", "explicit"},
+	} {
+		t.Run("attr="+tc.attr, func(t *testing.T) {
+			var copies atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				switch {
+				case r.URL.Query().Has("object-lock"):
+					_, _ = io.WriteString(w, "<ObjectLockConfiguration/>")
+				case r.URL.Query().Has("list-type"):
+					_, _ = io.WriteString(w, "<ListBucketResult/>")
+				case r.Method == http.MethodHead && r.URL.Path == "/bucket/source":
+					w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+					w.Header().Set("Content-Length", "5")
+					w.Header().Set("ETag", `"etag"`)
+					w.Header().Set("X-Amz-Meta-Rev", "v1")
+					if r.URL.Query().Get("versionId") != "old" {
+						t.Errorf("metadata lookup lost version ID: %s", r.URL)
+						w.Header().Set("X-Amz-Meta-Rev", "v2")
+						w.Header().Set("X-Amz-Meta-Onlynew", "yes")
+					}
+				case r.Method == http.MethodHead && r.URL.Path == "/bucket/target":
+					w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+					w.WriteHeader(http.StatusNotFound)
+				case r.Method == http.MethodPut && r.URL.Path == "/bucket/target":
+					copies.Add(1)
+					src := r.Header.Get("X-Amz-Copy-Source")
+					if !strings.HasSuffix(src, "bucket/source?versionId=old") || r.Header.Get("X-Amz-Meta-Rev") != tc.want || r.Header.Get("X-Amz-Meta-Onlynew") != "" {
+						t.Errorf("copy source=%q rev=%q onlynew=%q", src, r.Header.Get("X-Amz-Meta-Rev"), r.Header.Get("X-Amz-Meta-Onlynew"))
+					}
+					_, _ = io.WriteString(w, `<CopyObjectResult><ETag>"etag"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			args := []string{"--json", "cp", "-a", "--version-id", "old"}
+			if tc.attr != "" {
+				args = append(args, "--attr", tc.attr)
+			}
+			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/source", "b4/bucket/target")...)
+			if r.exitCode != 0 || copies.Load() != 1 {
+				t.Fatalf("exit=%d copies=%d stdout=%s stderr=%s", r.exitCode, copies.Load(), r.stdout, r.stderr)
+			}
+		})
+	}
+}
