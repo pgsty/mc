@@ -153,16 +153,7 @@ func parseTagListSyntax(ctx *cli.Context) (targetURL, versionID string, timeRef 
 	}
 
 	targetURL = ctx.Args().Get(0)
-	versionID = ctx.String("version-id")
-	withVersions = ctx.Bool("versions")
-	rewind := ctx.String("rewind")
-	recursive = ctx.Bool("recursive")
-
-	if versionID != "" && rewind != "" {
-		fatalIf(errDummy().Trace(), "You cannot specify both --version-id and --rewind flags at the same time")
-	}
-
-	timeRef = parseRewindFlag(rewind)
+	versionID, timeRef, withVersions, recursive = parseTagVersionFlags(ctx)
 	return
 }
 
@@ -210,9 +201,6 @@ func mainListTag(cliCtx *cli.Context) error {
 	console.SetColor("NoTags", color.New(color.FgRed))
 
 	targetURL, versionID, timeRef, withVersions, recursive := parseTagListSyntax(cliCtx)
-	if timeRef.IsZero() && withVersions {
-		timeRef = time.Now().UTC()
-	}
 
 	clnt, err := newClient(targetURL)
 	fatalIf(err, "Unable to initialize target "+targetURL)

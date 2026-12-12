@@ -18,6 +18,8 @@
 package cmd
 
 import (
+	"time"
+
 	"github.com/minio/cli"
 )
 
@@ -40,4 +42,27 @@ var tagCmd = cli.Command{
 func mainTag(ctx *cli.Context) error {
 	commandNotFound(ctx, tagSubcommands)
 	return nil
+}
+
+func parseTagVersionFlags(ctx *cli.Context) (versionID string, timeRef time.Time, withVersions, recursive bool) {
+	versionID = ctx.String("version-id")
+	withVersions = ctx.Bool("versions")
+	recursive = ctx.Bool("recursive")
+	rewind := ctx.String("rewind")
+
+	if ctx.IsSet("version-id") && versionID == "" {
+		fatalIf(errInvalidArgument(), "--version-id cannot be empty.")
+	}
+	if ctx.IsSet("rewind") && rewind == "" {
+		fatalIf(errInvalidArgument(), "--rewind cannot be empty.")
+	}
+	if versionID != "" && (recursive || withVersions || rewind != "") {
+		fatalIf(errInvalidArgument(), "Cannot use --version-id with --recursive, --versions, or --rewind.")
+	}
+
+	timeRef = parseRewindFlag(rewind)
+	if timeRef.IsZero() && withVersions {
+		timeRef = time.Now().UTC()
+	}
+	return
 }

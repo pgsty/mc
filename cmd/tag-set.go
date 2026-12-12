@@ -126,21 +126,12 @@ func parseSetTagSyntax(ctx *cli.Context) (targetURL, versionID string, timeRef t
 
 	targetURL = ctx.Args().Get(0)
 	tags = ctx.Args().Get(1)
-	versionID = ctx.String("version-id")
-	withVersions = ctx.Bool("versions")
-	rewind := ctx.String("rewind")
-	recursive = ctx.Bool("recursive")
+	versionID, timeRef, withVersions, recursive = parseTagVersionFlags(ctx)
 	excludeFolders = ctx.Bool("exclude-folders")
-
-	if versionID != "" && (rewind != "" || withVersions) {
-		fatalIf(errDummy().Trace(), "You cannot specify both --version-id and --rewind or --versions flags at the same time")
-	}
 
 	if excludeFolders && !recursive {
 		fatalIf(errDummy().Trace(), "'--exclude-folders' must be used with --recursive only")
 	}
-
-	timeRef = parseRewindFlag(rewind)
 	return
 }
 
@@ -180,9 +171,6 @@ func mainSetTag(cliCtx *cli.Context) error {
 	console.SetColor("List", color.New(color.FgGreen))
 
 	targetURL, versionID, timeRef, withVersions, tags, recursive, excludeFolders := parseSetTagSyntax(cliCtx)
-	if timeRef.IsZero() && withVersions {
-		timeRef = time.Now().UTC()
-	}
 
 	clnt, err := newClient(targetURL)
 	fatalIf(err.Trace(cliCtx.Args()...), "Unable to initialize target "+targetURL)

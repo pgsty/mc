@@ -119,16 +119,7 @@ func parseRemoveTagSyntax(ctx *cli.Context) (targetURL, versionID string, timeRe
 	}
 
 	targetURL = ctx.Args().Get(0)
-	versionID = ctx.String("version-id")
-	withVersions = ctx.Bool("versions")
-	rewind := ctx.String("rewind")
-	recursive = ctx.Bool("recursive")
-
-	if versionID != "" && (rewind != "" || withVersions) {
-		fatalIf(errDummy().Trace(), "You cannot specify both --version-id and --rewind or --versions flags at the same time")
-	}
-
-	timeRef = parseRewindFlag(rewind)
+	versionID, timeRef, withVersions, recursive = parseTagVersionFlags(ctx)
 	return
 }
 
@@ -169,9 +160,6 @@ func mainRemoveTag(cliCtx *cli.Context) error {
 	console.SetColor("Remove", color.New(color.FgGreen))
 
 	targetURL, versionID, timeRef, withVersions, recursive := parseRemoveTagSyntax(cliCtx)
-	if timeRef.IsZero() && withVersions {
-		timeRef = time.Now().UTC()
-	}
 
 	clnt, pErr := newClient(targetURL)
 	fatalIf(pErr, "Unable to initialize target "+targetURL)
