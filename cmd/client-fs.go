@@ -868,6 +868,18 @@ func isSysErrNotEmpty(err error) bool {
 
 // deleteFile removes the requested path, then prunes empty parents within basePath.
 func deleteFile(basePath, deletePath string) error {
+	// Some callers arrive without a prior stat. Never pass a symlink
+	// with a trailing separator to Remove: it can delete the referent.
+	if len(deletePath) > 0 && os.IsPathSeparator(deletePath[len(deletePath)-1]) {
+		entry, _, err := removalEntry(deletePath)
+		if os.IsNotExist(err) {
+			return nil // already pruned
+		}
+		if err != nil {
+			return err
+		}
+		deletePath = entry
+	}
 	if err := os.Remove(deletePath); err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -894,6 +906,48 @@ func deleteFile(basePath, deletePath string) error {
 		return nil
 	}
 	return err
+}
+
+// removalEntry preserves the distinction between a link and a directory.
+// Strip only trailing separators. Cleaning the whole path can change
+// which entry it denotes when a parent component is a symlink.
+func removalEntry(name string) (string, os.FileInfo, error) {
+	entry := name
+	rootLen := len(filepath.VolumeName(name)) + 1
+	for len(entry) > rootLen && os.IsPathSeparator(entry[len(entry)-1]) {
+		entry = entry[:len(entry)-1]
+	}
+	info, err := os.Lstat(entry)
+	if err == nil && entry != name && !info.IsDir() {
+		err = &os.PathError{Op: "remove", Path: name, Err: syscall.ENOTDIR}
+	}
+	return entry, info, err
+}
+
+func (f *fsClient) statRemoval(name string) (*ClientContent, *probe.Error) {
+	_, info, err := removalEntry(name)
+	if err != nil {
+		return nil, f.toClientError(err, name)
+	}
+	return &ClientContent{URL: f.GetURL(), Time: info.ModTime(), Type: info.Mode(), Size: info.Size()}, nil
+}
+
+// A non-recursive preview can reject a non-empty directory by reading a
+// single name. Actual removal still uses the filesystem's atomic check.
+func checkEmptyRemovalDir(name string) error {
+	dir, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	_, err = dir.Readdirnames(1)
+	if err == io.EOF {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return &os.PathError{Op: "remove", Path: name, Err: syscall.ENOTEMPTY}
 }
 
 // Remove - remove entry read from clientContent channel.

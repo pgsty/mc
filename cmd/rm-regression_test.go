@@ -140,14 +140,37 @@ func TestRmNonEmptyLocalDirectoryCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, target := range []string{dir, dir + string(filepath.Separator)} {
-		result := runCLI(t, "", nil, "--json", "rm", target)
-		var msg errorMessageWrapper
-		if err := json.Unmarshal(result.stdout, &msg); err != nil || result.exitCode != 1 ||
-			msg.Status != "error" || !strings.Contains(msg.Error.Message, target) || msg.Error.Cause.Message == "" {
-			t.Errorf("target=%q exit=%d stdout=%s stderr=%s", target, result.exitCode, result.stdout, result.stderr)
+		for _, flags := range [][]string{nil, {"--dry-run"}, {"--fake"}, {"--force", "--purge", "--dry-run"}, {"--force", "--purge"}} {
+			args := append([]string{"--json", "rm"}, flags...)
+			result := runCLI(t, "", nil, append(args, target)...)
+			var msg errorMessageWrapper
+			if err := json.Unmarshal(result.stdout, &msg); err != nil || result.exitCode != 1 ||
+				msg.Status != "error" || !strings.Contains(msg.Error.Message, target) || msg.Error.Cause.Message == "" {
+				t.Errorf("target=%q flags=%v exit=%d stdout=%s stderr=%s", target, flags, result.exitCode, result.stdout, result.stderr)
+			}
+			if data, err := os.ReadFile(child); err != nil || string(data) != "keep" {
+				t.Fatalf("target=%q child=%q error=%v", target, data, err)
+			}
 		}
-		if data, err := os.ReadFile(child); err != nil || string(data) != "keep" {
-			t.Fatalf("target=%q child=%q error=%v", target, data, err)
+	}
+
+	// The age filter removes this directory from the plan before probing.
+	if r := runCLI(t, "", nil, "--json", "rm", "--dry-run", "--older-than=7d", dir); r.exitCode != 0 || len(r.stdout) != 0 {
+		t.Fatalf("filtered: exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+	}
+
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.Mkdir(empty, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{empty, empty + string(filepath.Separator), child} {
+		r := runCLI(t, "", nil, "--json", "rm", "--dry-run", target)
+		var msg rmMessage
+		if err := json.Unmarshal(r.stdout, &msg); err != nil || r.exitCode != 0 || !msg.DryRun || msg.Status != "success" {
+			t.Errorf("target=%q exit=%d stdout=%s stderr=%s", target, r.exitCode, r.stdout, r.stderr)
+		}
+		if _, err := os.Stat(target); err != nil {
+			t.Errorf("preview changed %q: %v", target, err)
 		}
 	}
 }
@@ -1122,6 +1145,109 @@ func TestRmVersionSelectionAndReceipts(t *testing.T) {
 				}
 				if len(seen) != len(tc.want) {
 					t.Fatalf("missing receipts, got %s want %v", r.stdout, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalRemoveTrailingSlash(t *testing.T) {
+	dir := t.TempDir()
+	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create symlink: %v", err)
+		}
+		t.Fatal(err)
+	}
+	// Other callers of Remove may not have run the CLI preflight.
+	for _, name := range []string{link, target} {
+		path := name + string(filepath.Separator)
+		if err := deleteFile(path, path); (err == nil) != (name == target) {
+			t.Fatalf("deleteFile(%q): %v", path, err)
+		}
+		if name == link {
+			if _, err := os.Stat(link); err != nil {
+				t.Fatalf("link or referent removed: %v", err)
+			}
+		}
+	}
+}
+
+func TestRmLocalSymlinkTarget(t *testing.T) {
+	for _, kind := range []string{"empty directory", "nonempty directory", "file", "dangling"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			target, link := filepath.Join(root, "target"), filepath.Join(root, "link")
+			var keep string
+			switch kind {
+			case "empty directory", "nonempty directory":
+				if err := os.Mkdir(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "nonempty directory" {
+					keep = filepath.Join(target, "child")
+				}
+			case "file":
+				keep = target
+			}
+			if keep != "" {
+				if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(target, link); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("cannot create symlink: %v", err)
+				}
+				t.Fatal(err)
+			}
+			check := func(removed bool) {
+				t.Helper()
+				info, err := os.Lstat(link)
+				if removed && !os.IsNotExist(err) || !removed && (err != nil || info.Mode()&os.ModeSymlink == 0) {
+					t.Fatalf("link removed=%t, info=%v err=%v", removed, info, err)
+				}
+				if _, err := os.Stat(target); (kind == "dangling") != os.IsNotExist(err) {
+					t.Fatalf("referent changed: %v", err)
+				}
+				if keep != "" {
+					if data, err := os.ReadFile(keep); err != nil || string(data) != "keep" {
+						t.Fatalf("referent data=%q err=%v", data, err)
+					}
+				}
+			}
+			for _, flags := range [][]string{{"--force", "--purge", "--dry-run"}, {"--force", "--purge"}} {
+				args := append([]string{"--json", "rm"}, flags...)
+				r := runCLI(t, "", nil, append(args, link+string(filepath.Separator))...)
+				if r.exitCode != 1 {
+					t.Errorf("flags=%v exit=%d stdout=%s stderr=%s", flags, r.exitCode, r.stdout, r.stderr)
+				}
+				check(false)
+			}
+			for _, slash := range []bool{true, false} {
+				for _, preview := range []bool{true, false} {
+					args := []string{"--json", "rm"}
+					if preview {
+						args = append(args, "--dry-run")
+					}
+					path := link
+					if slash {
+						path += string(filepath.Separator)
+					}
+					r := runCLI(t, "", nil, append(args, path)...)
+					if (r.exitCode != 0) != slash {
+						t.Errorf("slash=%t preview=%t exit=%d stdout=%s stderr=%s", slash, preview, r.exitCode, r.stdout, r.stderr)
+					} else if !slash {
+						var msg rmMessage
+						if err := json.Unmarshal(r.stdout, &msg); err != nil || msg.Status != "success" || msg.DryRun != preview || filepath.Base(msg.Key) != "link" || os.IsPathSeparator(msg.Key[len(msg.Key)-1]) {
+							t.Errorf("wrong link receipt %s: %v", r.stdout, err)
+						}
+					}
+					check(!slash && !preview)
 				}
 			}
 		})

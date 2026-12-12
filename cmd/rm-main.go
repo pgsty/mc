@@ -338,7 +338,8 @@ func removeSingle(url string, opts removeOpts) error {
 	)
 
 	targetAlias, targetURL, _ := mustExpandAlias(url)
-	if opts.isForceDel && opts.isFake {
+	isPurge := opts.isForceDel && newClientURL(targetURL).Type == objectStorage
+	if isPurge && opts.isFake {
 		// Purge operates on the requested prefix, which need not have a HEAD
 		// result of its own. Preview that target without issuing a deletion.
 		printMsg(rmMessage{Key: url, DryRun: true})
@@ -351,7 +352,7 @@ func removeSingle(url string, opts removeOpts) error {
 		return exitStatus(globalErrorExitStatus)
 	}
 
-	if !opts.isForceDel {
+	if !isPurge {
 		var content *ClientContent
 		if !opts.timeRef.IsZero() {
 			content, pErr = rewindObject(ctx, clnt, opts.timeRef)
@@ -361,21 +362,19 @@ func removeSingle(url string, opts removeOpts) error {
 				return exitStatus(globalErrorExitStatus)
 			}
 			versionID = content.VersionID
+		} else if fs, ok := clnt.(*fsClient); ok && !opts.isIncomplete {
+			content, pErr = fs.statRemoval(targetURL)
 		} else {
 			content, pErr = clnt.Stat(ctx, StatOptions{versionID: versionID, incomplete: opts.isIncomplete})
 		}
 		isDeleteMarker = content != nil && content.IsDeleteMarker
 		if pErr != nil {
-			switch st := minio.ToErrorResponse(pErr.ToGoError()).StatusCode; st {
+			switch minio.ToErrorResponse(pErr.ToGoError()).StatusCode {
 			case http.StatusBadRequest, http.StatusMethodNotAllowed:
 				ignoreStatError = true
 			default:
-				_, ok := pErr.ToGoError().(ObjectMissing)
-				ignoreStatError = (st == http.StatusServiceUnavailable || ok || st == http.StatusNotFound) && (opts.isForce && opts.isForceDel)
-				if !ignoreStatError {
-					errorIf(pErr.Trace(url), "Failed to remove `%s`.", url)
-					return exitStatus(globalErrorExitStatus)
-				}
+				errorIf(pErr.Trace(url), "Failed to remove `%s`.", url)
+				return exitStatus(globalErrorExitStatus)
 			}
 		} else {
 			isDir = content.Type.IsDir()
@@ -393,12 +392,18 @@ func removeSingle(url string, opts removeOpts) error {
 		}
 
 		if opts.isFake {
+			if isDir && !opts.isIncomplete && content.URL.Type == fileSystem {
+				if err := checkEmptyRemovalDir(targetURL); err != nil {
+					reportRmError(probe.NewError(err), url, versionID)
+					return exitStatus(globalErrorExitStatus)
+				}
+			}
 			printDryRunMsg(targetAlias, content, opts.withVersions)
 			return nil
 		}
 	}
 
-	if !strings.HasSuffix(targetURL, string(clnt.GetURL().Separator)) && isDir {
+	if isDir && (clnt.GetURL().Type == objectStorage || opts.isIncomplete) && !strings.HasSuffix(targetURL, string(clnt.GetURL().Separator)) {
 		targetURL = targetURL + string(clnt.GetURL().Separator)
 	}
 
@@ -407,7 +412,7 @@ func removeSingle(url string, opts removeOpts) error {
 	contentCh <- &ClientContent{URL: contentURL, VersionID: versionID, IsDeleteMarker: isDeleteMarker}
 	close(contentCh)
 	isRemoveBucket := false
-	resultCh := clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, opts.isForce && opts.isForceDel, contentCh)
+	resultCh := clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, opts.isForce && isPurge, contentCh)
 	var removeErr error
 	for result := range resultCh {
 		if result.Err != nil {
