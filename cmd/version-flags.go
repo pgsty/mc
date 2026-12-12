@@ -46,3 +46,14 @@ func parseVersionFlags(ctx *cli.Context) (id string, at time.Time, versions, rec
 	at = parseRewindFlag(ctx.String("rewind"))
 	return id, at, ctx.Bool("versions"), ctx.Bool("recursive")
 }
+
+// Object operations use version listings as input to a subsequent request.
+// Unlike a browser, they cannot proceed with a prefix or a missing version.
+func objectListOptions(recursive, versions bool, at time.Time) ListOptions {
+	return ListOptions{
+		Recursive:         recursive,
+		WithOlderVersions: versions,
+		TimeRef:           at,
+		versionAction:     versions || !at.IsZero(),
+	}
+}

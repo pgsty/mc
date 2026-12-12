@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -196,6 +197,20 @@ func url2Stat(ctx context.Context, opts url2StatOptions) (client Client, content
 	if err != nil {
 		return nil, nil, err.Trace(opts.urlStr)
 	}
+	// A historical body or an exact stat cannot use a prefix as proof
+	// of existence: an empty version ID would fetch today's object.
+	if opts.headOnly && !opts.timeRef.IsZero() {
+		content, err := rewindObject(ctx, client, opts.timeRef)
+		if err != nil {
+			return nil, nil, err.Trace(opts.urlStr)
+		}
+		if !opts.fileAttr {
+			return client, content, nil
+		}
+		// stat needs headers omitted by ListObjectVersions. Fetch them
+		// by the selected ID, just as for an explicit --version-id.
+		opts.versionID, opts.timeRef = content.VersionID, time.Time{}
+	}
 	alias, _ := url2Alias(opts.urlStr)
 	sse := getSSE(opts.urlStr, opts.encKeyDB[alias])
 
@@ -221,7 +236,16 @@ func firstURL2Stat(ctx context.Context, prefix string, timeRef time.Time, isZip 
 	if err != nil {
 		return nil, nil, err.Trace(prefix)
 	}
-	content = <-client.List(ctx, ListOptions{Recursive: true, TimeRef: timeRef, Count: 1, ListZip: isZip})
+	if !timeRef.IsZero() && client.GetURL().Type != objectStorage {
+		return nil, nil, probe.NewError(errors.New("--rewind requires an S3 source")).Trace(prefix)
+	}
+	// The first entry is only a probe. Stop the underlying version
+	// iterator before the copy starts its own streaming listing.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	list := objectListOptions(true, false, timeRef)
+	list.Count, list.ListZip = 1, isZip
+	content = <-client.List(ctx, list)
 	if content == nil {
 		return nil, nil, probe.NewError(ObjectMissing{timeRef: timeRef}).Trace(prefix)
 	}

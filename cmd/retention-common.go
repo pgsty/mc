@@ -231,12 +231,7 @@ func applyRetention(ctx context.Context, op lockOpType, target, versionID string
 		return nil
 	}
 
-	lstOptions := ListOptions{Recursive: isRecursive, ShowDir: DirNone}
-	if !timeRef.IsZero() {
-		lstOptions.WithOlderVersions = withVersions
-		lstOptions.WithDeleteMarkers = true
-		lstOptions.TimeRef = timeRef
-	}
+	lstOptions := objectListOptions(isRecursive, withVersions, timeRef)
 
 	var cErr error
 	var atLeastOneRetentionApplied bool
@@ -246,15 +241,6 @@ func applyRetention(ctx context.Context, op lockOpType, target, versionID string
 			errorIf(content.Err.Trace(clnt.GetURL().String()), "Unable to list folder.")
 			cErr = exitStatus(globalErrorExitStatus) // Set the exit status.
 			continue
-		}
-
-		// The spec does not allow setting retention on delete marker
-		if content.IsDeleteMarker {
-			continue
-		}
-
-		if !isRecursive && getStandardizedURL(alias+getKey(content)) != getStandardizedURL(target) {
-			break
 		}
 
 		err := setRetentionSingle(ctx, op, alias, content.URL.String(), content.VersionID, mode, until, bypassGovernance)

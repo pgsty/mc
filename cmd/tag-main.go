@@ -18,7 +18,7 @@
 package cmd
 
 import (
-	"time"
+	"context"
 
 	"github.com/minio/cli"
 )
@@ -44,10 +44,52 @@ func mainTag(ctx *cli.Context) error {
 	return nil
 }
 
-func parseTagVersionFlags(ctx *cli.Context) (versionID string, timeRef time.Time, withVersions, recursive bool) {
-	versionID, timeRef, withVersions, recursive = parseVersionFlags(ctx)
-	if timeRef.IsZero() && withVersions {
-		timeRef = time.Now().UTC()
+// List, set and remove must resolve the same object versions. Only recursive
+// operations can consume siblings of the requested key.
+func forEachTagTarget(cliCtx *cli.Context, apply func(context.Context, Client, string)) error {
+	ctx, cancel := context.WithCancel(globalContext)
+	defer cancel()
+
+	target := cliCtx.Args().Get(0)
+	id, at, versions, recursive := parseVersionFlags(cliCtx)
+	excludeFolders := cliCtx.Bool("exclude-folders")
+	if excludeFolders && !recursive {
+		fatalIf(errInvalidArgument(), "--exclude-folders requires --recursive.")
 	}
-	return
+	clnt, err := newClient(target)
+	fatalIf(err, "Unable to initialize target %s.", target)
+	if !recursive && !versions {
+		if !at.IsZero() {
+			content, err := rewindObject(ctx, clnt, at)
+			fatalIf(err.Trace(target), "Unable to resolve --rewind for %s.", target)
+			id = content.VersionID
+		}
+		apply(ctx, clnt, id)
+		return nil
+	}
+
+	alias, _, _ := mustExpandAlias(target)
+	var failed error
+	found := false
+	for content := range clnt.List(ctx, objectListOptions(recursive, versions, at)) {
+		if content.Err != nil {
+			fatalIf(content.Err.Trace(target), "Unable to list target %s.", target)
+		}
+		if excludeFolders && content.Type.IsDir() {
+			continue
+		}
+		found = true
+		item, err := newClientFromAlias(alias, content.URL.String())
+		if err != nil {
+			errorIf(err.Trace(content.URL.String()), "Invalid URL")
+			failed = exitStatus(globalErrorExitStatus)
+			continue
+		}
+		apply(ctx, item, content.VersionID)
+	}
+	if !recursive && !found {
+		errorIf(errTargetNotFound(target), "No object versions found for %s.", target)
+		return exitStatus(globalErrorExitStatus)
+	}
+	return failed
 }

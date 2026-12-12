@@ -24,7 +24,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,6 +75,8 @@ func TestStatRewindVersions(t *testing.T) {
 		{"all before cutoff", []string{"--versions", at}, "key", latest + versions, []row{newer, older}},
 		{"all as of now", []string{"--versions", "--rewind", "0s"}, "key", versions, []row{newer, older}},
 		{"rewind only", []string{at}, "key", latest + versions, []row{newer}},
+		{"exact rewind", []string{"--no-list", at}, "key", latest + versions, []row{newer}},
+		{"exact slash rewind", []string{"--no-list", at}, "sub/", slash, []row{folder}},
 		{"versions only", []string{"--versions"}, "key", versions, []row{newer, older}},
 		{"recursive", []string{"--recursive", at}, "", latest + versions + slash, []row{newer, folder}},
 		{"recursive versions", []string{"--recursive", "--versions", at}, "", latest + versions + slash, []row{newer, older, folder}},
@@ -134,7 +139,7 @@ func TestStatRewindVersions(t *testing.T) {
 				if name == "" {
 					name = want.key
 				}
-				if tc.listing != "" && msg.Key != name {
+				if msg.Key != name {
 					t.Fatalf("want listed name %q, got %s", name, result.stdout)
 				}
 				if msg.DeleteMarker {
@@ -201,5 +206,137 @@ func TestStatDeleteMarkerErrors(t *testing.T) {
 	result = runCLI(t, server.URL, env, "stat", "--versions", "b4/bucket/key")
 	if result.exitCode != 1 || !bytes.Contains(result.stdout, []byte("gone (delete-marker)")) || !bytes.Contains(result.stderr, []byte("Insufficient permissions")) {
 		t.Fatalf("versions: exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
+	}
+}
+
+// All exact historical consumers must agree on identity before reading
+// a body, reporting a match, or sending a tagging request.
+func TestExactRewindSelection(t *testing.T) {
+	const (
+		at      = "--rewind=2026-01-03T00:00:00Z"
+		future  = "<Version><Key>key</Key><VersionId>future</VersionId><LastModified>2026-01-03T00:00:00Z</LastModified></Version>"
+		marker  = "<DeleteMarker><Key>key</Key><VersionId>gone</VersionId><LastModified>2026-01-02T00:00:00Z</LastModified></DeleteMarker>"
+		body    = "<Version><Key>key</Key><VersionId>null</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified><Size>4</Size></Version>"
+		sibling = "<Version><Key>key.old</Key><VersionId>other</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified></Version>"
+	)
+	for _, tc := range []struct {
+		name, listing string
+		found         bool
+	}{
+		{"future", future + sibling, false},
+		{"deleted", future + marker + body + sibling, false},
+		{"missing ID", strings.Replace(body, "<VersionId>null</VersionId>", "", 1), false},
+		{"missing marker time", strings.Replace(marker, "<LastModified>2026-01-02T00:00:00Z</LastModified>", "", 1) + body, false},
+		{"live", future + body + sibling, true},
+	} {
+		for _, op := range []string{"head", "cat", "stat --no-list", "tag list", "tag set", "tag remove", "cp"} {
+			t.Run(tc.name+"/"+op, func(t *testing.T) {
+				var lists, actions atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					q := r.URL.Query()
+					if r.Method == http.MethodGet && q.Has("versions") && q.Get("prefix") == "key" {
+						lists.Add(1)
+						w.Header().Set("Content-Type", "application/xml")
+						fmt.Fprintf(w, "<ListVersionsResult>%s</ListVersionsResult>", tc.listing)
+						return
+					}
+					actions.Add(1)
+					if !tc.found || r.URL.Path != "/bucket/key" || q.Get("versionId") != "null" {
+						t.Errorf("unexpected %s %s", r.Method, r.URL)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if q.Has("tagging") {
+						switch r.Method {
+						case http.MethodGet:
+							w.Header().Set("Content-Type", "application/xml")
+							io.WriteString(w, "<Tagging><TagSet><Tag><Key>v</Key><Value>old</Value></Tag></TagSet></Tagging>")
+						case http.MethodDelete:
+							w.WriteHeader(http.StatusNoContent)
+						}
+						return
+					}
+					w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+					w.Header().Set("X-Amz-Version-Id", "null")
+					w.Header().Set("Content-Length", "4")
+					if r.Method == http.MethodGet {
+						io.WriteString(w, "old\n")
+					}
+				}))
+				defer server.Close()
+				args := append(strings.Fields(op), at, "b4/bucket/key")
+				if op == "tag set" {
+					args = append(args, "v=old")
+				}
+				if op == "cp" {
+					args = append(args, filepath.Join(t.TempDir(), "copy"))
+				}
+				r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
+				if (r.exitCode == 0) != tc.found || lists.Load() != 1 {
+					t.Fatalf("exit=%d lists=%d stdout=%s stderr=%s", r.exitCode, lists.Load(), r.stdout, r.stderr)
+				}
+				if !tc.found {
+					if actions.Load() != 0 || len(r.stdout) != 0 {
+						t.Fatalf("unexpected requests=%d stdout=%s", actions.Load(), r.stdout)
+					}
+					return
+				}
+				if op == "cp" {
+					copied, err := os.ReadFile(args[len(args)-1])
+					if err != nil || string(copied) != "old\n" {
+						t.Fatalf("copied %q err=%v", copied, err)
+					}
+				} else if op == "head" || op == "cat" {
+					if string(r.stdout) != "old\n" {
+						t.Errorf("wrong body %q", r.stdout)
+					}
+				} else if !bytes.Contains(r.stdout, []byte("null")) {
+					t.Errorf("missing version ID: %s", r.stdout)
+				}
+			})
+		}
+	}
+}
+
+func TestRewindCopySourceScope(t *testing.T) {
+	const at = "--rewind=2026-01-03T00:00:00Z"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodGet && q.Has("versions"):
+			prefix := q.Get("prefix")
+			if prefix != "a" && prefix != "b" {
+				t.Errorf("unexpected prefix %q", prefix)
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, "<ListVersionsResult><Version><Key>%s/file</Key><VersionId>old</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified><Size>4</Size></Version></ListVersionsResult>", prefix)
+		case r.Method == http.MethodGet && q.Get("versionId") == "old":
+			w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+			w.Header().Set("Content-Length", "4")
+			io.WriteString(w, "old\n")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	dst := t.TempDir()
+	r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "cp", "-r", at, "b4/bucket/a", "b4/bucket/b", dst)
+	if r.exitCode != 0 {
+		t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+	}
+	for _, dir := range []string{"a", "b"} {
+		data, err := os.ReadFile(filepath.Join(dst, dir, "file"))
+		if err != nil || string(data) != "old\n" {
+			t.Errorf("source %s copied %q, err=%v", dir, data, err)
+		}
+	}
+	for _, flags := range [][]string{nil, {"-r"}} {
+		args := append([]string{"--json", "cp", at}, flags...)
+		src := filepath.Join(dst, "a", "file")
+		r := runCLI(t, "", nil, append(args, src, t.TempDir())...)
+		if r.exitCode == 0 || !bytes.Contains(r.stdout, []byte("--rewind")) {
+			t.Errorf("local %q exit=%d stdout=%s", args, r.exitCode, r.stdout)
+		}
 	}
 }

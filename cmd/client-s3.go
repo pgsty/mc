@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"net"
 	"net/http"
@@ -1237,9 +1238,10 @@ func (c *S3Client) AddUserAgent(app, version string) {
 // RemoveResult returns the error or result of the removed objects.
 type RemoveResult struct {
 	minio.RemoveObjectResult
-	BucketName   string
-	Err          *probe.Error
-	singleDelete bool
+	BucketName          string
+	Err                 *probe.Error
+	singleDelete        bool
+	removedDeleteMarker bool
 }
 
 func s3RemoveResult(bucket string, status minio.RemoveObjectResult) RemoveResult {
@@ -1321,14 +1323,31 @@ func (c *S3Client) remove(ctx context.Context, opts s3RemoveOptions, contents <-
 			if len(objects) == 0 {
 				return true
 			}
+			// A versioned DeleteResult may acknowledge only a key and ID.
+			// Keep marker identities for this batch, independent of reply order.
+			type version struct{ key, id string }
+			var markers map[version]bool
 			input := make(chan minio.ObjectInfo, len(objects))
 			for _, obj := range objects {
+				if obj.IsDeleteMarker && obj.VersionID != "" {
+					if markers == nil {
+						markers = make(map[version]bool)
+					}
+					markers[version{obj.Key, obj.VersionID}] = true
+				}
 				input <- obj
 			}
 			close(input)
 			proceed := true
 			for status := range c.api.RemoveObjectsWithResult(ctx, bucket, input, minio.RemoveObjectsOptions{GovernanceBypass: opts.bypass}) {
 				result := s3RemoveResult(bucket, status)
+				if markers != nil && status.Err == nil {
+					id := status.ObjectVersionID
+					if id == "" && status.DeleteMarker {
+						id = status.DeleteMarkerVersionID
+					}
+					result.removedDeleteMarker = markers[version{status.ObjectName, id}]
+				}
 				if single && status.Err != nil {
 					// The SDK omits both fields on a failed individual DELETE.
 					result.ObjectName, result.ObjectVersionID = objects[0].Key, objects[0].VersionID
@@ -1402,7 +1421,7 @@ func (c *S3Client) remove(ctx context.Context, opts s3RemoveOptions, contents <-
 					}
 					continue
 				}
-				obj := minio.ObjectInfo{Key: key, VersionID: content.VersionID}
+				obj := minio.ObjectInfo{Key: key, VersionID: content.VersionID, IsDeleteMarker: content.IsDeleteMarker}
 				// Match the SDK's single DELETE paths: Google endpoints and
 				// keys containing characters outside XML 1.0's Char production.
 				if google || strings.ContainsFunc(key, func(r rune) bool {
@@ -1709,7 +1728,7 @@ func (c *S3Client) Stat(ctx context.Context, opts StatOptions) (*ClientContent, 
 
 		// Ignore object missing error but return for other errors
 		if !errors.As(err.ToGoError(), &ObjectMissing{}) && !errors.As(err.ToGoError(), &ObjectIsDeleteMarker{}) {
-			return nil, err
+			return ctnt, err
 		}
 
 		// when versionID is specified we do not have to perform List() operation
@@ -1722,6 +1741,13 @@ func (c *S3Client) Stat(ctx context.Context, opts StatOptions) (*ClientContent, 
 		path += string(c.targetURL.Separator)
 	}
 
+	// A prefix probe stops at its first match, even if a version page
+	// still contains many more objects.
+	if !opts.timeRef.IsZero() || opts.includeVersions {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
 	nonRecursive := false
 	maxKeys := 1
 	for objectStat := range c.listObjectWrapper(ctx, bucket, path, nonRecursive, opts.timeRef,
@@ -1745,6 +1771,12 @@ func (c *S3Client) Stat(ctx context.Context, opts StatOptions) (*ClientContent, 
 // getObjectStat returns the metadata of an object from a HEAD call.
 func (c *S3Client) getObjectStat(ctx context.Context, bucket, object string, opts minio.StatObjectOptions) (*ClientContent, *probe.Error) {
 	objectStat, e := c.api.StatObject(ctx, bucket, object, opts)
+	// A HEAD on an explicitly selected delete marker returns 405. The
+	// SDK still exposes its identity for callers such as rm --dry-run.
+	if e != nil && opts.VersionID != "" && objectStat.IsDeleteMarker && minio.ToErrorResponse(e).StatusCode == http.StatusMethodNotAllowed {
+		objectStat.Key, objectStat.VersionID = object, opts.VersionID
+		return c.objectInfo2ClientContent(bucket, objectStat), probe.NewError(e)
+	}
 	objectMetadata := c.objectInfo2ClientContent(bucket, objectStat)
 	if e != nil {
 		errResponse := minio.ToErrorResponse(e)
@@ -1847,7 +1879,7 @@ func (c *S3Client) splitPath(path string) (bucketName, objectName string) {
 
 // rewindObject selects a single live version for an exact key. A plain Stat
 // may resolve to a prefix and a general List can fall back to unversioned
-// results. Neither is appropriate when a missing ID would mutate the latest.
+// results. Neither is appropriate when a missing ID would select the latest.
 func rewindObject(ctx context.Context, clnt Client, at time.Time) (*ClientContent, *probe.Error) {
 	s3, ok := clnt.(*S3Client)
 	if !ok {
@@ -1857,27 +1889,9 @@ func rewindObject(ctx context.Context, clnt Client, at time.Time) (*ClientConten
 	if bucket == "" || key == "" {
 		return nil, probe.NewError(errors.New("--rewind requires an exact object key"))
 	}
-	// Version listings are ordered by key, newest version first. Stop at
-	// the first sibling, even if there were no versions before the cutoff.
-	opts := minio.ListObjectsOptions{Prefix: key, Recursive: true, WithVersions: true}
-	for v := range s3.api.ListObjectsIter(ctx, bucket, opts) {
+	for v := range s3.selectedVersions(ctx, bucket, key, objectListOptions(false, false, at)) {
 		if v.Err != nil {
 			return nil, probe.NewError(v.Err)
-		}
-		if v.Key != key {
-			break
-		}
-		if v.LastModified.IsZero() {
-			return nil, probe.NewError(errors.New("missing modification time for --rewind"))
-		}
-		if !v.LastModified.Before(at) {
-			continue
-		}
-		if v.IsDeleteMarker {
-			break
-		}
-		if v.VersionID == "" {
-			return nil, probe.NewError(errors.New("missing version ID for --rewind"))
 		}
 		return s3.objectInfo2ClientContent(bucket, v), nil
 	}
@@ -1887,77 +1901,72 @@ func rewindObject(ctx context.Context, clnt Client, at time.Time) (*ClientConten
 	return nil, probe.NewError(ObjectMissing{timeRef: at})
 }
 
-func (c *S3Client) listVersions(ctx context.Context, b, o string, opts ListOptions) chan minio.ObjectInfo {
-	objectInfoCh := make(chan minio.ObjectInfo)
-	go func() {
-		defer close(objectInfoCh)
-		c.listVersionsRoutine(ctx, b, o, opts, objectInfoCh)
-	}()
-	return objectInfoCh
-}
-
-func (c *S3Client) listVersionsRoutine(ctx context.Context, b, o string, opts ListOptions, objectInfoCh chan minio.ObjectInfo) {
-	var buckets []string
-	if b == "" {
-		bucketsInfo, err := c.api.ListBuckets(ctx)
-		if err != nil {
-			select {
-			case <-ctx.Done():
-			case objectInfoCh <- minio.ObjectInfo{
-				Err: err,
-			}:
-			}
-			return
-		}
-		for _, b := range bucketsInfo {
-			buckets = append(buckets, b.Name)
-		}
-	} else {
-		buckets = append(buckets, b)
-	}
-
-	for _, b := range buckets {
+// selectedVersions applies the same cutoff and visibility rules to an
+// exact lookup and to a streaming listing. Versions arrive newest first
+// within a key. Only an explicit history request can see past a marker.
+func (c *S3Client) selectedVersions(ctx context.Context, bucket, prefix string, opts ListOptions) iter.Seq[minio.ObjectInfo] {
+	return func(yield func(minio.ObjectInfo) bool) {
+		exact := opts.versionAction && !opts.Recursive
 		var skipKey string
-		// Drain this SDK channel on cancellation. Its final context error
-		// can be waiting behind a buffered version when our consumer exits.
-		for objectVersion := range c.api.ListObjects(ctx, b, minio.ListObjectsOptions{
-			Prefix:       o,
-			Recursive:    opts.Recursive,
+		for v := range c.api.ListObjectsIter(ctx, bucket, minio.ListObjectsOptions{
+			Prefix:       prefix,
+			Recursive:    opts.Recursive || exact, // include real keys ending in a slash
 			WithVersions: true,
 			WithMetadata: opts.WithMetadata,
 		}) {
-			if objectVersion.Err != nil {
-				select {
-				case <-ctx.Done():
-				case objectInfoCh <- objectVersion:
+			if v.Err != nil {
+				yield(v)
+				return
+			}
+			if exact && v.Key != prefix {
+				return
+			}
+			if !opts.WithOlderVersions && v.Key == skipKey {
+				continue
+			}
+			if !opts.TimeRef.IsZero() {
+				if opts.versionAction && v.LastModified.IsZero() {
+					v.Err = fmt.Errorf("missing modification time for --rewind on %q", v.Key)
+					yield(v)
+					return
 				}
-				continue
-			}
-
-			if !opts.WithOlderVersions && skipKey == objectVersion.Key {
-				// Skip current version if not asked to list all versions
-				// and we already listed the current object key name
-				continue
-			}
-
-			if opts.TimeRef.IsZero() || objectVersion.LastModified.Before(opts.TimeRef) {
-				skipKey = objectVersion.Key
-
-				// Skip if this is a delete marker and we are not asked to list it
-				if !opts.WithDeleteMarkers && objectVersion.IsDeleteMarker {
+				if !v.LastModified.Before(opts.TimeRef) {
 					continue
 				}
-
-				select {
-				case <-ctx.Done():
-				case objectInfoCh <- objectVersion:
+			}
+			skipKey = v.Key
+			if v.IsDeleteMarker && !opts.WithDeleteMarkers {
+				if exact && !opts.WithOlderVersions {
+					return
 				}
+				continue
+			}
+			if opts.versionAction && v.VersionID == "" {
+				v.Err = fmt.Errorf("missing version ID for %q", v.Key)
+				yield(v)
+				return
+			}
+			if !yield(v) || exact && !opts.WithOlderVersions {
+				return
 			}
 		}
-		if ctx.Err() != nil {
-			return
-		}
 	}
+}
+
+// listVersions adapts an individual bucket to the channel used by Stat.
+func (c *S3Client) listVersions(ctx context.Context, bucket, prefix string, opts ListOptions) <-chan minio.ObjectInfo {
+	out := make(chan minio.ObjectInfo)
+	go func() {
+		defer close(out)
+		for v := range c.selectedVersions(ctx, bucket, prefix, opts) {
+			select {
+			case <-ctx.Done():
+				return
+			case out <- v:
+			}
+		}
+	}()
+	return out
 }
 
 // ListBuckets - list buckets
@@ -1991,95 +2000,59 @@ func (c *S3Client) List(ctx context.Context, opts ListOptions) <-chan *ClientCon
 	return contentCh
 }
 
-// versionedList returns objects versions if the S3 backend supports versioning,
-// it falls back to the regular listing if not.
+// versionedList streams a bucket or an entire alias through the same selector.
+// Only browsing can fall back to an unversioned API.
 func (c *S3Client) versionedList(ctx context.Context, contentCh chan *ClientContent, opts ListOptions) {
-	b, o := c.url2BucketAndObject()
-	switch {
-	case b == "" && o == "":
-		buckets, err := c.api.ListBuckets(ctx)
+	send := func(content *ClientContent) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case contentCh <- content:
+			return true
+		}
+	}
+	bucket, prefix := c.url2BucketAndObject()
+	if opts.versionAction && !opts.Recursive && (bucket == "" || prefix == "") {
+		send(&ClientContent{Err: probe.NewError(errors.New("an exact object key is required without --recursive"))})
+		return
+	}
+	buckets := []minio.BucketInfo{{Name: bucket}}
+	if bucket == "" {
+		if prefix != "" {
+			send(&ClientContent{Err: probe.NewError(BucketNameEmpty{})})
+			return
+		}
+		var err error
+		buckets, err = c.api.ListBuckets(ctx)
 		if err != nil {
-			select {
-			case <-ctx.Done():
-			case contentCh <- &ClientContent{
-				Err: probe.NewError(err),
-			}:
-			}
+			send(&ClientContent{Err: probe.NewError(err)})
 			return
 		}
 		if opts.Recursive {
 			sortBucketsNameWithSlash(buckets)
 		}
-		for _, bucket := range buckets {
-			if opts.ShowDir != DirLast {
-				select {
-				case <-ctx.Done():
-					return
-				case contentCh <- c.bucketInfo2ClientContent(bucket):
-				}
-			}
-			for objectVersion := range c.listVersions(ctx, bucket.Name, "", opts) {
-				if objectVersion.Err != nil {
-					if minio.ToErrorResponse(objectVersion.Err).Code == "NotImplemented" {
-						goto noVersioning
-					}
-					select {
-					case <-ctx.Done():
-						return
-					case contentCh <- &ClientContent{
-						Err: probe.NewError(objectVersion.Err),
-					}:
-					}
-					continue
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case contentCh <- c.objectInfo2ClientContent(bucket.Name, objectVersion):
-				}
-			}
-
-			if opts.ShowDir == DirLast {
-				select {
-				case <-ctx.Done():
-					return
-				case contentCh <- c.bucketInfo2ClientContent(bucket):
-				}
-			}
-		}
-		return
-	case b == "":
-		select {
-		case <-ctx.Done():
-		case contentCh <- &ClientContent{Err: probe.NewError(BucketNameEmpty{})}:
-		}
-		return
-	default:
-		for objectVersion := range c.listVersions(ctx, b, o, opts) {
-			if objectVersion.Err != nil {
-				if minio.ToErrorResponse(objectVersion.Err).Code == "NotImplemented" {
-					goto noVersioning
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case contentCh <- &ClientContent{
-					Err: probe.NewError(objectVersion.Err),
-				}:
-				}
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case contentCh <- c.objectInfo2ClientContent(b, objectVersion):
-			}
-		}
-		return
 	}
 
-noVersioning:
-	c.unversionedList(ctx, contentCh, opts)
+	showBucket := bucket == "" && !opts.versionAction
+	for _, b := range buckets {
+		if showBucket && opts.ShowDir != DirLast && !send(c.bucketInfo2ClientContent(b)) {
+			return
+		}
+		for v := range c.selectedVersions(ctx, b.Name, prefix, opts) {
+			if v.Err != nil && !opts.versionAction && minio.ToErrorResponse(v.Err).Code == "NotImplemented" {
+				c.unversionedList(ctx, contentCh, opts)
+				return
+			}
+			content := c.objectInfo2ClientContent(b.Name, v)
+			content.Err = probe.NewError(v.Err)
+			if !send(content) {
+				return
+			}
+		}
+		if showBucket && opts.ShowDir == DirLast && !send(c.bucketInfo2ClientContent(b)) {
+			return
+		}
+	}
 }
 
 // unversionedList is the non versioned S3 listing

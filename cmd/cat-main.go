@@ -237,6 +237,7 @@ func catURL(ctx context.Context, sourceURL string, encKeyDB map[string][]prefixS
 			fileAttr:                false,
 			encKeyDB:                encKeyDB,
 			timeRef:                 o.timeRef,
+			headOnly:                !o.timeRef.IsZero(),
 			isZip:                   o.isZip,
 			ignoreBucketExistsCheck: false,
 		}); err == nil {

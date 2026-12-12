@@ -170,20 +170,12 @@ func showLegalHoldInfo(ctx context.Context, urlStr, versionID string, timeRef ti
 	var cErr error
 	errorsFound := false
 	objectsFound := false
-	lstOptions := ListOptions{Recursive: recursive, ShowDir: DirNone}
-	if !timeRef.IsZero() {
-		lstOptions.WithOlderVersions = withVersions
-		lstOptions.TimeRef = timeRef
-	}
+	lstOptions := objectListOptions(recursive, withVersions, timeRef)
 	for content := range clnt.List(ctx, lstOptions) {
 		if content.Err != nil {
 			errorIf(content.Err.Trace(clnt.GetURL().String()), "Unable to list folder.")
 			cErr = exitStatus(globalErrorExitStatus) // Set the exit status.
 			continue
-		}
-
-		if !recursive && getStandardizedURL(alias+getKey(content)) != getStandardizedURL(urlStr) {
-			break
 		}
 
 		objectsFound = true

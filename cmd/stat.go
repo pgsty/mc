@@ -243,7 +243,10 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 		// Convert any os specific delimiters to "/".
 		contentURL := filepath.ToSlash(stat.URL.Path)
 
-		// Trim prefix path from the content path.
+		// A versioned slash key is an exact object too.
+		if hasTrailingSlash && stat.VersionID != "" {
+			prefixPath, _ = path.Split(strings.TrimSuffix(contentURL, "/"))
+		}
 		stat.URL.Path = strings.TrimPrefix(contentURL, filepath.ToSlash(prefixPath))
 
 		printMsg(parseStat(stat))
@@ -293,7 +296,7 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 	lstOptions := ListOptions{Recursive: isRecursive, Incomplete: isIncomplete, ShowDir: DirNone}
 	if !timeRef.IsZero() || includeOlderVersions {
 		lstOptions.WithOlderVersions = includeOlderVersions
-		lstOptions.WithDeleteMarkers = true
+		lstOptions.WithDeleteMarkers = includeOlderVersions
 		lstOptions.TimeRef = timeRef
 	}
 
@@ -340,9 +343,9 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 			stat = &marker
 		} else {
 			statOpts := url2StatOptions{urlStr: url, fileAttr: true, encKeyDB: encKeyDB}
-			// The listing already applied the cutoff to ordinary versions.
-			// A plain rewind still needs the missing-object lookup for a marker.
-			if content.VersionID != "" && !content.IsDeleteMarker {
+			// The listing already applied the cutoff. Keep it on the
+			// metadata lookup if the server did not supply an ID.
+			if content.VersionID != "" {
 				statOpts.versionID = content.VersionID
 			} else {
 				statOpts.timeRef = timeRef

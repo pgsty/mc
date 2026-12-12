@@ -167,12 +167,13 @@ EXAMPLES:
 
 // Structured message depending on the type of console.
 type rmMessage struct {
-	Status       string     `json:"status"`
-	Key          string     `json:"key"`
-	DeleteMarker bool       `json:"deleteMarker"`
-	VersionID    string     `json:"versionID"`
-	ModTime      *time.Time `json:"modTime"`
-	DryRun       bool       `json:"dryRun"`
+	Status              string     `json:"status"`
+	Key                 string     `json:"key"`
+	DeleteMarker        bool       `json:"deleteMarker"`
+	RemovedDeleteMarker bool       `json:"removedDeleteMarker,omitempty"`
+	VersionID           string     `json:"versionID"`
+	ModTime             *time.Time `json:"modTime"`
+	DryRun              bool       `json:"dryRun"`
 }
 
 func rmResultMessage(alias string, result RemoveResult) rmMessage {
@@ -184,10 +185,15 @@ func rmResultMessage(alias string, result RemoveResult) rmMessage {
 		key = path.Join(alias, result.BucketName, result.ObjectName)
 	}
 	version := result.ObjectVersionID
-	if result.DeleteMarker {
+	if result.DeleteMarker && result.DeleteMarkerVersionID != "" {
 		version = result.DeleteMarkerVersionID
 	}
-	return rmMessage{Key: key, VersionID: version, DeleteMarker: result.DeleteMarker}
+	return rmMessage{
+		Key:                 key,
+		VersionID:           version,
+		DeleteMarker:        result.DeleteMarker || result.removedDeleteMarker,
+		RemovedDeleteMarker: result.removedDeleteMarker,
+	}
 }
 
 // Colorized message for console printing.
@@ -197,7 +203,9 @@ func (r rmMessage) String() string {
 		msg = "DRYRUN: Removing "
 	}
 
-	if r.DeleteMarker {
+	if r.RemovedDeleteMarker {
+		msg += "delete marker "
+	} else if r.DeleteMarker {
 		msg = "Created delete marker "
 	}
 
@@ -321,12 +329,12 @@ func removeSingle(url string, opts removeOpts) error {
 		// A HEAD request can fail with:
 		// - 400 Bad Request when the object SSE-C
 		// - 405 Method Not Allowed  when this is a delete marker
-		// In those cases, we still want t remove the target object/version
+		// In those cases, we still want to remove the target object/version
 		// so we simply ignore them.
 		ignoreStatError bool
 
-		isDir   bool
-		modTime time.Time
+		isDir, isDeleteMarker bool
+		modTime               time.Time
 	)
 
 	targetAlias, targetURL, _ := mustExpandAlias(url)
@@ -356,6 +364,7 @@ func removeSingle(url string, opts removeOpts) error {
 		} else {
 			content, pErr = clnt.Stat(ctx, StatOptions{versionID: versionID, incomplete: opts.isIncomplete})
 		}
+		isDeleteMarker = content != nil && content.IsDeleteMarker
 		if pErr != nil {
 			switch st := minio.ToErrorResponse(pErr.ToGoError()).StatusCode; st {
 			case http.StatusBadRequest, http.StatusMethodNotAllowed:
@@ -379,13 +388,7 @@ func removeSingle(url string, opts removeOpts) error {
 			return exitStatus(globalErrorExitStatus)
 		}
 
-		// Skip objects older than older--than parameter if specified
-		if opts.olderThan != "" && isOlder(modTime, opts.olderThan) {
-			return nil
-		}
-
-		// Skip objects older than older--than parameter if specified
-		if opts.newerThan != "" && isNewer(modTime, opts.newerThan) {
+		if !opts.matchesAge(modTime) {
 			return nil
 		}
 
@@ -401,7 +404,7 @@ func removeSingle(url string, opts removeOpts) error {
 
 	contentCh := make(chan *ClientContent, 1)
 	contentURL := *newClientURL(targetURL)
-	contentCh <- &ClientContent{URL: contentURL, VersionID: versionID}
+	contentCh <- &ClientContent{URL: contentURL, VersionID: versionID, IsDeleteMarker: isDeleteMarker}
 	close(contentCh)
 	isRemoveBucket := false
 	resultCh := clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, opts.isForce && opts.isForceDel, contentCh)
@@ -445,15 +448,22 @@ type removeOpts struct {
 	newerThan         string
 }
 
+func (opts removeOpts) matchesAge(modTime time.Time) bool {
+	return (opts.olderThan == "" || !isOlder(modTime, opts.olderThan)) &&
+		(opts.newerThan == "" || !isNewer(modTime, opts.newerThan))
+}
+
 func printDryRunMsg(targetAlias string, content *ClientContent, printModTime bool) {
 	if content == nil {
 		return
 	}
 	msg := rmMessage{
-		Status:    "success",
-		DryRun:    true,
-		Key:       targetAlias + getKey(content),
-		VersionID: content.VersionID,
+		Status:              "success",
+		DryRun:              true,
+		Key:                 targetAlias + getKey(content),
+		VersionID:           content.VersionID,
+		DeleteMarker:        content.IsDeleteMarker,
+		RemovedDeleteMarker: content.IsDeleteMarker,
 	}
 	if printModTime {
 		msg.ModTime = &content.Time
@@ -476,12 +486,10 @@ func listAndRemove(url string, opts removeOpts) error {
 	contentCh := make(chan *ClientContent)
 	isRemoveBucket := false
 
-	listOpts := ListOptions{Recursive: opts.isRecursive, Incomplete: opts.isIncomplete, ShowDir: DirLast}
-	if !opts.timeRef.IsZero() {
-		listOpts.WithOlderVersions = opts.withVersions
-		listOpts.WithDeleteMarkers = true
-		listOpts.TimeRef = opts.timeRef
-	}
+	listOpts := objectListOptions(opts.isRecursive, opts.withVersions, opts.timeRef)
+	listOpts.Incomplete = opts.isIncomplete
+	listOpts.ShowDir = DirLast
+	listOpts.WithDeleteMarkers = opts.withVersions
 	atLeastOneObjectFound := false
 
 	ctx, cancelRemove := context.WithCancel(globalContext)
@@ -554,8 +562,6 @@ func listAndRemove(url string, opts removeOpts) error {
 			}
 		}
 	}
-	var lastPath string
-	var perObjectVersions []*ClientContent
 listing:
 	for {
 		var content *ClientContent
@@ -591,69 +597,13 @@ listing:
 			continue
 		}
 
-		if !opts.isRecursive {
-			currentObjectURL := getStandardizedURL(targetAlias + getKey(content))
-			standardizedURL := getStandardizedURL(currentObjectURL)
-			if !strings.HasPrefix(url, standardizedURL) {
-				break
-			}
-		}
-
-		if opts.nonCurrentVersion && opts.isRecursive && opts.withVersions {
-			if lastPath != content.URL.Path {
-				lastPath = content.URL.Path
-				for _, content := range perObjectVersions {
-					if content.IsLatest && !content.IsDeleteMarker {
-						continue
-					}
-					if !content.Time.IsZero() {
-						// Skip objects older than --older-than parameter, if specified
-						if opts.olderThan != "" && isOlder(content.Time, opts.olderThan) {
-							continue
-						}
-
-						// Skip objects newer than --newer-than parameter if specified
-						if opts.newerThan != "" && isNewer(content.Time, opts.newerThan) {
-							continue
-						}
-					} else {
-						// Skip prefix levels.
-						continue
-					}
-
-					if opts.isFake {
-						printDryRunMsg(targetAlias, content, true)
-						continue
-					}
-
-					if !send(content) {
-						return exitStatus(globalErrorExitStatus)
-					}
-				}
-				perObjectVersions = []*ClientContent{}
-			}
-			atLeastOneObjectFound = true
-			perObjectVersions = append(perObjectVersions, content)
+		atLeastOneObjectFound = true
+		// The listing already marks the current version. Filter in order,
+		// without buffering all versions of a key in --non-current mode.
+		if opts.nonCurrentVersion && content.IsLatest && !content.IsDeleteMarker {
 			continue
 		}
-
-		// This will mark that we found at least one target object
-		// even that it could be ineligible for deletion. So we can
-		// inform the user that he was searching in an empty area
-		atLeastOneObjectFound = true
-
-		if !content.Time.IsZero() {
-			// Skip objects older than --older-than parameter, if specified
-			if opts.olderThan != "" && isOlder(content.Time, opts.olderThan) {
-				continue
-			}
-
-			// Skip objects newer than --newer-than parameter if specified
-			if opts.newerThan != "" && isNewer(content.Time, opts.newerThan) {
-				continue
-			}
-		} else {
-			// Skip prefix levels.
+		if content.Time.IsZero() || !opts.matchesAge(content.Time) {
 			continue
 		}
 
@@ -661,37 +611,6 @@ listing:
 			printDryRunMsg(targetAlias, content, opts.withVersions)
 		} else if !send(content) {
 			return exitStatus(globalErrorExitStatus)
-		}
-	}
-
-	if opts.nonCurrentVersion && opts.isRecursive && opts.withVersions {
-		for _, content := range perObjectVersions {
-			if content.IsLatest && !content.IsDeleteMarker {
-				continue
-			}
-			if !content.Time.IsZero() {
-				// Skip objects older than --older-than parameter, if specified
-				if opts.olderThan != "" && isOlder(content.Time, opts.olderThan) {
-					continue
-				}
-
-				// Skip objects newer than --newer-than parameter if specified
-				if opts.newerThan != "" && isNewer(content.Time, opts.newerThan) {
-					continue
-				}
-			} else {
-				// Skip prefix levels.
-				continue
-			}
-
-			if opts.isFake {
-				printDryRunMsg(targetAlias, content, true)
-				continue
-			}
-
-			if !send(content) {
-				return exitStatus(globalErrorExitStatus)
-			}
 		}
 	}
 

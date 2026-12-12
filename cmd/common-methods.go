@@ -97,7 +97,7 @@ func getSourceStreamMetadataFromURL(ctx context.Context, aliasedURL, versionID s
 		return nil, nil, err.Trace(aliasedURL)
 	}
 	if !timeRef.IsZero() {
-		_, content, err := url2Stat(ctx, url2StatOptions{urlStr: aliasedURL, versionID: "", fileAttr: false, encKeyDB: nil, timeRef: timeRef, isZip: false, ignoreBucketExistsCheck: false})
+		_, content, err := url2Stat(ctx, url2StatOptions{urlStr: aliasedURL, timeRef: timeRef, headOnly: true})
 		if err != nil {
 			return nil, nil, err
 		}

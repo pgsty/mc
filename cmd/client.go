@@ -98,6 +98,9 @@ type BucketStatOptions struct {
 
 // ListOptions holds options for listing operation
 type ListOptions struct {
+	// Version-specific actions require a real ID, never an unversioned
+	// fallback. Without recursion they address exactly one key.
+	versionAction     bool
 	Recursive         bool
 	Incomplete        bool
 	WithMetadata      bool

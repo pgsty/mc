@@ -67,7 +67,7 @@ func guessCopyURLType(ctx context.Context, o prepareCopyURLsOpts) (*copyURLsCont
 	if len(o.sourceURLs) == 1 { // 1 Source, 1 Target
 		var err *probe.Error
 		if !o.isRecursive {
-			_, cc.sourceContent, err = url2Stat(ctx, url2StatOptions{urlStr: cc.sourceURL, versionID: o.versionID, fileAttr: false, encKeyDB: o.encKeyDB, timeRef: o.timeRef, isZip: o.isZip, ignoreBucketExistsCheck: false})
+			_, cc.sourceContent, err = url2Stat(ctx, o.sourceStat(cc.sourceURL, o.versionID))
 		} else {
 			_, cc.sourceContent, err = firstURL2Stat(ctx, cc.sourceURL, o.timeRef, o.isZip)
 		}
@@ -86,7 +86,7 @@ func guessCopyURLType(ctx context.Context, o prepareCopyURLsOpts) (*copyURLsCont
 
 		// If target is a folder, it is Type B.
 		var isDir bool
-		isDir, cc.targetContent = isAliasURLDir(ctx, o.targetURL, o.encKeyDB, o.timeRef, o.ignoreBucketExistsCheck)
+		isDir, cc.targetContent = isAliasURLDir(ctx, o.targetURL, o.encKeyDB, time.Time{}, o.ignoreBucketExistsCheck)
 		if isDir {
 			cc.copyType = copyURLsTypeB
 			cc.sourceVersionID = cc.sourceContent.VersionID
@@ -101,7 +101,7 @@ func guessCopyURLType(ctx context.Context, o prepareCopyURLsOpts) (*copyURLsCont
 
 	var isDir bool
 	// Multiple source args and target is a folder. It is Type D.
-	isDir, cc.targetContent = isAliasURLDir(ctx, o.targetURL, o.encKeyDB, o.timeRef, o.ignoreBucketExistsCheck)
+	isDir, cc.targetContent = isAliasURLDir(ctx, o.targetURL, o.encKeyDB, time.Time{}, o.ignoreBucketExistsCheck)
 	if isDir {
 		cc.copyType = copyURLsTypeD
 		return cc, nil
@@ -116,7 +116,7 @@ func guessCopyURLType(ctx context.Context, o prepareCopyURLsOpts) (*copyURLsCont
 func prepareCopyURLsTypeA(ctx context.Context, cc copyURLsContent, o prepareCopyURLsOpts) URLs {
 	var err *probe.Error
 	if cc.sourceContent == nil {
-		_, cc.sourceContent, err = url2Stat(ctx, url2StatOptions{urlStr: cc.sourceURL, versionID: cc.sourceVersionID, fileAttr: false, encKeyDB: o.encKeyDB, timeRef: time.Time{}, isZip: o.isZip, ignoreBucketExistsCheck: false})
+		_, cc.sourceContent, err = url2Stat(ctx, o.sourceStat(cc.sourceURL, cc.sourceVersionID))
 		if err != nil {
 			// Source does not exist or insufficient privileges.
 			return URLs{Error: err.Trace(cc.sourceURL)}
@@ -147,7 +147,7 @@ func makeCopyContentTypeA(cc copyURLsContent) URLs {
 func prepareCopyURLsTypeB(ctx context.Context, cc copyURLsContent, o prepareCopyURLsOpts) URLs {
 	var err *probe.Error
 	if cc.sourceContent == nil {
-		_, cc.sourceContent, err = url2Stat(ctx, url2StatOptions{urlStr: cc.sourceURL, versionID: cc.sourceVersionID, fileAttr: false, encKeyDB: o.encKeyDB, timeRef: o.timeRef, isZip: o.isZip, ignoreBucketExistsCheck: o.ignoreBucketExistsCheck})
+		_, cc.sourceContent, err = url2Stat(ctx, o.sourceStat(cc.sourceURL, cc.sourceVersionID))
 		if err != nil {
 			// Source does not exist or insufficient privileges.
 			return URLs{Error: err.Trace(cc.sourceURL)}
@@ -216,7 +216,11 @@ func prepareCopyURLsTypeC(ctx context.Context, cc copyURLsContent, o prepareCopy
 	}
 
 	if cc.sourceContent == nil {
-		_, cc.sourceContent, err = url2Stat(ctx, url2StatOptions{urlStr: cc.sourceURL, versionID: "", fileAttr: false, encKeyDB: o.encKeyDB, timeRef: time.Time{}, isZip: o.isZip, ignoreBucketExistsCheck: false})
+		if !o.timeRef.IsZero() {
+			_, cc.sourceContent, err = firstURL2Stat(ctx, cc.sourceURL, o.timeRef, o.isZip)
+		} else {
+			_, cc.sourceContent, err = url2Stat(ctx, o.sourceStat(cc.sourceURL, ""))
+		}
 		if err != nil {
 			return returnErrorAndCloseChannel(err.Trace(cc.sourceURL))
 		}
@@ -237,7 +241,9 @@ func prepareCopyURLsTypeC(ctx context.Context, cc copyURLsContent, o prepareCopy
 	go func(sourceClient Client, cc copyURLsContent, o prepareCopyURLsOpts, copyURLsCh chan URLs) {
 		defer close(copyURLsCh)
 
-		for sourceContent := range sourceClient.List(ctx, ListOptions{Recursive: o.isRecursive, TimeRef: o.timeRef, ShowDir: DirNone, ListZip: o.isZip}) {
+		list := objectListOptions(o.isRecursive, false, o.timeRef)
+		list.ListZip = o.isZip
+		for sourceContent := range sourceClient.List(ctx, list) {
 			if sourceContent.Err != nil {
 				// Listing failed.
 				copyURLsCh <- URLs{Error: sourceContent.Err.Trace(sourceClient.GetURL().String())}
@@ -316,6 +322,16 @@ type prepareCopyURLsOpts struct {
 	versionID               string
 	isZip                   bool
 	ignoreBucketExistsCheck bool
+}
+
+// A non-recursive source lookup always names one object. The destination,
+// on the other hand, is resolved in the current namespace.
+func (o prepareCopyURLsOpts) sourceStat(url, id string) url2StatOptions {
+	return url2StatOptions{
+		urlStr: url, versionID: id, encKeyDB: o.encKeyDB,
+		timeRef: o.timeRef, headOnly: !o.timeRef.IsZero(),
+		isZip: o.isZip, ignoreBucketExistsCheck: o.ignoreBucketExistsCheck,
+	}
 }
 
 type copyURLsContent struct {

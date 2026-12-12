@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
@@ -146,17 +145,6 @@ func (t tagListMessage) String() string {
 	return strings.Join(strs, "\n")
 }
 
-// parseTagListSyntax performs command-line input validation for tag list command.
-func parseTagListSyntax(ctx *cli.Context) (targetURL, versionID string, timeRef time.Time, withVersions, recursive bool) {
-	if len(ctx.Args()) != 1 {
-		showCommandHelpAndExit(ctx, globalErrorExitStatus)
-	}
-
-	targetURL = ctx.Args().Get(0)
-	versionID, timeRef, withVersions, recursive = parseTagVersionFlags(ctx)
-	return
-}
-
 // showTags pretty prints tags of a bucket or a specified object/version
 func showTags(ctx context.Context, clnt Client, versionID string) {
 	targetName := clnt.GetURL().String()
@@ -181,58 +169,13 @@ func showTags(ctx context.Context, clnt Client, versionID string) {
 	})
 }
 
-func showTagsSingle(ctx context.Context, alias, url, versionID string) *probe.Error {
-	newClnt, err := newClientFromAlias(alias, url)
-	if err != nil {
-		return err
-	}
-
-	showTags(ctx, newClnt, versionID)
-	return nil
-}
-
 func mainListTag(cliCtx *cli.Context) error {
-	ctx, cancelListTag := context.WithCancel(globalContext)
-	defer cancelListTag()
-
+	if len(cliCtx.Args()) != 1 {
+		showCommandHelpAndExit(cliCtx, globalErrorExitStatus)
+	}
 	console.SetColor("Name", color.New(color.Bold, color.FgCyan))
 	console.SetColor("Key", color.New(color.FgGreen))
 	console.SetColor("Value", color.New(color.FgYellow))
 	console.SetColor("NoTags", color.New(color.FgRed))
-
-	targetURL, versionID, timeRef, withVersions, recursive := parseTagListSyntax(cliCtx)
-
-	clnt, err := newClient(targetURL)
-	fatalIf(err, "Unable to initialize target "+targetURL)
-
-	alias, urlStr, _ := mustExpandAlias(targetURL)
-	if timeRef.IsZero() && !withVersions && !recursive {
-		err := showTagsSingle(ctx, alias, urlStr, versionID)
-		fatalIf(err.Trace(), "Unable to show tags on `%s`", targetURL)
-		return nil
-	}
-
-	for content := range clnt.List(ctx, ListOptions{TimeRef: timeRef, WithOlderVersions: withVersions, Recursive: recursive}) {
-		if content.Err != nil {
-			fatalIf(content.Err.Trace(), "Unable to list target "+targetURL)
-			continue
-		}
-
-		// Skip if its delete marker
-		if content.IsDeleteMarker {
-			continue
-		}
-
-		if !recursive && getStandardizedURL(alias+getKey(content)) != getStandardizedURL(targetURL) {
-			break
-		}
-
-		err := showTagsSingle(ctx, alias, content.URL.String(), content.VersionID)
-		if err != nil {
-			errorIf(err.Trace(clnt.GetURL().String()), "Invalid URL")
-			continue
-		}
-	}
-
-	return nil
+	return forEachTagTarget(cliCtx, showTags)
 }

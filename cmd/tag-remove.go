@@ -20,7 +20,6 @@ package cmd
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
@@ -113,16 +112,6 @@ func (t tagRemoveMessage) JSON() string {
 	return string(msgBytes)
 }
 
-func parseRemoveTagSyntax(ctx *cli.Context) (targetURL, versionID string, timeRef time.Time, withVersions, recursive bool) {
-	if len(ctx.Args()) != 1 {
-		showCommandHelpAndExit(ctx, globalErrorExitStatus)
-	}
-
-	targetURL = ctx.Args().Get(0)
-	versionID, timeRef, withVersions, recursive = parseTagVersionFlags(ctx)
-	return
-}
-
 // Delete tags of a bucket or a specified object/version
 func deleteTags(ctx context.Context, clnt Client, versionID string) {
 	targetName := clnt.GetURL().String()
@@ -143,52 +132,10 @@ func deleteTags(ctx context.Context, clnt Client, versionID string) {
 	})
 }
 
-func deleteTagsSingle(ctx context.Context, alias, url, versionID string) *probe.Error {
-	newClnt, err := newClientFromAlias(alias, url)
-	if err != nil {
-		return err
-	}
-
-	deleteTags(ctx, newClnt, versionID)
-	return nil
-}
-
 func mainRemoveTag(cliCtx *cli.Context) error {
-	ctx, cancelList := context.WithCancel(globalContext)
-	defer cancelList()
-
+	if len(cliCtx.Args()) != 1 {
+		showCommandHelpAndExit(cliCtx, globalErrorExitStatus)
+	}
 	console.SetColor("Remove", color.New(color.FgGreen))
-
-	targetURL, versionID, timeRef, withVersions, recursive := parseRemoveTagSyntax(cliCtx)
-
-	clnt, pErr := newClient(targetURL)
-	fatalIf(pErr, "Unable to initialize target "+targetURL)
-
-	alias, urlStr, _ := mustExpandAlias(targetURL)
-	if timeRef.IsZero() && !withVersions && !recursive {
-		err := deleteTagsSingle(ctx, alias, urlStr, versionID)
-		fatalIf(err.Trace(), "Unable to remove tags on `%s`", targetURL)
-		return nil
-	}
-	for content := range clnt.List(ctx, ListOptions{TimeRef: timeRef, WithOlderVersions: withVersions, Recursive: recursive}) {
-		if content.Err != nil {
-			fatalIf(content.Err.Trace(), "Unable to list target "+targetURL)
-		}
-
-		// Skip if its delete marker
-		if content.IsDeleteMarker {
-			continue
-		}
-
-		if !recursive && getStandardizedURL(alias+getKey(content)) != getStandardizedURL(targetURL) {
-			break
-		}
-
-		err := deleteTagsSingle(ctx, alias, content.URL.String(), content.VersionID)
-		if err != nil {
-			errorIf(err.Trace(clnt.GetURL().String()), "Invalid URL")
-			continue
-		}
-	}
-	return nil
+	return forEachTagTarget(cliCtx, deleteTags)
 }

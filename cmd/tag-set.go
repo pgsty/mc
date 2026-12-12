@@ -19,7 +19,6 @@ package cmd
 
 import (
 	"context"
-	"time"
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
@@ -118,22 +117,6 @@ func (t tagSetMessage) JSON() string {
 	return string(msgBytes)
 }
 
-func parseSetTagSyntax(ctx *cli.Context) (targetURL, versionID string, timeRef time.Time, withVersions bool, tags string, recursive bool, excludeFolders bool) {
-	if len(ctx.Args()) != 2 || ctx.Args().Get(1) == "" {
-		showCommandHelpAndExit(ctx, globalErrorExitStatus)
-	}
-
-	targetURL = ctx.Args().Get(0)
-	tags = ctx.Args().Get(1)
-	versionID, timeRef, withVersions, recursive = parseTagVersionFlags(ctx)
-	excludeFolders = ctx.Bool("exclude-folders")
-
-	if excludeFolders && !recursive {
-		fatalIf(errDummy().Trace(), "'--exclude-folders' must be used with --recursive only")
-	}
-	return
-}
-
 // Set tags to a bucket or to a specified object/version
 func setTags(ctx context.Context, clnt Client, versionID, tags string) {
 	targetName := clnt.GetURL().String()
@@ -153,58 +136,13 @@ func setTags(ctx context.Context, clnt Client, versionID, tags string) {
 	})
 }
 
-func setTagsSingle(ctx context.Context, alias, url, versionID, tags string) *probe.Error {
-	newClnt, err := newClientFromAlias(alias, url)
-	if err != nil {
-		return err
-	}
-
-	setTags(ctx, newClnt, versionID, tags)
-	return nil
-}
-
 func mainSetTag(cliCtx *cli.Context) error {
-	ctx, cancelSetTag := context.WithCancel(globalContext)
-	defer cancelSetTag()
-
+	if len(cliCtx.Args()) != 2 || cliCtx.Args().Get(1) == "" {
+		showCommandHelpAndExit(cliCtx, globalErrorExitStatus)
+	}
 	console.SetColor("List", color.New(color.FgGreen))
-
-	targetURL, versionID, timeRef, withVersions, tags, recursive, excludeFolders := parseSetTagSyntax(cliCtx)
-
-	clnt, err := newClient(targetURL)
-	fatalIf(err.Trace(cliCtx.Args()...), "Unable to initialize target "+targetURL)
-
-	alias, urlStr, _ := mustExpandAlias(targetURL)
-	if timeRef.IsZero() && !withVersions && !recursive && !excludeFolders {
-		err := setTagsSingle(ctx, alias, urlStr, versionID, tags)
-		fatalIf(err.Trace(), "Unable to set tags on `%s`", targetURL)
-		return nil
-	}
-	for content := range clnt.List(ctx, ListOptions{TimeRef: timeRef, WithOlderVersions: withVersions, Recursive: recursive}) {
-		if content.Err != nil {
-			fatalIf(content.Err.Trace(), "Unable to list target "+targetURL)
-			continue
-		}
-
-		// Dont set tag for the delete marker
-		if content.IsDeleteMarker {
-			continue
-		}
-
-		if excludeFolders && content.Type.IsDir() {
-			continue
-		}
-
-		if !recursive && getStandardizedURL(alias+getKey(content)) != getStandardizedURL(targetURL) {
-			break
-		}
-
-		err := setTagsSingle(ctx, alias, content.URL.String(), content.VersionID, tags)
-		if err != nil {
-			errorIf(err.Trace(clnt.GetURL().String()), "Invalid URL")
-			continue
-		}
-	}
-
-	return nil
+	tags := cliCtx.Args().Get(1)
+	return forEachTagTarget(cliCtx, func(ctx context.Context, clnt Client, id string) {
+		setTags(ctx, clnt, id, tags)
+	})
 }

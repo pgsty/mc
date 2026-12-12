@@ -325,12 +325,7 @@ func getRetention(ctx context.Context, target, versionID string, timeRef time.Ti
 		return nil
 	}
 
-	lstOptions := ListOptions{Recursive: isRecursive, ShowDir: DirNone}
-	if !timeRef.IsZero() {
-		lstOptions.WithOlderVersions = withVersions
-		lstOptions.WithDeleteMarkers = true
-		lstOptions.TimeRef = timeRef
-	}
+	lstOptions := objectListOptions(isRecursive, withVersions, timeRef)
 
 	var cErr error
 	var atLeastOneObjectOrVersionFound bool
@@ -341,15 +336,6 @@ func getRetention(ctx context.Context, target, versionID string, timeRef time.Ti
 			cErr = exitStatus(globalErrorExitStatus) // Set the exit status.
 			continue
 		}
-		// The spec does not allow setting retention on delete marker
-		if content.IsDeleteMarker {
-			continue
-		}
-
-		if !isRecursive && getStandardizedURL(alias+getKey(content)) != getStandardizedURL(target) {
-			break
-		}
-
 		err := infoRetentionSingle(ctx, alias, content.URL.String(), content.VersionID, true)
 		if err != nil {
 			errorIf(err.Trace(clnt.GetURL().String()), "Invalid URL")

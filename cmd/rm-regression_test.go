@@ -53,8 +53,18 @@ func TestRmResultMessage(t *testing.T) {
 	result := RemoveResult{BucketName: "bucket"}
 	result.ObjectName, result.ObjectVersionID = "directory/", "old"
 	result.DeleteMarker, result.DeleteMarkerVersionID = true, "marker"
-	if got := rmResultMessage("s3", result); got.Key != "s3/bucket/directory/" || !got.DeleteMarker || got.VersionID != "marker" {
+	if got := rmResultMessage("s3", result); got.Key != "s3/bucket/directory/" || !got.DeleteMarker || got.VersionID != "marker" || !strings.HasPrefix(got.String(), "Created delete marker ") {
 		t.Errorf("delete marker receipt: %+v", got)
+	}
+	result.removedDeleteMarker = true
+	result.DeleteMarkerVersionID = ""
+	msg := rmResultMessage("s3", result)
+	if msg.VersionID != "old" || !strings.HasPrefix(msg.String(), "Removed delete marker ") {
+		t.Errorf("removed marker receipt: %+v", msg)
+	}
+	msg.DryRun = true
+	if !strings.HasPrefix(msg.String(), "DRYRUN: Removing delete marker ") {
+		t.Errorf("marker preview: %+v", msg)
 	}
 }
 
@@ -1002,5 +1012,118 @@ func TestRmChecksAllVersionTargetsBeforeRemoving(t *testing.T) {
 	r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "rm", "--rewind=1d", "b4/bucket/key", t.TempDir())
 	if r.exitCode != 1 || requests.Load() != 0 || !bytes.Contains(r.stdout, []byte("--rewind")) {
 		t.Fatalf("exit=%d requests=%d %s", r.exitCode, requests.Load(), r.stdout)
+	}
+}
+
+func TestRmVersionSelectionAndReceipts(t *testing.T) {
+	const marker = "<DeleteMarker><Key>doc</Key><VersionId>gone</VersionId><LastModified>2026-01-03T00:00:00Z</LastModified><IsLatest>true</IsLatest></DeleteMarker>"
+	const older = "<Version><Key>doc</Key><VersionId>earlier</VersionId><LastModified>2026-01-02T00:00:00Z</LastModified></Version>"
+	const other = "<Version><Key>doc.old</Key><VersionId>null</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified><IsLatest>true</IsLatest></Version>"
+	const rewind = "--rewind=2026-01-04T00:00:00Z"
+	const history = marker + older + other
+	type version struct{ key, id string }
+	removed := version{"doc", "gone"}
+	body := version{"doc", "earlier"}
+	sibling := version{"doc.old", "null"}
+	for _, tc := range []struct {
+		name, listing string
+		flags         []string
+		want          map[version]bool
+		fail          bool
+	}{
+		{"snapshot", history, []string{"-r", rewind}, map[version]bool{sibling: false}, false},
+		{"hidden", marker + older, []string{"-r", rewind}, nil, false},
+		{"exact history", history, []string{"--versions"}, map[version]bool{removed: true, body: false}, false},
+		{"explicit marker", "", []string{"--vid=gone"}, map[version]bool{removed: true}, false},
+		{"all", history, []string{"-r", rewind, "--versions"}, map[version]bool{removed: true, body: false, sibling: false}, false},
+		{"non-current", history, []string{"-r", "--versions", "--non-current"}, map[version]bool{removed: true, body: false}, false},
+		{"same ID on different keys", strings.Replace(history, ">gone<", ">null<", 1), []string{"-r", "--versions"}, map[version]bool{{"doc", "null"}: true, body: false, sibling: false}, false},
+		{"no id", strings.Replace(other, "<VersionId>null</VersionId>", "", 1), []string{"-r", rewind}, nil, true},
+		{"unsupported", "unsupported", []string{"-r", rewind}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				q := r.URL.Query()
+				switch {
+				case r.Method == http.MethodGet && q.Has("versions"):
+					if tc.listing == "unsupported" {
+						w.WriteHeader(http.StatusNotImplemented)
+						fmt.Fprint(w, "<Error><Code>NotImplemented</Code></Error>")
+						return
+					}
+					fmt.Fprintf(w, "<ListVersionsResult>%s</ListVersionsResult>", tc.listing)
+				case r.Method == http.MethodHead && q.Get("versionId") == "gone":
+					w.Header().Set("X-Amz-Delete-Marker", "true")
+					w.Header().Set("X-Amz-Version-Id", "gone")
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				case r.Method == http.MethodPost && q.Has("delete"):
+					posts.Add(1)
+					var req struct {
+						Objects []struct {
+							Key string
+							ID  string `xml:"VersionId"`
+						} `xml:"Object"`
+					}
+					if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+						return
+					}
+					fmt.Fprint(w, "<DeleteResult>")
+					// Some servers acknowledge a removed marker with just key and
+					// version. Return results in the reverse of the request order.
+					for i := len(req.Objects) - 1; i >= 0; i-- {
+						obj := req.Objects[i]
+						if _, ok := tc.want[version{obj.Key, obj.ID}]; !ok {
+							t.Errorf("unexpected delete %+v", obj)
+						}
+						fmt.Fprintf(w, "<Deleted><Key>%s</Key><VersionId>%s</VersionId></Deleted>", obj.Key, obj.ID)
+					}
+					fmt.Fprint(w, "</DeleteResult>")
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			for _, preview := range []bool{true, false} {
+				args := append([]string{"--json", "rm", "--force"}, tc.flags...)
+				if preview {
+					args = append(args, "--dry-run")
+				}
+				r := runCLI(t, srv.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/doc")...)
+				wantPosts := int32(0)
+				if !preview && len(tc.want) > 0 {
+					wantPosts = 1
+				}
+				if (r.exitCode != 0) != tc.fail || posts.Load() != wantPosts {
+					t.Fatalf("preview=%t exit=%d posts=%d output=%s %s", preview, r.exitCode, posts.Load(), r.stdout, r.stderr)
+				}
+				if tc.fail {
+					continue
+				}
+				seen := make(map[version]bool)
+				for line := range bytes.Lines(r.stdout) {
+					var msg struct {
+						Status, Key, VersionID                    string
+						DryRun, DeleteMarker, RemovedDeleteMarker bool
+					}
+					if err := json.Unmarshal(line, &msg); err != nil {
+						t.Fatal(err)
+					}
+					v := version{strings.TrimPrefix(msg.Key, "b4/bucket/"), msg.VersionID}
+					marker, ok := tc.want[v]
+					if msg.Status != "success" || msg.DryRun != preview || msg.DeleteMarker != marker || msg.RemovedDeleteMarker != marker ||
+						!ok || seen[v] || msg.Key != "b4/bucket/"+v.key {
+						t.Fatalf("unexpected receipt %s", line)
+					}
+					seen[v] = true
+				}
+				if len(seen) != len(tc.want) {
+					t.Fatalf("missing receipts, got %s want %v", r.stdout, tc.want)
+				}
+			}
+		})
 	}
 }
