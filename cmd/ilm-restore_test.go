@@ -66,6 +66,28 @@ func TestILMRestoreMissingObject(t *testing.T) {
 	}
 }
 
+func TestILMRestoreRejectsAmbiguousVersions(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	for _, flags := range [][]string{
+		{"-r", "--vid=v1"},
+		{"--versions", "--version-id", "v1"},
+		{"--vid="},
+		{"--version-id", ""},
+		{"--versions", "--recursive", "--vid=null"},
+	} {
+		args := append([]string{"--json", "ilm", "restore"}, flags...)
+		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/item")...)
+		if n := requests.Swap(0); n != 0 || r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("--version-id")) {
+			t.Errorf("flags=%v requests=%d exit=%d stdout=%s", flags, n, r.exitCode, r.stdout)
+		}
+	}
+}
+
 func TestILMRestoreResults(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string
@@ -89,6 +111,17 @@ func TestILMRestoreResults(t *testing.T) {
 		},
 		{name: "empty prefix", args: []string{"-r", "b4/bucket/"}},
 		{name: "listing denied", args: []string{"-r", "b4/bucket/"}, listError: true, wantErrors: 1},
+		{name: "versions without key", args: []string{"--versions", "b4/bucket/"}, wantErrors: 1},
+		{
+			name: "truncated key", args: []string{"-r", "--versions", "b4/bucket/"},
+			keys: []string{"key@v2"}, listError: true, wantErrors: 1,
+			wantPosts: []string{"key@v2"}, wantHeads: []string{"key@v2"},
+		},
+		{
+			name: "subsequent bucket denied", args: []string{"-r", "--versions", "b4/"},
+			keys: []string{"key@v2"}, wantErrors: 1, wantRestored: 1,
+			wantPosts: []string{"key@v2"}, wantHeads: []string{"key@v2"},
+		},
 		{
 			name: "late listing error", args: []string{"-r", "b4/bucket/"}, keys: []string{"ok"}, listError: true,
 			wantPosts: []string{"ok"}, wantHeads: []string{"ok"}, wantErrors: 1, wantRestored: 1,
@@ -97,6 +130,43 @@ func TestILMRestoreResults(t *testing.T) {
 			name: "mixed", args: []string{"-r", "b4/bucket/"}, keys: []string{"a", "denied", "rejected", "z"},
 			wantPosts: []string{"a", "denied", "rejected", "z"}, wantHeads: []string{"a", "denied", "z"},
 			wantErrors: 2, wantRestored: 2,
+		},
+		{
+			name: "one key all versions", args: []string{"--versions", "b4/bucket/item"},
+			keys:      []string{"item@marker", "item@v2", "item@null", "item.old@v2", "item.old@v1"},
+			wantPosts: []string{"item@v2", "item@null"}, wantHeads: []string{"item@v2", "item@null"}, wantRestored: 1,
+		},
+		{
+			name: "trailing slash", args: []string{"--versions", "b4/bucket/item/"},
+			keys:      []string{"item/@old", "item/child@v2"},
+			wantPosts: []string{"item/@old"}, wantHeads: []string{"item/@old"}, wantRestored: 1,
+		},
+		{
+			name: "only sibling", args: []string{"--versions", "b4/bucket/item"},
+			keys: []string{"item.old@v2"}, wantErrors: 1,
+		},
+		{
+			name: "only marker", args: []string{"--versions", "b4/bucket/item"},
+			keys: []string{"item@marker"}, wantErrors: 1,
+		},
+		{
+			name: "missing version ID", args: []string{"--versions", "b4/bucket/item"},
+			keys: []string{"item"}, wantErrors: 1,
+		},
+		{
+			name: "late missing version ID", args: []string{"--versions", "b4/bucket/item"},
+			keys: []string{"item@v2", "item"}, wantErrors: 1,
+			wantPosts: []string{"item@v2"}, wantHeads: []string{"item@v2"},
+		},
+		{
+			name: "malformed next key", args: []string{"--versions", "-r", "b4/bucket/"},
+			keys: []string{"item@v2", "other"}, wantErrors: 1, wantRestored: 1,
+			wantPosts: []string{"item@v2"}, wantHeads: []string{"item@v2"},
+		},
+		{
+			name: "one key rejected version", args: []string{"--versions", "b4/bucket/a"},
+			keys:      []string{"a@v2", "a@v1", "aa@v1"},
+			wantPosts: []string{"a@v2", "a@v1"}, wantHeads: []string{"a@v2"}, wantErrors: 1,
 		},
 		{
 			name: "all versions", args: []string{"-r", "--versions", "b4/bucket/"}, keys: []string{"key@v2", "key@v1", "other@v1"},
@@ -121,17 +191,26 @@ func TestILMRestoreResults(t *testing.T) {
 					key += "@" + id
 				}
 				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/" && tc.args[len(tc.args)-1] == "b4/":
+					fmt.Fprint(w, "<ListAllMyBucketsResult><Buckets><Bucket><Name>bucket</Name></Bucket><Bucket><Name>next</Name></Bucket></Buckets></ListAllMyBucketsResult>")
 				case r.Method == http.MethodGet && (q.Has("list-type") || q.Has("versions")):
-					if tc.listError && (len(tc.keys) == 0 || q.Has("continuation-token")) {
+					if r.URL.Path == "/next/" || tc.listError && (len(tc.keys) == 0 || q.Has("continuation-token") || q.Has("key-marker")) {
 						w.WriteHeader(http.StatusForbidden)
 						fmt.Fprint(w, "<Error><Code>AccessDenied</Code><Message>listing stopped</Message></Error>")
 						return
 					}
 					if q.Has("versions") {
 						fmt.Fprint(w, "<ListVersionsResult>")
+						if tc.listError {
+							fmt.Fprint(w, "<IsTruncated>true</IsTruncated><NextKeyMarker>key</NextKeyMarker><NextVersionIdMarker>v2</NextVersionIdMarker>")
+						}
 						for _, obj := range tc.keys {
 							key, version, _ := strings.Cut(obj, "@")
-							fmt.Fprintf(w, "<Version><Key>%s</Key><VersionId>%s</VersionId></Version>", key, version)
+							if version == "marker" {
+								fmt.Fprintf(w, "<DeleteMarker><Key>%s</Key><VersionId>marker</VersionId></DeleteMarker>", key)
+							} else {
+								fmt.Fprintf(w, "<Version><Key>%s</Key><VersionId>%s</VersionId></Version>", key, version)
+							}
 						}
 						fmt.Fprint(w, "</ListVersionsResult>")
 						return

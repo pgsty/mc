@@ -42,7 +42,7 @@ var (
 		},
 		cli.BoolFlag{
 			Name:  "versions",
-			Usage: "apply on versions",
+			Usage: "restore all object versions of the selected key or recursive prefix",
 		},
 		cli.StringFlag{
 			Name:  "version-id, vid",
@@ -134,7 +134,7 @@ func sendRestoreRequests(ctx context.Context, targetAlias, targetURL, targetVers
 		pending <- restoreTarget{url, versionID, client}
 	}
 
-	if !recursive {
+	if !recursive && !applyOnVersions {
 		if ctx.Err() == nil {
 			send(targetURL, targetVersionID)
 		}
@@ -146,19 +146,29 @@ func sendRestoreRequests(ctx context.Context, targetAlias, targetURL, targetVers
 		sent <- restoreResult{err.Trace(), "Unable to list folder."}
 		return
 	}
-	for content := range client.List(ctx, ListOptions{
-		Recursive:         true,
-		WithOlderVersions: applyOnVersions,
-		ShowDir:           DirNone,
-	}) {
+	seen := false
+	for content := range client.List(ctx, objectListOptions(recursive, applyOnVersions, time.Time{})) {
 		if ctx.Err() != nil {
 			continue // Drain the listing without issuing more requests.
 		}
+		seen = true
 		if content.Err != nil {
-			sent <- restoreResult{content.Err.Trace(client.GetURL().String()), "Unable to list folder."}
+			sent <- restoreResult{content.Err.Trace(client.GetURL().String()), "Unable to list restore targets."}
+			if applyOnVersions && prev != "" {
+				// A malformed version identifies its key. A failed page can
+				// interrupt the last key in this bucket, never another bucket.
+				bucket, key := url2BucketAndObject(&content.URL)
+				prevBucket, _ := url2BucketAndObject(newClientURL(prev))
+				if bucket == prevBucket && (key == "" || content.URL.String() == prev) {
+					pending <- restoreTarget{url: prev}
+				}
+			}
 			continue
 		}
 		send(content.URL.String(), content.VersionID)
+	}
+	if !recursive && !seen && ctx.Err() == nil {
+		sent <- restoreResult{probe.NewError(ObjectMissing{}).Trace(targetURL), "No object versions found to restore."}
 	}
 }
 
