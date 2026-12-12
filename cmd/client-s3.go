@@ -966,6 +966,10 @@ func (c *S3Client) Get(ctx context.Context, opts GetOptions) (io.ReadCloser, *Cl
 	return reader, c.objectInfo2ClientContent(bucket, objectInfo), nil
 }
 
+func useMultipartCopy(size int64, disabled bool) bool {
+	return !disabled && size >= 64<<20
+}
+
 // Copy - copy object, uses server side copy API. Also uses an abstracted API
 // such that large file sizes will be copied in multipart manner on server
 // side.
@@ -1027,15 +1031,18 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 		delete(metadata, AmzObjectLockLegalHold)
 	}
 
-	// Assign metadata after irrelevant parts are delete above
 	destOpts.UserMetadata = metadata
 	destOpts.ReplaceMetadata = len(metadata) > 0
 
 	var e error
-	if opts.disableMultipart || opts.size < 64*1024*1024 {
-		_, e = c.api.CopyObject(ctx, destOpts, srcOpts)
-	} else {
+	if useMultipartCopy(opts.size, opts.disableMultipart) {
+		// ComposeObject's internal HEAD omits tag values and strips user
+		// header prefixes. Always use the complete set supplied by the caller.
+		destOpts.ReplaceMetadata = true
+		destOpts.ReplaceTags = true
 		_, e = c.api.ComposeObject(ctx, destOpts, srcOpts)
+	} else {
+		_, e = c.api.CopyObject(ctx, destOpts, srcOpts)
 	}
 
 	if e != nil {

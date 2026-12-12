@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -140,44 +139,26 @@ func activeActiveModTimeUpdated(src, dst *ClientContent) bool {
 	return srcActualModTime.After(dstActualModTime)
 }
 
-// SILO lists object headers in UserMetadata. HEAD also exposes them
-// in Metadata. Compare only fields that can round trip through a list
-// and a copy, excluding storage, encryption, expiry and lock state.
+// Compare the effective copy headers that round trip through a listing.
+// Expiry, redirect, lock state and active-active timestamps are separate.
 func collectMirrorMetadata(m map[string]string, c *ClientContent, attrs map[string]string) {
-	set := func(key, value string) {
+	collectCopyMetadata(m, c)
+	mergeCopyAttributes(m, attrs)
+	for key, value := range m {
 		switch key {
 		case "Content-Type":
 			if value == "" {
-				value = "application/octet-stream"
+				m[key] = "application/octet-stream"
 			}
 		case "Content-Disposition", "Content-Encoding", "Content-Language", "Cache-Control":
-			// A streamed PUT omits empty optional headers.
 			if value == "" {
 				delete(m, key)
-				return
 			}
 		default:
 			if key == activeActiveSourceModTimeKey || !strings.HasPrefix(key, copyMetaPrefix) && !strings.HasPrefix(key, "X-Minio-Meta-") {
-				return
+				delete(m, key)
 			}
 		}
-		m[key] = value
-	}
-	for _, values := range []map[string]string{c.UserMetadata, c.Metadata} {
-		for k, v := range values {
-			set(http.CanonicalHeaderKey(k), v)
-		}
-	}
-	for k, v := range attrs {
-		key := http.CanonicalHeaderKey(k)
-		if !isCopyHeader(key) {
-			key = copyMetaPrefix + key
-			if _, explicit := attrs[key]; explicit {
-				continue
-			}
-		}
-		// The HTTP transport trims surrounding spaces and tabs on the wire.
-		set(key, strings.Trim(v, " \t"))
 	}
 }
 

@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -263,29 +262,43 @@ func filterMetadata(metadata map[string]string) map[string]string {
 	return newMetadata
 }
 
-// getAllMetadata - returns a map of user defined function
-// by combining the usermetadata of object and values passed by attr keyword
-func getAllMetadata(ctx context.Context, sourceAlias, sourceURLStr string, srcSSE encrypt.ServerSide, urls URLs) (map[string]string, *probe.Error) {
-	metadata := make(map[string]string)
-	sourceClnt, err := newClientFromAlias(sourceAlias, sourceURLStr)
-	if err != nil {
-		return nil, err.Trace(sourceAlias, sourceURLStr)
+// LIST returns full header names in UserMetadata. For HEAD and GET the
+// full names are in Metadata and UserMetadata is a second, prefix-stripped
+// view that can alias real headers (e.g. X-Amz-Meta-Content-Type).
+func copySourceHeaders(c *ClientContent) map[string]string {
+	if len(c.Metadata) != 0 {
+		return c.Metadata
 	}
+	return c.UserMetadata
+}
 
-	st, err := sourceClnt.Stat(ctx, StatOptions{preserve: true, sse: srcSSE, versionID: urls.SourceContent.VersionID})
-	if err != nil {
-		return nil, err.Trace(sourceAlias, sourceURLStr)
+// Only forward writable S3 metadata. In particular, X-Amz-Tagging-Count is
+// a response header, while X-Amz-Meta-X-Amz-Tagging-Count is user data.
+func collectCopyMetadata(m map[string]string, c *ClientContent) {
+	for k, v := range copySourceHeaders(c) {
+		key := http.CanonicalHeaderKey(k)
+		if c.URL.Type == objectStorage {
+			switch key {
+			case "Content-Type", "Content-Disposition", "Content-Encoding", "Content-Language", "Cache-Control",
+				"Expires", "X-Amz-Website-Redirect-Location", AmzObjectLockLegalHold, AmzObjectLockMode, AmzObjectLockRetainUntilDate:
+			default:
+				if !strings.HasPrefix(key, copyMetaPrefix) && !strings.HasPrefix(key, "X-Minio-Meta-") {
+					continue
+				}
+			}
+		}
+		m[key] = v
 	}
+}
 
-	for k, v := range st.Metadata {
-		metadata[http.CanonicalHeaderKey(k)] = v
+func copyMetadata(source, target *ClientContent) map[string]string {
+	m := make(map[string]string, len(copySourceHeaders(source))+len(target.UserMetadata))
+	collectCopyMetadata(m, source)
+	for k, v := range target.Metadata {
+		m[http.CanonicalHeaderKey(k)] = v
 	}
-
-	for k, v := range urls.TargetContent.UserMetadata {
-		metadata[http.CanonicalHeaderKey(k)] = v
-	}
-
-	return filterMetadata(metadata), nil
+	mergeCopyAttributes(m, target.UserMetadata)
+	return m
 }
 
 const copyMetaPrefix = "X-Amz-Meta-"
@@ -311,7 +324,7 @@ func isCopyHeader(key string) bool {
 }
 
 // CopyObject strips the first X-Amz-Meta- and interprets names such as
-// Content-Type as HTTP headers. Only a streamed PUT keeps them distinct.
+// Content-Type as HTTP headers. PUT and multipart initiation keep them distinct.
 func needsMetadataStream(values map[string]string) bool {
 	for k := range values {
 		if bare, ok := strings.CutPrefix(http.CanonicalHeaderKey(k), copyMetaPrefix); ok && isCopyHeader(bare) {
@@ -321,28 +334,63 @@ func needsMetadataStream(values map[string]string) bool {
 	return false
 }
 
-// CopyObject and PutObject accept bare and prefixed custom headers.
-// Remove the other spelling so map iteration cannot undo an explicit --attr.
+// Resolve short --attr names to their wire names before comparing or
+// transferring. An explicitly prefixed attribute wins over a short one.
 func mergeCopyAttributes(metadata, attrs map[string]string) {
 	for k, v := range attrs {
 		key := http.CanonicalHeaderKey(k)
-		if bare, ok := strings.CutPrefix(key, copyMetaPrefix); ok {
-			if !isCopyHeader(bare) {
-				delete(metadata, bare)
-			}
-		} else if !isCopyHeader(key) {
-			if _, explicit := attrs[copyMetaPrefix+key]; explicit {
+		if !isCopyHeader(key) {
+			key = copyMetaPrefix + key
+			if _, explicit := attrs[key]; explicit {
 				continue
 			}
-			delete(metadata, copyMetaPrefix+key)
 		}
-		metadata[key] = v
+		if bare, ok := strings.CutPrefix(key, copyMetaPrefix); ok && !isCopyHeader(bare) {
+			delete(metadata, bare)
+		}
+		metadata[key] = strings.Trim(v, " \t")
 	}
 }
 
-// uploadSourceToTargetURL - uploads to targetURL from source.
-// optionally optimizes copy for object sizes <= 5GiB by using
-// server side copy operation.
+// Transfer metadata belongs to an exact object, including when the key
+// ends in '/'. A prefix lookup cannot supply its headers or tags.
+func statCopySource(ctx context.Context, alias string, source *ClientContent, sse encrypt.ServerSide, withTags bool) (*ClientContent, *probe.Error) {
+	clnt, err := newClientFromAlias(alias, source.URL.String())
+	if err != nil {
+		return nil, err
+	}
+	if s3, ok := clnt.(*S3Client); ok {
+		bucket, key := s3.url2BucketAndObject()
+		opts := minio.StatObjectOptions{ServerSideEncryption: sse, VersionID: source.VersionID}
+		if withTags {
+			opts.Set("X-Amz-Tagging-Directive", "ACCESS")
+		}
+		return s3.getObjectStat(ctx, bucket, key, opts)
+	}
+	return clnt.Stat(ctx, StatOptions{preserve: true})
+}
+
+// Don't let mv delete the source if a server reports tags but omits
+// some or all of them from a GET or HEAD with tag access.
+func setCopyTags(metadata map[string]string, content *ClientContent, knownCount string) *probe.Error {
+	count := content.Metadata["X-Amz-Tagging-Count"]
+	if count == "" {
+		count = knownCount
+	}
+	if count != "" && count != strconv.Itoa(len(content.Tags)) {
+		return probe.NewError(errors.New("incomplete source object tags"))
+	}
+	if len(content.Tags) > 0 {
+		tagSet, err := tags.NewTags(content.Tags, true)
+		if err != nil {
+			return probe.NewError(err)
+		}
+		metadata["X-Amz-Tagging"] = tagSet.String()
+	}
+	return nil
+}
+
+// uploadSourceToTargetURL uploads to targetURL from source.
 func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTargetURLOpts) URLs {
 	sourceAlias := uploadOpts.urls.SourceAlias
 	sourceURL := uploadOpts.urls.SourceContent.URL
@@ -357,7 +405,6 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	tgtSSE := getSSE(targetPath, uploadOpts.encKeyDB[targetAlias])
 
 	var err *probe.Error
-	metadata := map[string]string{}
 	var mode, until, legalHold string
 
 	// add object retention fields in metadata for target, if target wants
@@ -397,42 +444,60 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		legalHold = uploadOpts.urls.TargetContent.LegalHold
 	}
 
-	for k, v := range uploadOpts.urls.SourceContent.UserMetadata {
-		metadata[http.CanonicalHeaderKey(k)] = v
-	}
-	for k, v := range uploadOpts.urls.SourceContent.Metadata {
-		metadata[http.CanonicalHeaderKey(k)] = v
-	}
-
+	source, target := uploadOpts.urls.SourceContent, uploadOpts.urls.TargetContent
 	// A local empty directory represents a zero-byte marker. A remote key
 	// ending in '/' can carry both object data and metadata.
-	localDirMarker := sourceURL.Type == fileSystem && length == 0 && uploadOpts.urls.SourceContent.Type.IsDir()
+	localDirMarker := sourceURL.Type == fileSystem && length == 0 && source.Type.IsDir()
+	canCopy := !localDirMarker && sourceAlias == targetAlias && !uploadOpts.isZip && !uploadOpts.urls.checksum.IsSet()
 
-	// Optimize for server side copy if the host is same.
-	if !localDirMarker && sourceAlias == targetAlias && !uploadOpts.isZip && !uploadOpts.urls.checksum.IsSet() &&
-		!needsMetadataStream(metadata) && !needsMetadataStream(uploadOpts.urls.TargetContent.UserMetadata) {
-		// preserve new metadata and save existing ones.
-		if uploadOpts.preserve {
-			currentMetadata, err := getAllMetadata(ctx, sourceAlias, sourceURL.String(), srcSSE, uploadOpts.urls)
-			if err != nil {
-				return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
-			}
-			maps.Copy(metadata, currentMetadata)
-		}
+	// A stream or multipart upload must reproduce the implicit COPY tags
+	// unless the caller supplied a replacement, including --tags="".
+	_, tagsSet := target.Metadata["X-Amz-Tagging"]
+	_, tagsAttr := target.UserMetadata["X-Amz-Tagging"]
+	// A preserved download also requests the source tags.
+	copyTags := sourceURL.Type == objectStorage &&
+		(uploadOpts.preserve || sourceAlias == targetAlias && !uploadOpts.isZip) && !tagsSet && !tagsAttr
+	knownCount := source.Metadata["X-Amz-Tagging-Count"]
 
-		// Get metadata from target content as well
-		for k, v := range uploadOpts.urls.TargetContent.Metadata {
-			metadata[http.CanonicalHeaderKey(k)] = v
-		}
+	// Only single-part CopyObject strips X-Amz-Meta- from user headers.
+	// A known collision can go straight to GET without a preliminary HEAD.
+	multipart := canCopy && sourceURL.Type == objectStorage && !source.RetentionEnabled &&
+		useMultipartCopy(length, uploadOpts.urls.DisableMultipart)
+	if canCopy && !multipart && (needsMetadataStream(copySourceHeaders(source)) || needsMetadataStream(target.UserMetadata)) {
+		canCopy = false
+	}
 
-		mergeCopyAttributes(metadata, uploadOpts.urls.TargetContent.UserMetadata)
-
-		sourcePath := mirrorKey(sourceURL, sourceURL.Path)
-		if uploadOpts.urls.SourceContent.RetentionEnabled {
-			err = putTargetRetention(ctx, targetAlias, targetURL.String(), metadata)
+	// A LIST or watch event may lack headers. An existing HEAD is sufficient
+	// unless multipart copy also needs the values of the reported tags.
+	needMetadata := multipart || uploadOpts.preserve && (canCopy || localDirMarker || source.RetentionEnabled)
+	haveMetadata := sourceURL.Type == objectStorage && len(source.Metadata) != 0 && source.UserMetadata != nil
+	needTags := multipart && copyTags && knownCount != "" && knownCount != "0"
+	if needMetadata && !haveMetadata || needTags {
+		source, err = statCopySource(ctx, sourceAlias, source, srcSSE, multipart && copyTags)
+		if err != nil {
 			return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
 		}
+		if knownCount == "" {
+			knownCount = source.Metadata["X-Amz-Tagging-Count"]
+		}
+		if canCopy && !multipart && needsMetadataStream(copySourceHeaders(source)) {
+			canCopy = false
+		}
+	}
 
+	if uploadOpts.urls.SourceContent.RetentionEnabled {
+		err = putTargetRetention(ctx, targetAlias, targetURL.String(), copyMetadata(source, target))
+		return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
+	}
+
+	if canCopy {
+		metadata := copyMetadata(source, target)
+		if multipart && copyTags {
+			if err := setCopyTags(metadata, source, knownCount); err != nil {
+				return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
+			}
+		}
+		sourcePath := mirrorKey(sourceURL, sourceURL.Path)
 		opts := CopyOptions{
 			mirrorLocal:      uploadOpts.mirrorLocal,
 			srcSSE:           srcSSE,
@@ -446,30 +511,6 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		err = copySourceToTargetURL(ctx, targetAlias, targetURL.String(), sourcePath, sourceVersion, mode, until,
 			legalHold, length, uploadOpts.progress, opts)
 	} else {
-		if uploadOpts.urls.SourceContent.RetentionEnabled {
-			// preserve new metadata and save existing ones.
-			if uploadOpts.preserve {
-				currentMetadata, err := getAllMetadata(ctx, sourceAlias, sourceURL.String(), srcSSE, uploadOpts.urls)
-				if err != nil {
-					return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
-				}
-				maps.Copy(metadata, currentMetadata)
-			}
-
-			// Get metadata from target content as well
-			for k, v := range uploadOpts.urls.TargetContent.Metadata {
-				metadata[http.CanonicalHeaderKey(k)] = v
-			}
-
-			// Get userMetadata from target content as well
-			for k, v := range uploadOpts.urls.TargetContent.UserMetadata {
-				metadata[http.CanonicalHeaderKey(k)] = v
-			}
-
-			err = putTargetRetention(ctx, targetAlias, targetURL.String(), metadata)
-			return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
-		}
-
 		// Proceed with regular stream copy.
 		var (
 			content *ClientContent
@@ -477,13 +518,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		)
 
 		if localDirMarker {
-			content = uploadOpts.urls.SourceContent
-			if uploadOpts.preserve {
-				content.Metadata, err = getAllMetadata(ctx, sourceAlias, sourceURL.String(), srcSSE, uploadOpts.urls)
-				if err != nil {
-					return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
-				}
-			}
+			content = source
 			reader = io.NopCloser(strings.NewReader(""))
 		} else {
 			reader, content, err = getSourceStream(ctx, sourceAlias, sourceURL.String(), getSourceOpts{
@@ -491,7 +526,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 					VersionID: sourceVersion,
 					SSE:       srcSSE,
 					Zip:       uploadOpts.isZip,
-					Preserve:  uploadOpts.preserve,
+					Preserve:  copyTags || sourceURL.Type == fileSystem && uploadOpts.preserve,
 				},
 			})
 			if err != nil {
@@ -507,24 +542,12 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			}
 		}
 
-		metadata := make(map[string]string, len(content.Metadata))
-		maps.Copy(metadata, content.Metadata)
-
-		if content.Tags != nil {
-			tags, err := tags.NewTags(content.Tags, true)
-			if err != nil {
-				return uploadOpts.urls.WithError(probe.NewError(err))
+		metadata := copyMetadata(content, target)
+		if copyTags {
+			if err := setCopyTags(metadata, content, knownCount); err != nil {
+				return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
 			}
-			metadata["X-Amz-Tagging"] = tags.String()
-			delete(metadata, "X-Amz-Tagging-Count")
 		}
-
-		// Get metadata from target content as well
-		for k, v := range uploadOpts.urls.TargetContent.Metadata {
-			metadata[http.CanonicalHeaderKey(k)] = v
-		}
-
-		mergeCopyAttributes(metadata, uploadOpts.urls.TargetContent.UserMetadata)
 
 		var e error
 		var multipartSize uint64
