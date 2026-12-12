@@ -538,6 +538,7 @@ var appCmds = []cli.Command{
 	headCmd,
 	ilmCmd,
 	idpCmd,
+	inventoryCmd,
 	licenseCmd,
 	legalHoldCmd,
 	lsCmd,

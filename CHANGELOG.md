@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Add `inventory` for S3 bucket inventory configurations. `mcli inventory
+  add TARGET ID --destination ARN` creates a schedule that delivers CSV
+  object inventories to a destination bucket, with `Daily` or `Weekly`
+  frequency, `All` or `Current` version scope, a key-prefix filter, selected
+  optional report fields, and SSE-S3 or SSE-KMS destination encryption.
+  `mcli inventory info`, `list`, and `remove` inspect, list, and delete the
+  configurations of a bucket, with `--json` output support.
+
 ## RELEASE.2026-12-07T07-00-00Z — 2026-12-07
 
 Package version: `20261207070000.0.0`. Publication status and artifacts are
