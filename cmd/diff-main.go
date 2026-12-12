@@ -184,16 +184,17 @@ func doDiffMain(ctx context.Context, firstURL, secondURL string) error {
 	}
 
 	// Diff first and second urls.
+	var result error
 	for diffMsg := range bucketObjectDifference(ctx, firstClient, secondClient) {
 		if diffMsg.Error != nil {
 			errorIf(diffMsg.Error, "Unable to calculate objects difference.")
-			// Ignore error and proceed to next object.
+			result = exitStatus(globalErrorExitStatus)
 			continue
 		}
 		printMsg(diffMsg)
 	}
 
-	return nil
+	return result
 }
 
 // mainDiff main for 'diff'.
