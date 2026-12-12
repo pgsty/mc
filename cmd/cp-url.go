@@ -329,6 +329,77 @@ type copyURLsContent struct {
 	sourceVersionID string
 }
 
+type copyDestination struct {
+	name, source string
+}
+
+type copyName struct {
+	parent, folded string
+}
+
+// Explicit copies are held until all arguments are checked. A recursive
+// listing retains only names, never the object data or the listing itself.
+type copyDestinations struct {
+	single  bool
+	seen    map[copyName][]copyDestination
+	blocked map[string]bool
+	dirs    localCopyDirs
+}
+
+func (d *copyDestinations) add(source, target ClientURL) (bool, error) {
+	if d.seen == nil {
+		d.seen = make(map[copyName][]copyDestination)
+		d.blocked = make(map[string]bool)
+	}
+	// One listing has a single endpoint. Reuse its key for diagnostics
+	// instead of constructing and retaining another URL for every object.
+	src := source.Path
+	if !d.single {
+		src = source.String()
+	}
+	name := target.String()
+	key := copyName{folded: name}
+	if target.Type == fileSystem {
+		path := filepath.Clean(name)
+		parent, err := d.dirs.resolve(filepath.Dir(path))
+		if err != nil {
+			return false, fmt.Errorf("cannot resolve destination %q: %w", name, err)
+		}
+		// Share the source spelling where possible, without pinning the
+		// entire target path for each leaf.
+		name = filepath.Base(path)
+		if strings.HasSuffix(src, name) {
+			name = src[len(src)-len(name):]
+		} else {
+			name = strings.Clone(name)
+		}
+		key = copyName{parent: parent, folded: foldLocalName(name)}
+	}
+	for _, prev := range d.seen[key] {
+		if prev.name != name {
+			// A worker can publish the previous target between two Lstats.
+			// Compare the spellings independently of any concurrent writes.
+			same, err := probeLocalNames(key.parent, prev.name, name)
+			if err != nil {
+				for _, candidate := range d.seen[key] {
+					d.blocked[candidate.source] = true
+				}
+				return false, fmt.Errorf("cannot compare destinations %q and %q: %w", prev.name, target.Path, err)
+			}
+			if !same {
+				continue
+			}
+		}
+		if prev.source == src || d.blocked[prev.source] {
+			return false, nil
+		}
+		d.blocked[prev.source] = true
+		return false, fmt.Errorf("sources %q and %q have the same destination %q", prev.source, src, target.String())
+	}
+	d.seen[key] = append(d.seen[key], copyDestination{name: name, source: src})
+	return true, nil
+}
+
 // prepareCopyURLs - prepares target and source clientURLs for copying.
 func prepareCopyURLs(ctx context.Context, o prepareCopyURLsOpts) chan URLs {
 	copyURLsCh := make(chan URLs)
@@ -365,7 +436,7 @@ func prepareCopyURLs(ctx context.Context, o prepareCopyURLsOpts) chan URLs {
 		// their collisions before moving either file. Recursive listings
 		// still stream, and reject later conflicts without overwriting.
 		multi := len(o.sourceURLs) > 1
-		seen := make(map[string]string)
+		destinations := copyDestinations{single: !multi}
 		var pending []URLs
 		for cpURLs := range copyURLsCh {
 			if cpURLs.Error != nil {
@@ -382,18 +453,18 @@ func prepareCopyURLs(ctx context.Context, o prepareCopyURLsOpts) chan URLs {
 				continue
 			}
 
-			if multi {
-				target := cpURLs.TargetContent.URL.String()
-				source := cpURLs.SourceContent.URL.String()
-				if previous, exists := seen[target]; exists {
-					if previous != "" && previous != source {
-						err := fmt.Errorf("sources %q and %q have the same destination %q", previous, source, target)
-						finalCopyURLsCh <- URLs{Error: probe.NewError(err)}
-						seen[target] = "" // Suppress the pending copy as well.
-					}
+			// Even a single tree can collide through a destination symlink
+			// or different spelling rules. Single-source uploads and S3
+			// copies preserve key spelling and need no index.
+			src, dst := cpURLs.SourceContent.URL, cpURLs.TargetContent.URL
+			if multi || o.isRecursive && dst.Type == fileSystem {
+				added, err := destinations.add(src, dst)
+				if err != nil {
+					finalCopyURLsCh <- URLs{Error: probe.NewError(err)}
+				}
+				if !added {
 					continue
 				}
-				seen[target] = source
 				if !o.isRecursive {
 					pending = append(pending, cpURLs)
 					continue
@@ -402,7 +473,7 @@ func prepareCopyURLs(ctx context.Context, o prepareCopyURLsOpts) chan URLs {
 			finalCopyURLsCh <- cpURLs
 		}
 		for _, item := range pending {
-			if seen[item.TargetContent.URL.String()] != "" {
+			if !destinations.blocked[item.SourceContent.URL.String()] {
 				finalCopyURLsCh <- item
 			}
 		}

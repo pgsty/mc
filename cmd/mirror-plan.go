@@ -33,7 +33,6 @@ import (
 	"syscall"
 
 	"github.com/minio/minio-go/v7/pkg/set"
-	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -223,7 +222,7 @@ func (n *mirrorNames) observe(key string, side mirrorNameSide, dir bool) {
 }
 
 func mirrorFoldName(name string) string {
-	return cases.Fold().String(norm.NFC.String(name))
+	return foldLocalName(name)
 }
 
 // Index only components whose source spelling addresses a differently named
@@ -639,27 +638,7 @@ func mirrorNamesAlias(dir, a, b string, dryRun bool) (bool, error) {
 	if dryRun {
 		return false, nil
 	}
-	for {
-		probeDir, err := os.MkdirTemp(dir, ".mcli-names-")
-		if (os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR)) && filepath.Dir(dir) != dir {
-			dir = filepath.Dir(dir)
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		defer os.Remove(probeDir)
-		first := filepath.Join(probeDir, a)
-		if err := os.WriteFile(first, nil, 0o600); err != nil {
-			return false, err
-		}
-		defer os.Remove(first)
-		_, err = os.Lstat(filepath.Join(probeDir, b))
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return err == nil, err
-	}
+	return probeLocalNames(dir, a, b)
 }
 
 func validMirrorLocalKey(key string) bool {
