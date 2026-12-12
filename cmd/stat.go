@@ -300,7 +300,7 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 		lstOptions.TimeRef = timeRef
 	}
 
-	var e error
+	var listErr *probe.Error
 	var found int
 	for content := range clnt.List(ctx, lstOptions) {
 		if content.Err != nil {
@@ -312,15 +312,11 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 			case TooManyLevelsSymlink:
 				errorIf(content.Err.Trace(clnt.GetURL().String()), "Unable to list too many levels link.")
 				continue
-			case PathNotFound:
-				errorIf(content.Err.Trace(clnt.GetURL().String()), "Unable to list folder.")
-				continue
-			case PathInsufficientPermission:
-				errorIf(content.Err.Trace(clnt.GetURL().String()), "Unable to list folder.")
-				continue
 			}
-			errorIf(content.Err.Trace(clnt.GetURL().String()), "Unable to list folder.")
-			e = exitStatus(globalErrorExitStatus) // Set the exit status.
+			// mainStat reports the returned error. Keep the last cause,
+			// reporting any earlier failures once while draining the listing.
+			errorIf(listErr, "Unable to list folder.")
+			listErr = content.Err.Trace(clnt.GetURL().String())
 			continue
 		}
 		found++
@@ -367,11 +363,11 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 		printMsg(parseStat(stat))
 	}
 
-	if found <= 0 {
+	if found == 0 && listErr == nil {
 		return probe.NewError(ObjectMissing{timeRef})
 	}
 
-	return probe.NewError(e)
+	return listErr
 }
 
 // BucketInfo holds info about a bucket

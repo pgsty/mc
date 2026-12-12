@@ -104,13 +104,13 @@ func TestMatchFind(t *testing.T) {
 			clnt: &S3Client{
 				targetURL: &ClientURL{},
 			},
-			largerSize: 1024 * 1024,
+			largerSize: new(uint64(1024 * 1024)),
 		},
 		{
 			clnt: &S3Client{
 				targetURL: &ClientURL{},
 			},
-			smallerSize: 1024,
+			smallerSize: new(uint64(1024)),
 		},
 		{
 			clnt: &S3Client{
@@ -580,6 +580,17 @@ func TestFindMaxDepth(t *testing.T) {
 			{[]string{"--maxdepth=2"}, []string{"name", "name/child", "nested/a", "nested/b", "other/", "other/dir/"}},
 			{[]string{"--maxdepth=1", "--versions"}, []string{"name:v2", "name:v1", "nested/"}},
 			{[]string{"--maxdepth=1", "--regex=^nested/$"}, []string{"nested/"}},
+			// Only the projected prefixes lack attributes. The listed name
+			// has a zero timestamp and the explicit marker is zero bytes.
+			{[]string{"--maxdepth=1", "--older-than=7d"}, []string{"name"}},
+			{[]string{"--maxdepth=1", "--newer-than=1d"}, []string{"other/"}},
+			{[]string{"--maxdepth=1", "--smaller=1"}, []string{"other/"}},
+			{[]string{"--maxdepth=1", "--larger=1"}, []string{"name"}},
+			{[]string{"--maxdepth=1", "--larger=0"}, []string{"name"}},
+			{[]string{"--maxdepth=1", "--smaller=0"}, nil},
+			{[]string{"--maxdepth=1", "--metadata=missing="}, []string{"name", "other/"}},
+			{[]string{"--maxdepth=1", "--tags=missing="}, []string{"name", "other/"}},
+			{[]string{"--maxdepth=1", "--versions", "--smaller=10"}, []string{"name:v2", "name:v1"}},
 			{[]string{"--maxdepth=0"}, []string{"name", "name/child", "nested/a", "nested/b", "other/", "other/dir/key"}},
 		} {
 			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append([]string{"--json", "find", root}, tc.flags...)...)
@@ -677,6 +688,34 @@ func TestFindUnaliasedPath(t *testing.T) {
 		item := contentMessage{Key: getAliasedPath(ctx, root+"top")}
 		if !ctx.limitDepth(&item) || item.Key != root+"top" {
 			t.Errorf("depth %d: got %q, want %q", depth, item.Key, root+"top")
+		}
+	}
+}
+
+func TestFindLocalRootAttributes(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{root, root + string(filepath.Separator)} {
+		for _, tc := range []struct {
+			filter string
+			want   bool
+		}{
+			{"--older-than=7d", false},
+			{"--newer-than=1d", true},
+			{"--smaller=1", info.Size() < 1},
+		} {
+			r := runCLI(t, "", nil, "--json", "find", "--maxdepth=1", "--regex=^$", tc.filter, target)
+			rows, err := parseFindJSONOutput(string(r.stdout))
+			if r.exitCode != 0 || err != nil || tc.want && (len(rows) != 1 || rows[0].Key != root || rows[0].Size != info.Size() || !rows[0].Time.Equal(info.ModTime())) ||
+				!tc.want && len(rows) != 0 {
+				t.Errorf("find %s %q: exit=%d err=%v stdout=%s stderr=%s", tc.filter, target, r.exitCode, err, r.stdout, r.stderr)
+			}
 		}
 	}
 }

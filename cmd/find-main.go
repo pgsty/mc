@@ -22,7 +22,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/fatih/color"
@@ -175,8 +174,9 @@ EXAMPLES:
 `,
 }
 
-// checkFindSyntax - validate the passed arguments
-func checkFindSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[string][]prefixSSEPair) {
+// checkFindSyntax validates the targets and retains the local starting
+// directory's attributes, which the recursive listing does not populate.
+func checkFindSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[string][]prefixSSEPair) (cli.Args, *ClientContent) {
 	args := cliCtx.Args()
 	if !args.Present() {
 		args = []string{"./"} // No args just default to present directory.
@@ -190,9 +190,9 @@ func checkFindSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[stri
 		}
 	}
 
-	// Extract input URLs and validate.
-	for _, url := range args {
-		_, _, err := url2Stat(ctx, url2StatOptions{urlStr: url, versionID: "", fileAttr: false, encKeyDB: encKeyDB, timeRef: time.Time{}, isZip: false, ignoreBucketExistsCheck: false})
+	var localRoot *ClientContent
+	for i, url := range args {
+		_, content, err := url2Stat(ctx, url2StatOptions{urlStr: url, encKeyDB: encKeyDB})
 		if err != nil {
 			// Bucket name empty is a valid error for 'find mysilo' unless we are using watch, treat it as such.
 			if _, ok := err.ToGoError().(BucketNameEmpty); ok && !cliCtx.Bool("watch") {
@@ -200,7 +200,11 @@ func checkFindSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[stri
 			}
 			fatalIf(err.Trace(url), "Unable to stat `"+url+"`.")
 		}
+		if i == 0 && content.URL.Type == fileSystem && content.Type.IsDir() {
+			localRoot = content
+		}
 	}
+	return args, localRoot
 }
 
 // Find context is container to hold all parsed input arguments,
@@ -217,8 +221,8 @@ type findContext struct {
 	printFmt      string
 	olderThan     string
 	newerThan     string
-	largerSize    uint64
-	smallerSize   uint64
+	largerSize    *uint64
+	smallerSize   *uint64
 	watch         bool
 	withVersions  bool
 	matchMeta     map[string]*regexp.Regexp
@@ -228,6 +232,7 @@ type findContext struct {
 	targetAlias   string
 	matchPrefix   string
 	targetFullURL string
+	localRoot     *ClientContent
 	clnt          Client
 }
 
@@ -244,15 +249,7 @@ func mainFind(cliCtx *cli.Context) error {
 	encKeyDB, err := validateAndCreateEncryptionKeys(cliCtx)
 	fatalIf(err, "Unable to parse encryption keys.")
 
-	checkFindSyntax(ctx, cliCtx, encKeyDB)
-
-	args := cliCtx.Args()
-	if !args.Present() {
-		args = []string{"./"} // Not args present default to present directory.
-	} else if args.Get(0) == "." {
-		args[0] = "./" // If the arg is '.' treat it as './'.
-	}
-
+	args, localRoot := checkFindSyntax(ctx, cliCtx, encKeyDB)
 	clnt, err := newClient(args[0])
 	fatalIf(err.Trace(args...), "Unable to initialize `"+args[0]+"`.")
 
@@ -265,20 +262,17 @@ func mainFind(cliCtx *cli.Context) error {
 		newerThan = cliCtx.String("newer-than")
 	}
 
-	// Use 'e' to indicate Go error, this is a convention followed in `mc`. For probe.Error we call it
-	// 'err' and regular Go error is called as 'e'.
-	var e error
-	var largerSize, smallerSize uint64
-
-	if cliCtx.String("larger") != "" {
-		largerSize, e = humanize.ParseBytes(cliCtx.String("larger"))
-		fatalIf(probe.NewError(e).Trace(cliCtx.String("larger")), "Unable to parse input bytes.")
+	// Zero is a valid strict size bound, distinct from an absent option.
+	sizeBound := func(flag string) *uint64 {
+		value := cliCtx.String(flag)
+		if value == "" {
+			return nil
+		}
+		size, e := humanize.ParseBytes(value)
+		fatalIf(probe.NewError(e).Trace(value), "Unable to parse input bytes.")
+		return &size
 	}
-
-	if cliCtx.String("smaller") != "" {
-		smallerSize, e = humanize.ParseBytes(cliCtx.String("smaller"))
-		fatalIf(probe.NewError(e).Trace(cliCtx.String("smaller")), "Unable to parse input bytes.")
-	}
+	largerSize, smallerSize := sizeBound("larger"), sizeBound("smaller")
 
 	// Get --versions flag
 	withVersions := cliCtx.Bool("versions")
@@ -292,6 +286,7 @@ func mainFind(cliCtx *cli.Context) error {
 	}
 	var regMatch *regexp.Regexp
 	if cliCtx.String("regex") != "" {
+		var e error
 		regMatch, e = regexp.Compile(cliCtx.String("regex"))
 		fatalIf(probe.NewError(e), "Invalid regular expression `%s`.", cliCtx.String("regex"))
 	}
@@ -325,6 +320,7 @@ func mainFind(cliCtx *cli.Context) error {
 		targetAlias:   targetAlias,
 		matchPrefix:   matchPrefix,
 		targetFullURL: targetFullURL,
+		localRoot:     localRoot,
 		clnt:          clnt,
 		matchMeta:     getRegexMap(cliCtx, "metadata"),
 		matchTags:     getRegexMap(cliCtx, "tags"),

@@ -106,6 +106,9 @@ func (r duMessage) String() string {
 	if r.Objects != 1 {
 		cnt += "s" // pluralize
 	}
+	if r.Status == "partial" {
+		cnt += " (partial)"
+	}
 	return fmt.Sprintf("%s\t%s\t%s", console.Colorize("Size", humanSize),
 		console.Colorize("Objects", cnt),
 		console.Colorize("Prefix", r.Prefix))
@@ -161,15 +164,15 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 	for content := range contentCh {
 		if content.Err != nil {
 			switch content.Err.ToGoError().(type) {
-			// handle this specifically for filesystem related errors.
-			case BrokenSymlink, TooManyLevelsSymlink, PathNotFound, ObjectOnGlacier:
+			case BrokenSymlink, TooManyLevelsSymlink, ObjectOnGlacier:
 				continue
 			case PathInsufficientPermission:
 				errorIf(content.Err.Trace(clnt.GetURL().String()), "Unable to list folder.")
-				continue
+			default:
+				errorIf(content.Err.Trace(urlStr), "Failed to find disk usage of `%s` recursively.", urlStr)
 			}
-			errorIf(content.Err.Trace(urlStr), "Failed to find disk usage of `%s` recursively.", urlStr)
-			return 0, 0, exitStatus(globalErrorExitStatus)
+			err = exitStatus(globalErrorExitStatus)
+			continue
 		}
 
 		if content.URL.Path == target.Path {
@@ -184,9 +187,11 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 
 			// S3 paths already start with /bucket. Local paths have no alias.
 			subDirAlias := targetAlias + content.URL.Path
-			used, n, err := du(ctx, subDirAlias, timeRef, withVersions, depth)
-			if err != nil {
-				return 0, 0, err
+			// A failed subtree still contributes the entries we could read.
+			// Propagate its partial status up without losing later siblings.
+			used, n, childErr := du(ctx, subDirAlias, timeRef, withVersions, depth)
+			if childErr != nil {
+				err = childErr
 			}
 			size += used
 			objects += n
@@ -205,16 +210,20 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 			prefix = target.Path
 		}
 
+		status := "success"
+		if err != nil {
+			status = "partial"
+		}
 		printMsg(duMessage{
 			Prefix:     strings.Trim(prefix, "/"),
 			Size:       size,
 			Objects:    objects,
-			Status:     "success",
+			Status:     status,
 			IsVersions: withVersions,
 		})
 	}
 
-	return size, objects, nil
+	return size, objects, err
 }
 
 // main for du command.

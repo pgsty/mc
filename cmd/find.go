@@ -253,7 +253,12 @@ func (ctx *findContext) limitDepth(item *contentMessage) bool {
 	}
 	key := trimSuffixAtMaxDepth(ctx.matchPrefix, item.Key, sep, ctx.maxDepth)
 	if key != item.Key {
-		// A collapsed prefix has no object version or metadata of its own.
+		// Only a projected prefix lacks attributes. Decide here while its
+		// origin is explicit, before it looks like a real zero-byte marker.
+		if ctx.olderThan != "" || ctx.newerThan != "" || ctx.largerSize != nil || ctx.smallerSize != nil ||
+			len(ctx.matchMeta) != 0 || len(ctx.matchTags) != 0 {
+			return false
+		}
 		*item = contentMessage{Key: key, Filetype: "folder"}
 	}
 	return true
@@ -279,11 +284,6 @@ func find(ctxCtx context.Context, ctx *findContext, fileContent contentMessage, 
 // doFind - find is main function body which interprets and executes
 // all the input parameters.
 func doFind(ctxCtx context.Context, ctx *findContext) error {
-	// If watch is enabled we will wait on the prefix perpetually
-	// for all I/O events until canceled by user, if watch is not enabled
-	// following defer is a no-op.
-	defer watchFind(ctxCtx, ctx)
-
 	lstOptions := ListOptions{
 		WithOlderVersions: ctx.withVersions,
 		WithDeleteMarkers: ctx.withVersions,
@@ -295,8 +295,9 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 	// S3 lists keys in order and local directories precede their children.
 	// A single prefix spans adjacent descendants, including across pages.
 	var lastDir string
+	var listErr error
 	sep := string(ctx.clnt.GetURL().Separator)
-	for content := range ctx.clnt.List(globalContext, lstOptions) {
+	for content := range ctx.clnt.List(ctxCtx, lstOptions) {
 		if content.Err != nil {
 			switch content.Err.ToGoError().(type) {
 			// handle this specifically for filesystem related errors.
@@ -306,14 +307,9 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 			case TooManyLevelsSymlink:
 				errorIf(content.Err.Trace(ctx.clnt.GetURL().String()), "Unable to list too many levels link.")
 				continue
-			case PathNotFound:
-				errorIf(content.Err.Trace(ctx.clnt.GetURL().String()), "Unable to list folder.")
-				continue
-			case PathInsufficientPermission:
-				errorIf(content.Err.Trace(ctx.clnt.GetURL().String()), "Unable to list folder.")
-				continue
 			}
-			fatalIf(content.Err.Trace(ctx.clnt.GetURL().String()), "Unable to list folder.")
+			errorIf(content.Err.Trace(ctx.clnt.GetURL().String()), "Unable to list folder.")
+			listErr = exitStatus(globalErrorExitStatus)
 			continue
 		}
 		if content.StorageClass == s3StorageClassGlacier {
@@ -321,6 +317,10 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 		}
 
 		fileKeyName := getAliasedPath(ctx, content.URL.String())
+		if ctx.localRoot != nil && content.Type.IsDir() && fileKeyName == strings.TrimSuffix(ctx.matchPrefix, sep) {
+			// Keep the listed path (without a trailing separator).
+			content = ctx.localRoot
+		}
 		fileContent := contentMessage{
 			Key:       fileKeyName,
 			VersionID: content.VersionID,
@@ -350,8 +350,10 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 		find(ctxCtx, ctx, fileContent, content.Type.IsDir())
 	}
 
-	// Success, notice watch will execute in defer only if enabled and this call
-	// will return after watch is canceled.
+	if listErr != nil {
+		return listErr
+	}
+	watchFind(ctxCtx, ctx)
 	return nil
 }
 
@@ -438,11 +440,11 @@ func matchFind(ctx *findContext, fileContent contentMessage, isDir bool) (match 
 	if match && ctx.newerThan != "" {
 		match = !isNewer(fileContent.Time, ctx.newerThan)
 	}
-	if match && ctx.largerSize > 0 {
-		match = int64(ctx.largerSize) < fileContent.Size
+	if match && ctx.largerSize != nil {
+		match = fileContent.Size >= 0 && uint64(fileContent.Size) > *ctx.largerSize
 	}
-	if match && ctx.smallerSize > 0 {
-		match = int64(ctx.smallerSize) > fileContent.Size
+	if match && ctx.smallerSize != nil {
+		match = fileContent.Size >= 0 && uint64(fileContent.Size) < *ctx.smallerSize
 	}
 	if match && len(ctx.matchMeta) > 0 {
 		match = matchMetadataRegexMaps(ctx.matchMeta, fileContent.Metadata)
