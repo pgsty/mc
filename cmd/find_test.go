@@ -648,26 +648,28 @@ func TestFindMaxDepthLocal(t *testing.T) {
 }
 
 func TestFindDepthBoundary(t *testing.T) {
-	ctx := &findContext{matchPrefix: "lab/bucket/dir/", maxDepth: 1, clnt: &S3Client{targetURL: newClientURL("https://example.org/bucket/dir")}}
-	for _, tc := range []struct{ key, want string }{
-		{"dir", "dir"},
-		{"dir/", "dir/"},
-		{"dir/file", "dir/file"},
-		{"dir//file", "dir//"},
-		{"dir/inner/file", "dir/inner/"},
-		{"dir2", ""},
-		{"dir-sibling/child/file", ""},
+	ctx := &findContext{matchPrefix: "lab/bucket/dir/", clnt: &S3Client{targetURL: newClientURL("https://example.org/bucket/dir")}}
+	for _, tc := range []struct{ key, want, shallow string }{
+		{"dir", "dir", "dir"},
+		{"dir/", "dir/", "dir/"},
+		{"dir/file", "dir/file", "dir/file"},
+		{"dir//file", "dir//file", "dir//"},
+		{"dir/inner/file", "dir/inner/file", "dir/inner/"},
+		{"dir2", "", ""},
+		{"dir-sibling/child/file", "", ""},
 	} {
-		item := contentMessage{Key: "lab/bucket/" + tc.key}
-		if !ctx.limitDepth(&item) {
-			item.Key = ""
-		}
-		want := tc.want
-		if want != "" {
-			want = "lab/bucket/" + want
-		}
-		if item.Key != want {
-			t.Errorf("key %q: got %q want %q", tc.key, item.Key, want)
+		for depth, want := range []string{tc.want, tc.shallow} {
+			ctx.maxDepth = uint(depth)
+			item := contentMessage{Key: "lab/bucket/" + tc.key}
+			if !ctx.limitDepth(&item) {
+				item.Key = ""
+			}
+			if want != "" {
+				want = "lab/bucket/" + want
+			}
+			if item.Key != want {
+				t.Errorf("depth %d, key %q: got %q want %q", depth, tc.key, item.Key, want)
+			}
 		}
 	}
 	if got := trimSuffixAtMaxDepth("dir/", "dir/a/b", "/", ^uint(0)); got != "dir/a/b" {
@@ -716,6 +718,32 @@ func TestFindLocalRootAttributes(t *testing.T) {
 				!tc.want && len(rows) != 0 {
 				t.Errorf("find %s %q: exit=%d err=%v stdout=%s stderr=%s", tc.filter, target, r.exitCode, err, r.stdout, r.stderr)
 			}
+		}
+	}
+}
+
+func TestFindS3RootBoundary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/files/node":
+			w.Header().Set("Last-Modified", "Sun, 05 Jan 2025 16:00:00 GMT")
+			w.Header().Set("Content-Length", "1")
+		case r.Method == http.MethodGet && r.URL.Path == "/files/" && r.URL.Query().Get("prefix") == "node":
+			_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>node</Key></Contents>"+
+				"<Contents><Key>node.txt</Key></Contents><Contents><Key>node/a</Key></Contents>"+
+				"<Contents><Key>node2/file</Key></Contents></ListBucketResult>")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	for _, flags := range [][]string{nil, {"--maxdepth=0"}, {"--maxdepth=2"}} {
+		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append([]string{"--json", "find", "b4/files/node"}, flags...)...)
+		rows, err := parseFindJSONOutput(string(r.stdout))
+		if r.exitCode != 0 || err != nil || len(rows) != 2 || rows[0].Key != "b4/files/node" || rows[1].Key != "b4/files/node/a" {
+			t.Errorf("find %v exit=%d err=%v stdout=%s stderr=%s", flags, r.exitCode, err, r.stdout, r.stderr)
 		}
 	}
 }

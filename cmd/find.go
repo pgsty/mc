@@ -244,12 +244,12 @@ func getAliasedPath(ctx *findContext, path string) string {
 // limitDepth keeps the root and its descendants. A raw S3 prefix can
 // also return siblings such as "directory" when looking up "dir".
 func (ctx *findContext) limitDepth(item *contentMessage) bool {
-	if ctx.maxDepth == 0 {
-		return true
-	}
 	sep := string(ctx.clnt.GetURL().Separator)
 	if !strings.HasPrefix(item.Key, ctx.matchPrefix) {
 		return item.Key == strings.TrimSuffix(ctx.matchPrefix, sep)
+	}
+	if ctx.maxDepth == 0 {
+		return true
 	}
 	key := trimSuffixAtMaxDepth(ctx.matchPrefix, item.Key, sep, ctx.maxDepth)
 	if key != item.Key {
@@ -329,10 +329,10 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 			Metadata:  content.UserMetadata,
 			Tags:      content.Tags,
 		}
+		if !ctx.limitDepth(&fileContent) {
+			continue
+		}
 		if ctx.maxDepth != 0 {
-			if !ctx.limitDepth(&fileContent) {
-				continue
-			}
 			switch {
 			case fileContent.Key != fileKeyName:
 				if fileContent.Key == lastDir {
