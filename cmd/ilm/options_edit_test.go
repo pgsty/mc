@@ -157,3 +157,72 @@ func TestApplyRuleFieldsFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyRuleFieldsSize(t *testing.T) {
+	temp := lifecycle.Tag{Key: "class", Value: "temp"}
+	rule := lifecycle.Rule{RuleFilter: lifecycle.Filter{Tag: temp}}
+	steps := []struct {
+		edit   LifecycleOptions
+		lt, gt int64
+	}{
+		{LifecycleOptions{ObjectSizeLessThan: int64Ptr(100)}, 100, 0},
+		{LifecycleOptions{ObjectSizeGreaterThan: int64Ptr(10)}, 100, 10},
+		{LifecycleOptions{ObjectSizeLessThan: int64Ptr(90)}, 90, 10},
+		{LifecycleOptions{ObjectSizeGreaterThan: int64Ptr(20)}, 90, 20},
+		{LifecycleOptions{ObjectSizeLessThan: int64Ptr(80), ObjectSizeGreaterThan: int64Ptr(30)}, 80, 30},
+	}
+	for _, step := range steps {
+		if err := ApplyRuleFields(&rule, step.edit); err != nil {
+			t.Fatal(err)
+		}
+		want := lifecycle.Filter{And: lifecycle.And{Tags: []lifecycle.Tag{temp}, ObjectSizeLessThan: step.lt, ObjectSizeGreaterThan: step.gt}}
+		if !reflect.DeepEqual(rule.RuleFilter, want) {
+			t.Fatalf("edited filter = %+v, want %+v", rule.RuleFilter, want)
+		}
+	}
+}
+
+func TestApplyRuleFieldsScalarSize(t *testing.T) {
+	var rule lifecycle.Rule
+	if err := ApplyRuleFields(&rule, LifecycleOptions{ObjectSizeGreaterThan: int64Ptr(10)}); err != nil {
+		t.Fatal(err)
+	}
+	if rule.RuleFilter.ObjectSizeGreaterThan != 10 || !rule.RuleFilter.And.IsEmpty() {
+		t.Fatalf("missing scalar lower bound: %+v", rule.RuleFilter)
+	}
+	if err := ApplyRuleFields(&rule, LifecycleOptions{ObjectSizeLessThan: int64Ptr(20)}); err != nil {
+		t.Fatal(err)
+	}
+	if f := rule.RuleFilter; f.ObjectSizeGreaterThan != 0 || f.And.ObjectSizeGreaterThan != 10 || f.And.ObjectSizeLessThan != 20 {
+		t.Fatalf("incorrect combined bounds: %+v", f)
+	}
+}
+
+func TestRejectInvalidLifecycleSizes(t *testing.T) {
+	for _, edit := range []LifecycleOptions{
+		{ObjectSizeLessThan: int64Ptr(0)},
+		{ObjectSizeGreaterThan: int64Ptr(0)},
+		{ObjectSizeGreaterThan: int64Ptr(100)},
+		{ObjectSizeLessThan: int64Ptr(10)},
+		{ObjectSizeGreaterThan: int64Ptr(200)},
+	} {
+		rule := lifecycle.Rule{RuleFilter: lifecycle.Filter{And: lifecycle.And{ObjectSizeLessThan: 100, ObjectSizeGreaterThan: 10}}}
+		before := rule
+		if err := ApplyRuleFields(&rule, edit); err == nil || !reflect.DeepEqual(before, rule) {
+			t.Errorf("invalid edit accepted or modified the filter: %+v", rule.RuleFilter)
+		}
+	}
+}
+
+func TestLifecycleAddRejectsUnrepresentableSizes(t *testing.T) {
+	for _, opts := range []LifecycleOptions{
+		{ObjectSizeLessThan: int64Ptr(0)},
+		{ObjectSizeGreaterThan: int64Ptr(0)},
+		{ObjectSizeGreaterThan: int64Ptr(100), ObjectSizeLessThan: int64Ptr(20)},
+	} {
+		opts.ExpiryDays = strPtr("20")
+		if _, err := opts.ToILMRule(); err == nil {
+			t.Error("accepted invalid size bounds")
+		}
+	}
+}

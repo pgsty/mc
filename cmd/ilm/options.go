@@ -145,6 +145,10 @@ func (opts LifecycleOptions) ToILMRule() (lifecycle.Rule, *probe.Error) {
 		nonCurrentVersionTransitionStorageClass string
 	)
 
+	if err := opts.validateSizes(); err != nil {
+		return lifecycle.Rule{}, err
+	}
+
 	id = opts.ID
 	status = func() string {
 		if opts.Status != nil && !*opts.Status {
@@ -409,9 +413,22 @@ func GetLifecycleOptions(ctx *cli.Context) (LifecycleOptions, *probe.Error) {
 	}, nil
 }
 
+// Zero is omitted by the lifecycle XML encoder. Accepting it would silently
+// remove the requested constraint and could broaden an expiration rule.
+func (opts LifecycleOptions) validateSizes() *probe.Error {
+	lt, gt := opts.ObjectSizeLessThan, opts.ObjectSizeGreaterThan
+	if (lt != nil && *lt <= 0) || (gt != nil && *gt <= 0) {
+		return probe.NewError(errors.New("lifecycle size bounds must be positive"))
+	}
+	if lt != nil && gt != nil && *gt >= *lt {
+		return probe.NewError(errors.New("size-gt must be smaller than size-lt"))
+	}
+	return nil
+}
+
 // editedFilter merges predicates before choosing the scalar or And form.
 // The XML encoder ignores scalar fields when And is present.
-func editedFilter(rule *lifecycle.Rule, opts LifecycleOptions) lifecycle.Filter {
+func editedFilter(rule *lifecycle.Rule, opts LifecycleOptions) (lifecycle.Filter, *probe.Error) {
 	f := &rule.RuleFilter
 	var merged LifecycleOptions
 	prefix := getPrefix(*rule)
@@ -421,11 +438,19 @@ func editedFilter(rule *lifecycle.Rule, opts LifecycleOptions) lifecycle.Filter 
 	if prefix != "" {
 		merged.Prefix = &prefix
 	}
-	if lt := cmp.Or(f.ObjectSizeLessThan, f.And.ObjectSizeLessThan); lt != 0 {
+	if opts.ObjectSizeLessThan != nil {
+		merged.ObjectSizeLessThan = opts.ObjectSizeLessThan
+	} else if lt := cmp.Or(f.ObjectSizeLessThan, f.And.ObjectSizeLessThan); lt != 0 {
 		merged.ObjectSizeLessThan = &lt
 	}
-	if gt := cmp.Or(f.ObjectSizeGreaterThan, f.And.ObjectSizeGreaterThan); gt != 0 {
+	if opts.ObjectSizeGreaterThan != nil {
+		merged.ObjectSizeGreaterThan = opts.ObjectSizeGreaterThan
+	} else if gt := cmp.Or(f.ObjectSizeGreaterThan, f.And.ObjectSizeGreaterThan); gt != 0 {
 		merged.ObjectSizeGreaterThan = &gt
+	}
+
+	if err := merged.validateSizes(); err != nil {
+		return lifecycle.Filter{}, err
 	}
 
 	// Existing tag keys and values may contain the CLI separators '&' and '='.
@@ -435,13 +460,17 @@ func editedFilter(rule *lifecycle.Rule, opts LifecycleOptions) lifecycle.Filter 
 	} else if !f.Tag.IsEmpty() {
 		tags = []lifecycle.Tag{f.Tag}
 	}
-	return merged.filterWithTags(tags)
+	return merged.filterWithTags(tags), nil
 }
 
 // ApplyRuleFields applies non-nil fields of LifecycleOptions to the existing lifecycle rule.
 func ApplyRuleFields(dest *lifecycle.Rule, opts LifecycleOptions) *probe.Error {
-	if opts.Tags != nil || opts.Prefix != nil {
-		dest.RuleFilter = editedFilter(dest, opts)
+	if opts.Tags != nil || opts.Prefix != nil || opts.ObjectSizeLessThan != nil || opts.ObjectSizeGreaterThan != nil {
+		filter, err := editedFilter(dest, opts)
+		if err != nil {
+			return err
+		}
+		dest.RuleFilter = filter
 		dest.Prefix = "" // The filter now holds any legacy rule-level prefix.
 	}
 
