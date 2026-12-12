@@ -238,6 +238,10 @@ func checkRmSyntax(_ context.Context, cliCtx *cli.Context) {
 			"You cannot specify --version-id with any of --versions, --rewind and --recursive flags.")
 	}
 
+	if cliCtx.IsSet("rewind") && (rewind == "" || isForceDel || cliCtx.Bool("incomplete")) {
+		fatalIf(errDummy().Trace(), "--rewind requires a time and cannot be used with --purge or --incomplete.")
+	}
+
 	if isNoncurrentVersion && (!isVersions || !isRecursive) {
 		fatalIf(errDummy().Trace(),
 			"You cannot specify --non-current without --versions --recursive, please use --non-current --versions --recursive.")
@@ -322,16 +326,25 @@ func removeSingle(url, versionID string, opts removeOpts) error {
 		return nil
 	}
 
+	clnt, pErr := newClient(url)
+	if pErr != nil {
+		errorIf(pErr.Trace(url), "Invalid argument `%s`.", url)
+		return exitStatus(globalErrorExitStatus)
+	}
+
 	if !opts.isForceDel {
-		_, content, pErr := url2Stat(ctx, url2StatOptions{
-			urlStr:                  url,
-			versionID:               versionID,
-			fileAttr:                false,
-			incomplete:              opts.isIncomplete,
-			timeRef:                 time.Time{},
-			isZip:                   false,
-			ignoreBucketExistsCheck: false,
-		})
+		var content *ClientContent
+		if !opts.timeRef.IsZero() {
+			content, pErr = rewindObject(ctx, clnt, opts.timeRef)
+			if pErr != nil {
+				// Never apply the unqualified HEAD error exceptions to a failed lookup.
+				errorIf(pErr.Trace(url), "Failed to resolve `%s` at --rewind time.", url)
+				return exitStatus(globalErrorExitStatus)
+			}
+			versionID = content.VersionID
+		} else {
+			content, pErr = clnt.Stat(ctx, StatOptions{versionID: versionID, incomplete: opts.isIncomplete})
+		}
 		if pErr != nil {
 			switch st := minio.ToErrorResponse(pErr.ToGoError()).StatusCode; st {
 			case http.StatusBadRequest, http.StatusMethodNotAllowed:
@@ -369,12 +382,6 @@ func removeSingle(url, versionID string, opts removeOpts) error {
 			printDryRunMsg(targetAlias, content, opts.withVersions)
 			return nil
 		}
-	}
-
-	clnt, pErr := newClientFromAlias(targetAlias, targetURL)
-	if pErr != nil {
-		errorIf(pErr.Trace(url), "Invalid argument `%s`.", url)
-		return exitStatus(globalErrorExitStatus) // End of journey.
 	}
 
 	if !strings.HasSuffix(targetURL, string(clnt.GetURL().Separator)) && isDir {
@@ -744,6 +751,7 @@ func mainRm(cliCtx *cli.Context) error {
 			})
 		} else {
 			e = removeSingle(url, versionID, removeOpts{
+				timeRef:      rewind,
 				isIncomplete: isIncomplete,
 				isFake:       isFake,
 				isForce:      isForce,
@@ -781,6 +789,7 @@ func mainRm(cliCtx *cli.Context) error {
 			})
 		} else {
 			e = removeSingle(url, versionID, removeOpts{
+				timeRef:      rewind,
 				isIncomplete: isIncomplete,
 				isFake:       isFake,
 				isForce:      isForce,

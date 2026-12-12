@@ -1845,6 +1845,48 @@ func (c *S3Client) splitPath(path string) (bucketName, objectName string) {
 
 /// Bucket API operations.
 
+// rewindObject selects a single live version for an exact key. A plain Stat
+// may resolve to a prefix and a general List can fall back to unversioned
+// results. Neither is appropriate when a missing ID would mutate the latest.
+func rewindObject(ctx context.Context, clnt Client, at time.Time) (*ClientContent, *probe.Error) {
+	s3, ok := clnt.(*S3Client)
+	if !ok {
+		return nil, probe.NewError(errors.New("--rewind requires an S3 object"))
+	}
+	bucket, key := s3.url2BucketAndObject()
+	if bucket == "" || key == "" {
+		return nil, probe.NewError(errors.New("--rewind requires an exact object key"))
+	}
+	// Version listings are ordered by key, newest version first. Stop at
+	// the first sibling, even if there were no versions before the cutoff.
+	opts := minio.ListObjectsOptions{Prefix: key, Recursive: true, WithVersions: true}
+	for v := range s3.api.ListObjectsIter(ctx, bucket, opts) {
+		if v.Err != nil {
+			return nil, probe.NewError(v.Err)
+		}
+		if v.Key != key {
+			break
+		}
+		if v.LastModified.IsZero() {
+			return nil, probe.NewError(errors.New("missing modification time for --rewind"))
+		}
+		if !v.LastModified.Before(at) {
+			continue
+		}
+		if v.IsDeleteMarker {
+			break
+		}
+		if v.VersionID == "" {
+			return nil, probe.NewError(errors.New("missing version ID for --rewind"))
+		}
+		return s3.objectInfo2ClientContent(bucket, v), nil
+	}
+	if ctx.Err() != nil {
+		return nil, probe.NewError(ctx.Err())
+	}
+	return nil, probe.NewError(ObjectMissing{timeRef: at})
+}
+
 func (c *S3Client) listVersions(ctx context.Context, b, o string, opts ListOptions) chan minio.ObjectInfo {
 	objectInfoCh := make(chan minio.ObjectInfo)
 	go func() {

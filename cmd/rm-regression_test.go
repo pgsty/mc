@@ -769,3 +769,100 @@ func TestRmIncompleteReceipts(t *testing.T) {
 		t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
 	}
 }
+
+func TestRmSingleRewind(t *testing.T) {
+	const cutoff = "2026-01-02T00:00:00Z"
+	const current = "<Version><Key>doc</Key><VersionId>new</VersionId><LastModified>2026-01-03T00:00:00Z</LastModified></Version>"
+	const older = "<Version><Key>doc</Key><VersionId>old</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified></Version>"
+	const sibling = "<Version><Key>doc.old</Key><VersionId>other</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified></Version>"
+	const deleted = "<DeleteMarker><Key>doc</Key><VersionId>gone</VersionId><LastModified>2026-01-01T12:00:00Z</LastModified></DeleteMarker>"
+	for _, tc := range []struct {
+		name, entries           string
+		stdin, preview, wantErr bool
+	}{
+		{"exact", current + older + sibling, false, false, false},
+		{"stdin", current + older, true, false, false},
+		{"preview", current + older, false, true, false},
+		{"missing", current, false, false, true},
+		{"sibling", current + sibling, false, false, true},
+		{"deleted", current + deleted + older, false, false, true},
+		{"no-version", strings.Replace(older, "<VersionId>old</VersionId>", "", 1), false, false, true},
+		{"bad-request", "", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deletes, lists atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
+					lists.Add(1)
+					if r.URL.Query().Get("prefix") != "doc" {
+						t.Errorf("wrong prefix %s", r.URL)
+					}
+					if tc.name == "bad-request" {
+						w.WriteHeader(http.StatusBadRequest)
+						fmt.Fprint(w, "<Error><Code>InvalidArgument</Code></Error>")
+						return
+					}
+					fmt.Fprintf(w, "<ListVersionsResult>%s</ListVersionsResult>", tc.entries)
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					deletes.Add(1)
+					body, err := io.ReadAll(r.Body)
+					if err != nil || !bytes.Contains(body, []byte("<Key>doc</Key><VersionId>old</VersionId>")) || bytes.Count(body, []byte("<Object>")) != 1 {
+						t.Errorf("wrong delete: %s, %v", body, err)
+					}
+					fmt.Fprint(w, "<DeleteResult><Deleted><Key>doc</Key><VersionId>old</VersionId></Deleted></DeleteResult>")
+				case r.Method == http.MethodHead:
+					w.Header().Set("Last-Modified", "Sat, 03 Jan 2026 00:00:00 GMT")
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			args := []string{"--json", "rm", "--rewind", cutoff}
+			if tc.preview {
+				args = append(args, "--dry-run")
+			}
+			if tc.stdin {
+				args = append(args, "--force", "--stdin")
+			} else {
+				args = append(args, "b4/bucket/doc")
+			}
+			c := cliCommand(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
+			if tc.stdin {
+				c.Stdin = strings.NewReader("b4/bucket/doc\n")
+			}
+			var out bytes.Buffer
+			c.Stdout, c.Stderr = &out, &out
+			exit := cliExitCode(t, c)
+			var wantDeletes int32
+			if !tc.preview && !tc.wantErr {
+				wantDeletes = 1
+			}
+			if (exit != 0) != tc.wantErr || deletes.Load() != wantDeletes || lists.Load() != 1 {
+				t.Fatalf("exit=%d lists=%d deletes=%d %s", exit, lists.Load(), deletes.Load(), &out)
+			}
+			if !tc.wantErr {
+				var msg rmMessage
+				if err := json.Unmarshal(out.Bytes(), &msg); err != nil || msg.VersionID != "old" || msg.DryRun != tc.preview {
+					t.Fatalf("unexpected receipt: %s", &out)
+				}
+			}
+		})
+	}
+}
+
+func TestRmRewindUnsupported(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "report")
+	for _, flags := range [][]string{nil, {"--force", "--purge"}, {"--incomplete"}} {
+		if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := append([]string{"--json", "rm", "--rewind", "7d"}, flags...)
+		r := runCLI(t, "", nil, append(args, file)...)
+		if b, err := os.ReadFile(file); r.exitCode == 0 || err != nil || string(b) != "keep" || !bytes.Contains(r.stdout, []byte("--rewind")) {
+			t.Errorf("flags=%v exit=%d content=%q err=%v %s %s", flags, r.exitCode, b, err, r.stdout, r.stderr)
+		}
+	}
+}
