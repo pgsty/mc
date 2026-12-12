@@ -143,6 +143,11 @@ func showLegalHoldInfo(ctx context.Context, urlStr, versionID string, timeRef ti
 	prefixPath = strings.TrimPrefix(prefixPath, "./")
 
 	if !recursive && !withVersions {
+		if !timeRef.IsZero() {
+			content, err := rewindObject(ctx, clnt, timeRef)
+			fatalIf(err.Trace(urlStr), "Unable to resolve --rewind for `%s`.", urlStr)
+			versionID = content.VersionID
+		}
 		lhold, err := clnt.GetObjectLegalHold(ctx, versionID)
 		if err != nil {
 			fatalIf(err.Trace(urlStr), "Failed to show legal hold information of `"+urlStr+"`.")

@@ -96,6 +96,11 @@ func setLegalHold(ctx context.Context, urlStr, versionID string, timeRef time.Ti
 	prefixPath = strings.TrimPrefix(prefixPath, "./")
 
 	if !recursive && !withVersions {
+		if !timeRef.IsZero() {
+			content, err := rewindObject(ctx, clnt, timeRef)
+			fatalIf(err.Trace(urlStr), "Unable to resolve --rewind for `%s`.", urlStr)
+			versionID = content.VersionID
+		}
 		err = clnt.PutObjectLegalHold(ctx, versionID, lhold)
 		if err != nil {
 			errorIf(err.Trace(urlStr), "Failed to set legal hold on `%s` successfully", urlStr)
@@ -188,6 +193,12 @@ func parseLegalHoldArgs(cliCtx *cli.Context) (targetURL, versionID string, timeR
 	withVersions = cliCtx.Bool("versions")
 	rewind := cliCtx.String("rewind")
 
+	if cliCtx.IsSet("version-id") && versionID == "" {
+		fatalIf(errInvalidArgument(), "--version-id cannot be empty.")
+	}
+	if cliCtx.IsSet("rewind") && rewind == "" {
+		fatalIf(errInvalidArgument(), "--rewind cannot be empty.")
+	}
 	if versionID != "" && (recursive || withVersions || rewind != "") {
 		fatalIf(errInvalidArgument(), "You cannot pass --version-id with any of --versions, --recursive and --rewind flags.")
 	}
