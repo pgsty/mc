@@ -661,3 +661,73 @@ func TestCopyPreserveSelectedVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyMoveSourceCollisions(t *testing.T) {
+	for _, cmd := range []string{"cp", "mv"} {
+		for _, tc := range []string{"collision", "repeated", "age filter", "recursive"} {
+			t.Run(cmd+"/"+tc, func(t *testing.T) {
+				root := t.TempDir()
+				a, b, dst := filepath.Join(root, "first-input"), filepath.Join(root, "second-input"), filepath.Join(root, "output-dir")
+				for _, d := range []string{a, b, dst} {
+					if err := os.Mkdir(d, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				first, second := filepath.Join(a, "same"), filepath.Join(b, "same")
+				for name, data := range map[string]string{first: "one", second: "two"} {
+					if err := os.WriteFile(name, []byte(data), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				args := []string{"--json", cmd}
+				src1, src2 := first, second
+				want := "one"
+				switch tc {
+				case "repeated":
+					src2 = first
+				case "age filter":
+					before := time.Now().Add(-48 * time.Hour)
+					if err := os.Chtimes(first, before, before); err != nil {
+						t.Fatal(err)
+					}
+					args = append(args, "--newer-than", "1d")
+					want = "two"
+				case "recursive":
+					args = append(args, "--recursive")
+					src1, src2 = a+string(filepath.Separator), b+string(filepath.Separator)
+				}
+				r := runCLI(t, "http://127.0.0.1:1", nil, append(args, src1, src2, dst)...)
+				target := filepath.Join(dst, "same")
+				if tc == "collision" || tc == "recursive" {
+					if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("same destination")) {
+						t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+					}
+					for _, name := range []string{a, b, dst} {
+						if !bytes.Contains(r.stdout, []byte(filepath.Base(name))) {
+							t.Fatalf("missing path %q in %s", name, r.stdout)
+						}
+					}
+					if tc == "collision" {
+						for _, name := range []string{first, second} {
+							if _, err := os.Stat(name); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if _, err := os.Stat(target); !os.IsNotExist(err) {
+							t.Fatalf("target unexpectedly created: %v", err)
+						}
+						return
+					}
+					if data, err := os.ReadFile(second); err != nil || string(data) != "two" {
+						t.Fatalf("second input changed: %q, %v", data, err)
+					}
+				} else if r.exitCode != 0 || bytes.Count(r.stdout, []byte(`"source":`)) != 1 {
+					t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+				}
+				if data, err := os.ReadFile(target); err != nil || string(data) != want {
+					t.Fatalf("target=%q want %q err=%v", data, want, err)
+				}
+			})
+		}
+	}
+}

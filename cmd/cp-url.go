@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
@@ -278,13 +279,12 @@ func makeCopyContentTypeC(cc copyURLsContent, sourceClientURL ClientURL) URLs {
 }
 
 // MULTI-SOURCE - Type D: copy([](f|d...), d) -> []B
-// prepareCopyURLsTypeE - prepares target and source clientURLs for copying.
+// prepareCopyURLsTypeD - prepares target and source clientURLs for copying.
 func prepareCopyURLsTypeD(ctx context.Context, cc copyURLsContent, o prepareCopyURLsOpts) <-chan URLs {
 	copyURLsCh := make(chan URLs, 1)
-	copyURLsFilterCh := make(chan URLs, 1)
 
 	go func(ctx context.Context, cc copyURLsContent, o prepareCopyURLsOpts) {
-		defer close(copyURLsFilterCh)
+		defer close(copyURLsCh)
 
 		for _, sourceURL := range o.sourceURLs {
 			// Clone CC
@@ -294,32 +294,14 @@ func prepareCopyURLsTypeD(ctx context.Context, cc copyURLsContent, o prepareCopy
 
 			// Listing an exact S3 source would also select any key with that prefix.
 			if !o.isRecursive {
-				copyURLsFilterCh <- prepareCopyURLsTypeB(ctx, newCC, o)
+				copyURLsCh <- prepareCopyURLsTypeB(ctx, newCC, o)
 				continue
 			}
 			for cpURLs := range prepareCopyURLsTypeC(ctx, newCC, o) {
-				copyURLsFilterCh <- cpURLs
+				copyURLsCh <- cpURLs
 			}
 		}
 	}(ctx, cc, o)
-
-	go func() {
-		defer close(copyURLsCh)
-		filter := make(map[string]struct{})
-		for cpURLs := range copyURLsFilterCh {
-			if cpURLs.Error != nil || cpURLs.TargetContent == nil {
-				copyURLsCh <- cpURLs
-				continue
-			}
-
-			url := cpURLs.TargetContent.URL.String()
-			_, ok := filter[url]
-			if !ok {
-				filter[url] = struct{}{}
-				copyURLsCh <- cpURLs
-			}
-		}
-	}()
 
 	return copyURLsCh
 }
@@ -379,6 +361,12 @@ func prepareCopyURLs(ctx context.Context, o prepareCopyURLsOpts) chan URLs {
 	finalCopyURLsCh := make(chan URLs)
 	go func() {
 		defer close(finalCopyURLsCh)
+		// Only explicit source arguments can be buffered cheaply. Resolve
+		// their collisions before moving either file. Recursive listings
+		// still stream, and reject later conflicts without overwriting.
+		multi := len(o.sourceURLs) > 1
+		seen := make(map[string]string)
+		var pending []URLs
 		for cpURLs := range copyURLsCh {
 			if cpURLs.Error != nil {
 				finalCopyURLsCh <- cpURLs
@@ -394,7 +382,29 @@ func prepareCopyURLs(ctx context.Context, o prepareCopyURLsOpts) chan URLs {
 				continue
 			}
 
+			if multi {
+				target := cpURLs.TargetContent.URL.String()
+				source := cpURLs.SourceContent.URL.String()
+				if previous, exists := seen[target]; exists {
+					if previous != "" && previous != source {
+						err := fmt.Errorf("sources %q and %q have the same destination %q", previous, source, target)
+						finalCopyURLsCh <- URLs{Error: probe.NewError(err)}
+						seen[target] = "" // Suppress the pending copy as well.
+					}
+					continue
+				}
+				seen[target] = source
+				if !o.isRecursive {
+					pending = append(pending, cpURLs)
+					continue
+				}
+			}
 			finalCopyURLsCh <- cpURLs
+		}
+		for _, item := range pending {
+			if seen[item.TargetContent.URL.String()] != "" {
+				finalCopyURLsCh <- item
+			}
 		}
 	}()
 
