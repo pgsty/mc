@@ -176,3 +176,54 @@ func TestMirrorDryRunFailureSummary(t *testing.T) {
 		t.Fatalf("destination changed: %v, %v", entries, err)
 	}
 }
+
+func TestMirrorDryRunRespectsOverwrite(t *testing.T) {
+	// A target-only entry sorts before the new copy. Without --remove it
+	// must not even increment the copy's cumulative operation count.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/source/":
+		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+			if r.URL.Path == "/source/" {
+				_, _ = io.WriteString(w, `<ListBucketResult>
+					<Contents><Key>changed</Key><Size>5</Size></Contents>
+					<Contents><Key>metadata</Key><Size>1</Size></Contents>
+					<Contents><Key>new</Key><Size>3</Size></Contents>
+				</ListBucketResult>`)
+			} else {
+				_, _ = io.WriteString(w, `<ListBucketResult>
+					<Contents><Key>backup</Key><Size>7</Size></Contents>
+					<Contents><Key>changed</Key><Size>2</Size></Contents>
+					<Contents><Key>metadata</Key><Size>1</Size></Contents>
+				</ListBucketResult>`)
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	for _, flag := range []string{"--dry-run", "--fake"} {
+		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", flag, "--attr", "owner=new", "b4/source/", "b4/target/")
+		lines := bytes.Split(bytes.TrimSpace(r.stdout), []byte("\n"))
+		var stat accountStat
+		if r.exitCode != 0 || json.Unmarshal(lines[len(lines)-1], &stat) != nil || !stat.DryRun || stat.Total != 3 || stat.Transferred != 0 {
+			t.Fatalf("%s: exit=%d stdout=%s stderr=%s", flag, r.exitCode, r.stdout, r.stderr)
+		}
+		var actions, skipped int
+		for _, line := range lines[:len(lines)-1] {
+			if bytes.Contains(line, []byte("Overwrite not allowed")) {
+				skipped++
+				continue
+			}
+			var msg mirrorMessage
+			if json.Unmarshal(line, &msg) != nil || msg.Action != "copy" || msg.Target != "b4/target/new" || msg.TotalCount != 1 || msg.TotalSize != 3 {
+				t.Fatalf("unexpected action: %s", line)
+			}
+			actions++
+		}
+		if actions != 1 || skipped != 2 {
+			t.Fatalf("expected one copy and two overwrite diagnostics: %s", r.stdout)
+		}
+	}
+}

@@ -71,7 +71,7 @@ var (
 		},
 		cli.BoolFlag{
 			Name:  "dry-run",
-			Usage: "perform a fake mirror operation",
+			Usage: "preview the selected mirror operations without making changes",
 		},
 		cli.BoolFlag{
 			Name:  "watch, w",
@@ -184,6 +184,10 @@ ENVIRONMENT VARIABLES:
   MC_ENC_S3: S3 encryption key in the form of (alias/prefix=key).
 
 NOTES:
+  Source and target must be different roots. In-place attribute updates are unsupported.
+  When mirroring an S3 bucket or prefix to S3, include a bucket in the target path.
+  A copy-only mirror skips a target subtree inside the source.
+  With --overwrite, --remove, --watch or --active-active, the roots must not overlap.
   Retrying a local download reclaims abandoned, marked staging files in visited directories and copies the object again.
   A .mcli-replace-<UUID> directory that is empty or contains only an empty restore-target marker is left in place.
   Older clients left unmarked UUID-named files. Confirm their origin before removing them manually.
@@ -238,8 +242,8 @@ EXAMPLES:
   13. Mirror server encrypted objects from Amazon S3 cloud storage to a bucket on Amazon S3 cloud storage
       {{.Prompt}} {{.HelpName}} --enc-c "mysilo/archive=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDA" --enc-c "s3/archive=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5BBB" s3/archive/ mysilo/archive/
 
-  14. Update 'Cache-Control' header on all existing objects recursively.
-      {{.Prompt}} {{.HelpName}} --attr "Cache-Control=max-age=90000,min-fresh=9000" mysilo/video-files mysilo/video-files
+  14. Mirror video files to another bucket and set Cache-Control on the destination objects.
+      {{.Prompt}} {{.HelpName}} --overwrite --attr "Cache-Control=max-age=90000" mysilo/video-files/ mysilo/video-backup/
 
   15. Mirror a local folder recursively to Amazon S3 cloud storage and preserve all local file attributes.
       {{.Prompt}} {{.HelpName}} -a backup/ s3/archive
@@ -1737,8 +1741,8 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 	isRemove := cli.Bool("remove")
 
 	// Check again on watch restarts, before bucket reconciliation or subscription.
-	// Copy-only mirrors still support in-place metadata updates with --attr.
 	srcRoot, dstRoot := srcClt.GetURL(), dstClt.GetURL()
+	var nestedTarget string
 	if isRemove || isOverwrite || isWatch || isActiveActive {
 		overlap, err := mirrorRootsOverlap(srcRoot, dstRoot)
 		if err != nil {
@@ -1747,6 +1751,29 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 		if overlap {
 			fatalIf(errInvalidArgument(), "Mirror source and target roots must not overlap.")
 		}
+	} else {
+		prefix, within, err := mirrorRootPrefix(srcRoot, dstRoot)
+		if err != nil {
+			fatalIf(probe.NewError(err), "Unable to check mirror roots.")
+		}
+		if within && prefix == "" {
+			fatalIf(errInvalidArgument(), "Mirror source and target roots must not overlap at the same path. In-place mirroring is unsupported.")
+		}
+		if within && srcRoot.Type == fileSystem {
+			prefix, err = mirrorListedPrefix(srcRoot.Path, prefix)
+			if err != nil {
+				fatalIf(probe.NewError(err), "Unable to resolve nested mirror target.")
+			}
+		}
+		nestedTarget = prefix
+	}
+
+	// A named S3 source lists objects under that root, but ListBuckets
+	// always covers the entire site. Never reconcile those two scopes.
+	createDstBuckets := dstRoot.Type == objectStorage && dstRoot.Path == string(dstRoot.Separator)
+	mirrorSrcBuckets := srcRoot.Type == objectStorage && srcRoot.Path == string(srcRoot.Separator)
+	if createDstBuckets && srcRoot.Type == objectStorage && !mirrorSrcBuckets {
+		fatalIf(errInvalidArgument(), "Specify a target bucket when mirroring an S3 bucket or prefix to S3.")
 	}
 
 	md5, checksum := parseChecksum(cli)
@@ -1756,6 +1783,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 	isFake := cli.Bool("fake") || cli.Bool("dry-run")
 
 	mopts := mirrorOptions{
+		nestedTarget:          nestedTarget,
 		includeEmptyDirs:      true,
 		isFake:                isFake,
 		isRemove:              isRemove,
@@ -1793,8 +1821,6 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 	preserve := cli.Bool("preserve")
 
 	mj.sourceRoot, mj.targetRoot = srcRoot, dstRoot
-	createDstBuckets := dstRoot.Type == objectStorage && dstRoot.Path == string(dstRoot.Separator)
-	mirrorSrcBuckets := srcRoot.Type == objectStorage && srcRoot.Path == string(srcRoot.Separator)
 	mirrorBucketsToBuckets := mirrorSrcBuckets && createDstBuckets
 	localBucketTarget := mirrorSrcBuckets && dstRoot.Type == fileSystem
 	localBucketSource := createDstBuckets && srcRoot.Type == fileSystem

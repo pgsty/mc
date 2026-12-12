@@ -36,6 +36,26 @@ import (
 	"github.com/pgsty/silo-pkg/v3/wildcard"
 )
 
+// parseMirrorRoot gives bucket reconciliation, object scans and watches the
+// same endpoint spelling. Only an empty bucket and empty key denote a site.
+// Never clean a local path or collapse slashes in a named bucket.
+func parseMirrorRoot(arg string) (string, ClientURLType) {
+	alias, expanded, _ := mustExpandAlias(arg)
+	root := newClientURL(expanded)
+	if root.Type == objectStorage {
+		if bucket, key := url2BucketAndObject(root); bucket == "" && key != "" {
+			fatalIf(probe.NewError(BucketNameEmpty{}), "Invalid mirror root.")
+		}
+		if root.Path == "//" {
+			if alias != "" {
+				return alias + "/", root.Type
+			}
+			return strings.TrimSuffix(expanded, "/"), root.Type
+		}
+	}
+	return arg, root.Type
+}
+
 //
 //   * MIRROR ARGS - VALID CASES
 //   =========================
@@ -50,8 +70,8 @@ func checkMirrorSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[st
 
 	// extract URLs.
 	URLs := cliCtx.Args()
-	srcURL = URLs[0]
-	tgtURL = URLs[1]
+	srcURL, srcType := parseMirrorRoot(URLs[0])
+	tgtURL, dstType := parseMirrorRoot(URLs[1])
 
 	if cliCtx.Bool("force") && cliCtx.Bool("remove") {
 		errorIf(errInvalidArgument().Trace(URLs...), "`--force` is deprecated, please use `--overwrite` instead with `--remove` for the same functionality.")
@@ -59,15 +79,10 @@ func checkMirrorSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[st
 		errorIf(errInvalidArgument().Trace(URLs...), "`--force` is deprecated, please use `--overwrite` instead for the same functionality.")
 	}
 
-	_, expandedSourcePath, _ := mustExpandAlias(srcURL)
-	srcClient := newClientURL(expandedSourcePath)
-	_, expandedTargetPath, _ := mustExpandAlias(tgtURL)
-	destClient := newClientURL(expandedTargetPath)
-
 	// Mirror with preserve option on windows
 	// only works for object storage to object storage
 	if runtime.GOOS == "windows" && cliCtx.Bool("a") {
-		if srcClient.Type == fileSystem || destClient.Type == fileSystem {
+		if srcType == fileSystem || dstType == fileSystem {
 			errorIf(errInvalidArgument(), "Preserve functionality on windows support object storage to object storage transfer only.")
 		}
 	}
@@ -83,7 +98,7 @@ func checkMirrorSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[st
 			fatalIf(errInvalidArgument().Trace(srcContent.URL.String(), srcContent.Type.String()), fmt.Sprintf("Source `%s` is not a folder. Only folders are supported by mirror command.", srcURL))
 		}
 
-		if srcClient.Type == fileSystem && !filepath.IsAbs(srcURL) {
+		if srcType == fileSystem && !filepath.IsAbs(srcURL) {
 			origSrcURL := srcURL
 			var e error
 			// Changing relative path to absolute path, if it is a local directory.
@@ -97,80 +112,116 @@ func checkMirrorSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[st
 	return
 }
 
-// mirrorRootsOverlap compares the expanded client roots, independent of alias names.
+// Destructive and continuous mirrors must check both directions.
 func mirrorRootsOverlap(src, dst ClientURL) (bool, error) {
-	if src.Type != dst.Type {
-		return false, nil
+	if _, within, err := mirrorRootPrefix(src, dst); err != nil || within {
+		return within, err
 	}
-	if src.Type == objectStorage {
-		port := ":443"
-		if src.Scheme == "http" {
-			port = ":80"
-		}
-		if src.Scheme != dst.Scheme || !strings.EqualFold(strings.TrimSuffix(src.Host, port), strings.TrimSuffix(dst.Host, port)) {
-			return false, nil
-		}
-		// An empty bucket lists the entire endpoint, including for alias//.
-		srcBucket, a := url2BucketAndObject(&src)
-		dstBucket, b := url2BucketAndObject(&dst)
-		if srcBucket == "" || dstBucket == "" {
-			return true, nil
-		}
-		if srcBucket != dstBucket {
-			return false, nil
-		}
-		if a == "" || b == "" {
-			return true, nil
-		}
-		// Use the listing prefixes. Repeated slashes and dot segments are literal.
-		a, b = appendURLKey(a, ""), appendURLKey(b, "")
-		return strings.HasPrefix(a, b) || strings.HasPrefix(b, a), nil
-	}
-	if contains, err := mirrorDirContains(src.Path, dst.Path); err != nil || contains {
-		return contains, err
-	}
-	return mirrorDirContains(dst.Path, src.Path)
+	_, within, err := mirrorRootPrefix(dst, src)
+	return within, err
 }
 
-func mirrorDirContains(root, child string) (bool, error) {
+// mirrorRootPrefix returns the child's relative listing prefix if it lies
+// within root. An empty prefix with within=true denotes identical roots.
+func mirrorRootPrefix(root, child ClientURL) (prefix string, within bool, err error) {
+	if root.Type != child.Type {
+		return "", false, nil
+	}
+	if root.Type == objectStorage {
+		port := ":443"
+		if root.Scheme == "http" {
+			port = ":80"
+		}
+		if root.Scheme != child.Scheme || !strings.EqualFold(strings.TrimSuffix(root.Host, port), strings.TrimSuffix(child.Host, port)) {
+			return "", false, nil
+		}
+		// An empty bucket lists the entire endpoint, including for alias//.
+		// Bucket boundaries, repeated slashes and dot segments are literal.
+		listingPrefix := func(u ClientURL) string {
+			if bucket, _ := url2BucketAndObject(&u); bucket == "" {
+				return ""
+			}
+			return appendURLKey(strings.TrimPrefix(u.Path, "/"), "")
+		}
+		prefix, within = strings.CutPrefix(listingPrefix(child), listingPrefix(root))
+		if !within {
+			return "", false, nil
+		}
+		return prefix, true, nil
+	}
+	return mirrorDirPrefix(root.Path, child.Path)
+}
+
+func mirrorDirPrefix(root, child string) (string, bool, error) {
 	info, err := os.Stat(root)
 	if os.IsNotExist(err) {
-		return false, nil // A missing destination cannot contain the source.
+		return "", false, nil // A missing destination cannot contain the source.
 	}
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 
+	// EvalSymlinks can return a relative path. Walk from an absolute path
+	// so the search continues above the working directory.
+	child, err = filepath.Abs(child)
+	if err != nil {
+		return "", false, err
+	}
 	// Resolve the nearest existing ancestor before walking up. A symlink can
 	// skip entire directories, and the destination may not exist yet.
-	for child = filepath.Clean(child); ; child = filepath.Dir(child) {
+	var parts []string
+	for ; ; child = filepath.Dir(child) {
 		_, err := os.Lstat(child)
 		if err == nil {
 			break
 		}
 		if !os.IsNotExist(err) || filepath.Dir(child) == child {
-			return false, err
+			return "", false, err
 		}
+		parts = append(parts, filepath.Base(child))
 	}
 	dir, err := filepath.EvalSymlinks(child)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	// Compare identities so alternate spellings on the volume also match.
 	for {
 		ancestor, err := os.Stat(dir)
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		if os.SameFile(info, ancestor) {
-			return true, nil
+			if len(parts) == 0 {
+				return "", true, nil
+			}
+			slices.Reverse(parts)
+			return strings.Join(parts, "/") + "/", true, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return false, nil
+			return "", false, nil
 		}
+		parts = append(parts, filepath.Base(dir))
 		dir = parent
 	}
+}
+
+// Match the spelling emitted by the local directory walker, even if the
+// destination was supplied in a different case or Unicode normalization.
+func mirrorListedPrefix(root, prefix string) (string, error) {
+	parts := strings.Split(strings.TrimSuffix(prefix, "/"), "/")
+	for i, name := range parts {
+		d := mirrorNameDir{path: root}
+		other, err := d.localAlias(name)
+		if err != nil {
+			return "", err
+		}
+		if other != "" {
+			parts[i] = other
+		}
+		root = filepath.Join(root, parts[i])
+	}
+	return strings.Join(parts, "/") + "/", nil
 }
 
 func matchExcludeOptions(excludeOptions []string, srcSuffix string, typ ClientURLType) bool {
@@ -245,6 +296,9 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		var srcSuffix, tgtSuffix string
 		if diffMsg.firstContent != nil {
 			srcSuffix = mirrorRelative(sourceRoot, diffMsg.firstContent.URL)
+			if opts.nestedTarget != "" && strings.HasPrefix(srcSuffix, opts.nestedTarget) {
+				continue
+			}
 		}
 		if diffMsg.secondContent != nil {
 			tgtSuffix = mirrorRelative(targetRoot, diffMsg.secondContent.URL)
@@ -358,7 +412,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		case differInType:
 			URLsCh <- URLs{Error: errInvalidTarget(diffMsg.SecondURL)}
 		case differInSize, differInMetadata, differInAASourceMTime:
-			if !opts.isOverwrite && !opts.isFake && !opts.activeActive {
+			if !opts.isOverwrite && !opts.activeActive {
 				// Size or time or etag differs but --overwrite not set.
 				URLsCh <- URLs{
 					Error:     errOverWriteNotAllowed(diffMsg.SecondURL),
@@ -412,7 +466,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				TargetContent: targetContent,
 			}
 		case differInSecond:
-			if !opts.isRemove && !opts.isFake {
+			if !opts.isRemove {
 				continue
 			}
 			URLsCh <- URLs{
@@ -429,6 +483,7 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 }
 
 type mirrorOptions struct {
+	nestedTarget                                          string // literal destination subtree excluded from a copy-only source
 	watchExcluded                                         *mirrorExcludedNames
 	localRoot                                             *os.Root
 	includeEmptyDirs                                      bool

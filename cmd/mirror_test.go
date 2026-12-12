@@ -875,9 +875,12 @@ func TestMirrorAliasRootEmptyBucket(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		mirror(t, source, "b4")
-		if !exists.Load() {
-			t.Fatal("empty bucket was not created")
+		for _, dst := range []string{"b4", "b4//"} {
+			exists.Store(false)
+			mirror(t, source, dst)
+			if !exists.Load() {
+				t.Fatalf("empty bucket was not created at %s", dst)
+			}
 		}
 		mirror(t, "--remove", source, "b4/")
 		reversed.Store(true)
