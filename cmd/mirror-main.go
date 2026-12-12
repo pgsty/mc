@@ -308,6 +308,8 @@ type mirrorJob struct {
 // mirrorMessage container for file mirror messages
 type mirrorMessage struct {
 	Status     string                 `json:"status"`
+	DryRun     bool                   `json:"dryRun,omitempty"`
+	Action     string                 `json:"action,omitempty"`
 	Source     string                 `json:"source"`
 	Target     string                 `json:"target"`
 	Size       int64                  `json:"size"`
@@ -323,6 +325,12 @@ func (m mirrorMessage) String() string {
 	if m.EventTime != "" {
 		msg = console.Colorize("Time", fmt.Sprintf("[%s] ", m.EventTime))
 	}
+	if m.DryRun {
+		if m.Action == "remove" {
+			return msg + "DRYRUN: Removing " + console.Colorize("Removed", fmt.Sprintf("`%s`", m.Target))
+		}
+		msg += "DRYRUN: Copying "
+	}
 	switch m.EventType {
 	case notification.ObjectRemovedDelete:
 		return msg + "Removed " + console.Colorize("Removed", fmt.Sprintf("`%s`", m.Target))
@@ -331,12 +339,10 @@ func (m mirrorMessage) String() string {
 	case notification.ILMDelMarkerExpirationDelete:
 		return msg + "Removed (ILM)" + console.Colorize("Removed", fmt.Sprintf("`%s`", m.Target))
 	}
-	if m.EventTime == "" {
-		return console.Colorize("Mirror", fmt.Sprintf("`%s` -> `%s`", m.Source, m.Target))
+	if m.EventTime != "" {
+		msg += console.Colorize("Size", fmt.Sprintf("%6s ", humanize.IBytes(uint64(m.Size))))
 	}
-	msg += console.Colorize("Size", fmt.Sprintf("%6s ", humanize.IBytes(uint64(m.Size))))
-	msg += console.Colorize("Mirror", fmt.Sprintf("`%s` -> `%s`", m.Source, m.Target))
-	return msg
+	return msg + console.Colorize("Mirror", fmt.Sprintf("`%s` -> `%s`", m.Source, m.Target))
 }
 
 // JSON jsonified mirror message
@@ -489,13 +495,30 @@ func (mj *mirrorJob) checkRetainedRemoval(ctx context.Context, target *ClientURL
 	return nil // enabled: the delete adds a new versioned marker
 }
 
+func (mj *mirrorJob) preview(action string, msg mirrorMessage) {
+	if !mj.opts.isSummary {
+		msg.DryRun, msg.Action = true, action
+		mj.status.PrintMsg(msg)
+	}
+}
+
 // doRemove - removes files on target.
 func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, key string) URLs {
+	target := sURLs.TargetContent
+	targetWithAlias := sURLs.TargetAlias + target.URL.Path
+	msg := mirrorMessage{
+		Target:     targetWithAlias,
+		TotalCount: sURLs.TotalCount,
+		TotalSize:  sURLs.TotalSize,
+		EventTime:  event.Time,
+		EventType:  cmp.Or(event.Type, notification.ObjectRemovedDelete),
+	}
 	if mj.opts.isFake {
+		msg.Target = mirrorKey(target.URL, targetWithAlias)
+		mj.preview("remove", msg)
 		return sURLs.WithError(nil)
 	}
 
-	target := sURLs.TargetContent
 	var parent *os.Root
 	if target.URL.Type == fileSystem {
 		var err error
@@ -518,17 +541,11 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 		}
 		removed, err := removeMirrorLocal(mj.opts.localRoot, parent, target)
 		if removed {
-			kind := event.Type
-			if kind == "" {
-				kind = notification.ObjectRemovedDelete
-			}
-			mj.status.PrintMsg(mirrorMessage{Target: target.URL.Path, TotalCount: sURLs.TotalCount, TotalSize: sURLs.TotalSize, EventTime: event.Time, EventType: kind})
+			mj.status.PrintMsg(msg)
 		}
 		return sURLs.WithError(probe.NewError(err))
 	}
 
-	// Construct proper path with alias.
-	targetWithAlias := sURLs.TargetAlias + sURLs.TargetContent.URL.Path
 	config, pErr := s3AliasConfig(targetWithAlias)
 	if pErr != nil {
 		return sURLs.WithError(pErr)
@@ -555,18 +572,7 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 		if result.Err != nil {
 			return sURLs.WithError(result.Err)
 		}
-		targetPath := targetWithAlias
-		kind := event.Type
-		if kind == "" {
-			kind = notification.ObjectRemovedDelete
-		}
-		mj.status.PrintMsg(mirrorMessage{
-			Target:     targetPath,
-			TotalCount: sURLs.TotalCount,
-			TotalSize:  sURLs.TotalSize,
-			EventTime:  event.Time,
-			EventType:  kind,
-		})
+		mj.status.PrintMsg(msg)
 	}
 
 	return sURLs.WithError(nil)
@@ -625,21 +631,25 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 		return sURLs.WithError(sURLs.Error.Trace())
 	}
 
-	// For a fake mirror make sure we update respective progress bars
-	// and accounting readers under relevant conditions.
-	if mj.opts.isFake {
-		if sURLs.SourceContent != nil {
-			mj.status.Add(sURLs.SourceContent.Size)
-		}
-		mj.status.Update()
-		return sURLs.WithError(nil)
-	}
-
 	sourceAlias := sURLs.SourceAlias
 	sourceURL := sURLs.SourceContent.URL
 	targetAlias := sURLs.TargetAlias
 	targetURL := sURLs.TargetContent.URL
 	length := sURLs.SourceContent.Size
+	msg := mirrorMessage{
+		Source:     sourceAlias + mirrorKey(sourceURL, sourceURL.Path),
+		Target:     targetAlias + mirrorKey(targetURL, displayTarget),
+		Size:       length,
+		TotalCount: sURLs.TotalCount,
+		TotalSize:  sURLs.TotalSize,
+		EventTime:  event.Time,
+		EventType:  event.Type,
+	}
+	if mj.opts.isFake {
+		mj.preview("copy", msg)
+		return sURLs.WithError(nil)
+	}
+
 	var local *mirrorPublication
 	if targetURL.Type == fileSystem {
 		if strings.HasSuffix(filepath.ToSlash(targetURL.Path), "/") && length != 0 {
@@ -676,15 +686,6 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	// Initialize additional target user metadata.
 	sURLs.TargetContent.UserMetadata = mj.opts.userMetadata
 
-	msg := mirrorMessage{
-		Source:     sourceAlias + mirrorKey(sourceURL, sourceURL.Path),
-		Target:     targetAlias + mirrorKey(targetURL, displayTarget),
-		Size:       length,
-		TotalCount: sURLs.TotalCount,
-		TotalSize:  sURLs.TotalSize,
-		EventTime:  event.Time,
-		EventType:  event.Type,
-	}
 	if !mj.opts.isSummary && !globalJSON {
 		mj.status.PrintMsg(msg)
 	}
@@ -728,14 +729,20 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 	// now we want to start the progress bar
 	mj.status.Start()
 	defer func() {
-		if status, ok := mj.status.(*QuietStatus); ok && errDuringMirror {
-			// Stat stops the accounter. Call it once: subsequent calls return
-			// zero statistics, and Finish would print a success summary.
+		if status, ok := mj.status.(*QuietStatus); ok && (errDuringMirror || mj.opts.isFake) {
+			// Stat stops the accounter. Finish would print a second, empty summary.
 			stat := status.Stat()
-			if mj.opts.isSummary {
-				stat.Status = "failure"
-				printMsg(stat)
+			if errDuringMirror && !mj.opts.isSummary {
+				return
 			}
+			if mj.opts.isFake {
+				// The scan and watch schedulers count planned bytes in the progress counter.
+				stat = accountStat{DryRun: true, Total: stat.Transferred, Duration: stat.Duration}
+			}
+			if errDuringMirror {
+				stat.Status = "failure"
+			}
+			printMsg(stat)
 			return
 		}
 		mj.status.Finish()
@@ -806,7 +813,7 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 			continue
 		}
 
-		if sURLs.SourceContent != nil {
+		if !mj.opts.isFake && sURLs.SourceContent != nil {
 			mirrorTotalUploadedBytes.Add(float64(sURLs.SourceContent.Size))
 		}
 	}
@@ -1601,7 +1608,7 @@ func newMirrorJob(srcURL, dstURL string, opts mirrorOptions) *mirrorJob {
 }
 
 func (mj *mirrorJob) usesQuietStatus() bool {
-	return globalQuiet || globalJSON || mj.opts.isSummary
+	return globalQuiet || globalJSON || mj.opts.isSummary || mj.opts.isFake
 }
 
 // Both status implementations start background work. Create them only once

@@ -87,6 +87,7 @@ func (a *accounter) writer() {
 // accountStat cantainer for current stats captured.
 type accountStat struct {
 	Status      string        `json:"status"`
+	DryRun      bool          `json:"dryRun,omitempty"`
 	Total       int64         `json:"total"`
 	Transferred int64         `json:"transferred"`
 	Duration    time.Duration `json:"duration"`
@@ -115,8 +116,12 @@ func (c accountStat) String() string {
 
 	var builder strings.Builder
 	cellText := make([][]string, 0, 2)
+	total := "Total"
+	if c.DryRun {
+		total = "Planned"
+	}
 	cellText = append(cellText, []string{
-		"Total",
+		total,
 		"Transferred",
 		"Duration",
 		"Speed",
