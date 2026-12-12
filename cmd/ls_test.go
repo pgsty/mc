@@ -179,6 +179,54 @@ func TestLSSortBySizeVersions(t *testing.T) {
 	}
 }
 
+func TestLSRewindSummary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Path == "/history/item" {
+			w.Header().Set("Content-Length", "2")
+			w.Header().Set("Last-Modified", "Thu, 02 Jan 2020 00:00:00 GMT")
+			return
+		}
+		if r.Method != http.MethodGet || !r.URL.Query().Has("versions") {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<ListVersionsResult>`)
+		if r.URL.Query().Get("prefix") == "" {
+			_, _ = io.WriteString(w, `
+<DeleteMarker><Key>gone</Key><VersionId>deleted</VersionId><IsLatest>true</IsLatest><LastModified>2020-01-02T00:00:00Z</LastModified></DeleteMarker>
+<Version><Key>gone</Key><VersionId>prior</VersionId><Size>9</Size><LastModified>2020-01-01T00:00:00Z</LastModified></Version>`)
+		}
+		_, _ = io.WriteString(w, `
+<Version><Key>item</Key><VersionId>new</VersionId><IsLatest>true</IsLatest><Size>2</Size><StorageClass>STANDARD</StorageClass><LastModified>2020-01-02T00:00:00Z</LastModified></Version>
+<Version><Key>item</Key><VersionId>old</VersionId><Size>5</Size><StorageClass>GLACIER</StorageClass><LastModified>2020-01-01T00:00:00Z</LastModified></Version>
+</ListVersionsResult>`)
+	}))
+	defer server.Close()
+
+	latest := lsTestRow{Status: "success", Key: "item", Size: 2, VersionID: "new", VersionOrd: 2}
+	old := lsTestRow{Status: "success", Key: "item", Size: 5, VersionID: "old", VersionOrd: 1}
+	deleted := lsTestRow{Status: "success", Key: "gone", VersionID: "deleted", VersionOrd: 2, IsDeleteMarker: true}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []lsTestRow
+	}{
+		{"rewind", []string{"b4/history/item"}, []lsTestRow{latest, {TotalObjects: 1, TotalSize: 2}}},
+		{"versions", []string{"--versions", "b4/history/item"}, []lsTestRow{latest, old, {TotalObjects: 2, TotalSize: 7}}},
+		{"sorted", []string{"--sort=size", "b4/history/"}, []lsTestRow{latest, deleted, {TotalObjects: 2, TotalSize: 2}}},
+		{"filtered", []string{"--storage-class=GLACIER", "b4/history/item"}, []lsTestRow{old, {TotalObjects: 1, TotalSize: 5}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--rewind", "0s", "--summarize"}, tc.args...)
+			if got := lsTestRows(t, server.URL, args...); !slices.Equal(got, tc.want) {
+				t.Fatalf("ls %v = %+v, want %+v", args, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLSInvalidSort(t *testing.T) {
 	result := runCLI(t, "http://127.0.0.1:1", nil, "--json", "ls", "--sort=bogus", "b4/bucket/")
 	if result.exitCode == 0 || !bytes.Contains(result.stdout, []byte("Use --sort=size")) {
@@ -194,6 +242,7 @@ func TestLSStreamsUnlessSorted(t *testing.T) {
 		keys   []string
 	}{
 		{"ls", []string{"ls", "-r"}, true, []string{"a", "b", "c", "d"}},
+		{"summary", []string{"ls", "-r", "--summarize"}, true, []string{"a", "b", "c", "d", ""}}, // The summary has no key.
 		{"tree", []string{"tree"}, true, []string{"a", "b", "c", "d"}},
 		{"size", []string{"ls", "-r", "--sort=size"}, false, []string{"d", "b", "c", "a"}},
 	} {

@@ -201,8 +201,7 @@ func doList(ctx context.Context, clnt Client, o doListOptions) error {
 		lastPath          string
 		perObjectVersions []*ClientContent
 		cErr              error
-		totalSize         int64
-		totalObjects      int64
+		summary           summaryMessage
 		buffered          []*contentMessage
 	)
 
@@ -210,10 +209,15 @@ func doList(ctx context.Context, clnt Client, o doListOptions) error {
 	targetURL := target.String()
 	prefix, _ := path.Split(filepath.ToSlash(target.Path))
 	prefix = strings.TrimPrefix(prefix, "./")
-	emit := func(msg contentMessage) { printMsg(msg) }
-	if o.sortBySize {
-		// Move pointers as the buffer grows and sorts, keeping each row in place.
-		emit = func(msg contentMessage) { buffered = append(buffered, &msg) }
+	emit := func(msg contentMessage) {
+		summary.TotalObjects++
+		summary.TotalSize += msg.Size
+		if o.sortBySize {
+			// Move pointers as the buffer grows and sorts, keeping each row in place.
+			buffered = append(buffered, &msg)
+			return
+		}
+		printMsg(&msg)
 	}
 
 	for content := range clnt.List(ctx, ListOptions{
@@ -242,8 +246,6 @@ func doList(ctx context.Context, clnt Client, o doListOptions) error {
 		}
 
 		perObjectVersions = append(perObjectVersions, content)
-		totalSize += content.Size
-		totalObjects++
 	}
 
 	emitObjectVersions(perObjectVersions, o.withVersions, prefix, targetURL, emit)
@@ -264,10 +266,7 @@ func doList(ctx context.Context, clnt Client, o doListOptions) error {
 	}
 
 	if o.isSummary {
-		printMsg(summaryMessage{
-			TotalObjects: totalObjects,
-			TotalSize:    totalSize,
-		})
+		printMsg(summary)
 	}
 
 	return cErr
