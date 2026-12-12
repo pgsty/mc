@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
@@ -1710,6 +1711,13 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 		var err *probe.Error
 		userMetadata, err = getMetaDataEntry(cli.String("attr"))
 		fatalIf(err, "Unable to parse attribute %v", cli.String("attr"))
+		// Invalid attributes would be compared on every run but silently
+		// discarded during upload, so the mirror could never converge.
+		for k, v := range userMetadata {
+			if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) {
+				fatalIf(errInvalidArgument(), "Invalid mirror attribute %q: expected a valid HTTP header name and value.", k)
+			}
+		}
 	}
 
 	srcClt, err := newClient(srcURL)

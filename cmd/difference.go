@@ -20,6 +20,8 @@ package cmd
 import (
 	"context"
 	"errors"
+	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -138,30 +140,58 @@ func activeActiveModTimeUpdated(src, dst *ClientContent) bool {
 	return srcActualModTime.After(dstActualModTime)
 }
 
-func metadataEqual(m1, m2 map[string]string) bool {
-	for k, v := range m1 {
-		if k == activeActiveSourceModTimeKey {
-			continue
+// SILO lists object headers in UserMetadata. HEAD also exposes them
+// in Metadata. Compare only fields that can round trip through a list
+// and a copy, excluding storage, encryption, expiry and lock state.
+func collectMirrorMetadata(m map[string]string, c *ClientContent, attrs map[string]string) {
+	set := func(key, value string) {
+		switch key {
+		case "Content-Type":
+			if value == "" {
+				value = "application/octet-stream"
+			}
+		case "Content-Disposition", "Content-Encoding", "Content-Language", "Cache-Control":
+			// A streamed PUT omits empty optional headers.
+			if value == "" {
+				delete(m, key)
+				return
+			}
+		default:
+			if key == activeActiveSourceModTimeKey || !strings.HasPrefix(key, copyMetaPrefix) && !strings.HasPrefix(key, "X-Minio-Meta-") {
+				return
+			}
 		}
-		if k == strings.ToLower(activeActiveSourceModTimeKey) {
-			continue
-		}
-		if m2[k] != v {
-			return false
+		m[key] = value
+	}
+	for _, values := range []map[string]string{c.UserMetadata, c.Metadata} {
+		for k, v := range values {
+			set(http.CanonicalHeaderKey(k), v)
 		}
 	}
-	for k, v := range m2 {
-		if k == activeActiveSourceModTimeKey {
-			continue
+	for k, v := range attrs {
+		key := http.CanonicalHeaderKey(k)
+		if !isCopyHeader(key) {
+			key = copyMetaPrefix + key
+			if _, explicit := attrs[key]; explicit {
+				continue
+			}
 		}
-		if k == strings.ToLower(activeActiveSourceModTimeKey) {
-			continue
-		}
-		if m1[k] != v {
-			return false
-		}
+		// The HTTP transport trims surrounding spaces and tabs on the wire.
+		set(key, strings.Trim(v, " \t"))
 	}
-	return true
+}
+
+func mirrorMetadataDiffers(src, dst *ClientContent, opts mirrorOptions) bool {
+	if !opts.isMetadata || opts.activeActive || src.URL.Type != objectStorage || dst.URL.Type != objectStorage {
+		return false
+	}
+	if len(opts.userMetadata) == 0 && maps.Equal(src.UserMetadata, dst.UserMetadata) && maps.Equal(src.Metadata, dst.Metadata) {
+		return false
+	}
+	want, got := make(map[string]string), make(map[string]string)
+	collectMirrorMetadata(want, src, opts.userMetadata)
+	collectMirrorMetadata(got, dst, nil)
+	return !maps.Equal(want, got)
 }
 
 func bucketObjectDifference(ctx context.Context, sourceClnt, targetClnt Client) (diffCh chan diffMessage) {
@@ -354,11 +384,7 @@ func differenceInternal(sourceURL string,
 					firstContent:  srcCtnt,
 					secondContent: tgtCtnt,
 				}
-			} else if opts.isMetadata &&
-				!metadataEqual(srcCtnt.UserMetadata, tgtCtnt.UserMetadata) &&
-				!metadataEqual(srcCtnt.Metadata, tgtCtnt.Metadata) {
-
-				// Regular files user requesting additional metadata to same file.
+			} else if mirrorMetadataDiffers(srcCtnt, tgtCtnt, opts) {
 				diffCh <- diffMessage{
 					FirstURL:      srcCtnt.URL.String(),
 					SecondURL:     tgtCtnt.URL.String(),

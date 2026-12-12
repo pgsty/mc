@@ -288,6 +288,58 @@ func getAllMetadata(ctx context.Context, sourceAlias, sourceURLStr string, srcSS
 	return filterMetadata(metadata), nil
 }
 
+const copyMetaPrefix = "X-Amz-Meta-"
+
+// isCopyHeader distinguishes HTTP headers from short --attr keys.
+// The caller provides a canonical header name.
+func isCopyHeader(key string) bool {
+	switch key {
+	case "Content-Type", "Content-Disposition", "Content-Encoding", "Content-Language", "Cache-Control", "Expires",
+		"X-Amz-Tagging", AmzObjectLockLegalHold, AmzObjectLockMode, AmzObjectLockRetainUntilDate:
+		return true
+	}
+	if strings.HasPrefix(key, copyMetaPrefix) || strings.HasPrefix(key, "X-Minio-") {
+		return true
+	}
+	if !strings.HasPrefix(key, "X-Amz-") {
+		return false
+	}
+	// The SDK treats some X-Amz-* extensions as user metadata. Ask it
+	// about these uncommon names instead of duplicating its allowlist.
+	h := minio.PutObjectOptions{UserMetadata: map[string]string{key: "1"}}.Header()
+	return h.Get(key) != ""
+}
+
+// CopyObject strips the first X-Amz-Meta- and interprets names such as
+// Content-Type as HTTP headers. Only a streamed PUT keeps them distinct.
+func needsMetadataStream(values map[string]string) bool {
+	for k := range values {
+		if bare, ok := strings.CutPrefix(http.CanonicalHeaderKey(k), copyMetaPrefix); ok && isCopyHeader(bare) {
+			return true
+		}
+	}
+	return false
+}
+
+// CopyObject and PutObject accept bare and prefixed custom headers.
+// Remove the other spelling so map iteration cannot undo an explicit --attr.
+func mergeCopyAttributes(metadata, attrs map[string]string) {
+	for k, v := range attrs {
+		key := http.CanonicalHeaderKey(k)
+		if bare, ok := strings.CutPrefix(key, copyMetaPrefix); ok {
+			if !isCopyHeader(bare) {
+				delete(metadata, bare)
+			}
+		} else if !isCopyHeader(key) {
+			if _, explicit := attrs[copyMetaPrefix+key]; explicit {
+				continue
+			}
+			delete(metadata, copyMetaPrefix+key)
+		}
+		metadata[key] = v
+	}
+}
+
 // uploadSourceToTargetURL - uploads to targetURL from source.
 // optionally optimizes copy for object sizes <= 5GiB by using
 // server side copy operation.
@@ -357,7 +409,8 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	localDirMarker := sourceURL.Type == fileSystem && length == 0 && uploadOpts.urls.SourceContent.Type.IsDir()
 
 	// Optimize for server side copy if the host is same.
-	if !localDirMarker && sourceAlias == targetAlias && !uploadOpts.isZip && !uploadOpts.urls.checksum.IsSet() {
+	if !localDirMarker && sourceAlias == targetAlias && !uploadOpts.isZip && !uploadOpts.urls.checksum.IsSet() &&
+		!needsMetadataStream(metadata) && !needsMetadataStream(uploadOpts.urls.TargetContent.UserMetadata) {
 		// preserve new metadata and save existing ones.
 		if uploadOpts.preserve {
 			currentMetadata, err := getAllMetadata(ctx, sourceAlias, sourceURL.String(), srcSSE, uploadOpts.urls)
@@ -372,22 +425,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			metadata[http.CanonicalHeaderKey(k)] = v
 		}
 
-		// CopyObject strips X-Amz-Meta- before merging keys. Remove the
-		// other spelling so map iteration cannot undo an explicit --attr.
-		const prefix = "X-Amz-Meta-"
-		attrs := uploadOpts.urls.TargetContent.UserMetadata
-		for k, v := range attrs {
-			key := http.CanonicalHeaderKey(k)
-			if bare, ok := strings.CutPrefix(key, prefix); ok {
-				delete(metadata, bare)
-			} else {
-				if _, explicit := attrs[prefix+key]; explicit {
-					continue
-				}
-				delete(metadata, prefix+key)
-			}
-			metadata[key] = v
-		}
+		mergeCopyAttributes(metadata, uploadOpts.urls.TargetContent.UserMetadata)
 
 		sourcePath := mirrorKey(sourceURL, sourceURL.Path)
 		if uploadOpts.urls.SourceContent.RetentionEnabled {
@@ -486,10 +524,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			metadata[http.CanonicalHeaderKey(k)] = v
 		}
 
-		// Get userMetadata from target content as well
-		for k, v := range uploadOpts.urls.TargetContent.UserMetadata {
-			metadata[http.CanonicalHeaderKey(k)] = v
-		}
+		mergeCopyAttributes(metadata, uploadOpts.urls.TargetContent.UserMetadata)
 
 		var e error
 		var multipartSize uint64
