@@ -1716,6 +1716,20 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 	isWatch := cli.Bool("watch") || cli.Bool("multi-master")
 	isActiveActive := cli.Bool("active-active")
 	isRemove := cli.Bool("remove")
+
+	// Check again on watch restarts, before bucket reconciliation or subscription.
+	// Copy-only mirrors still support in-place metadata updates with --attr.
+	srcRoot, dstRoot := srcClt.GetURL(), dstClt.GetURL()
+	if isRemove || isOverwrite || isWatch || isActiveActive {
+		overlap, err := mirrorRootsOverlap(srcRoot, dstRoot)
+		if err != nil {
+			fatalIf(probe.NewError(err), "Unable to check mirror roots.")
+		}
+		if overlap {
+			fatalIf(errInvalidArgument(), "Mirror source and target roots must not overlap.")
+		}
+	}
+
 	md5, checksum := parseChecksum(cli)
 
 	// preserve is also expected to be overwritten if necessary
@@ -1759,7 +1773,6 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 
 	preserve := cli.Bool("preserve")
 
-	srcRoot, dstRoot := srcClt.GetURL(), dstClt.GetURL()
 	mj.sourceRoot, mj.targetRoot = srcRoot, dstRoot
 	createDstBuckets := dstRoot.Type == objectStorage && dstRoot.Path == string(dstRoot.Separator)
 	mirrorSrcBuckets := srcRoot.Type == objectStorage && srcRoot.Path == string(srcRoot.Separator)

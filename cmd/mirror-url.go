@@ -97,6 +97,82 @@ func checkMirrorSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[st
 	return
 }
 
+// mirrorRootsOverlap compares the expanded client roots, independent of alias names.
+func mirrorRootsOverlap(src, dst ClientURL) (bool, error) {
+	if src.Type != dst.Type {
+		return false, nil
+	}
+	if src.Type == objectStorage {
+		port := ":443"
+		if src.Scheme == "http" {
+			port = ":80"
+		}
+		if src.Scheme != dst.Scheme || !strings.EqualFold(strings.TrimSuffix(src.Host, port), strings.TrimSuffix(dst.Host, port)) {
+			return false, nil
+		}
+		// An empty bucket lists the entire endpoint, including for alias//.
+		srcBucket, a := url2BucketAndObject(&src)
+		dstBucket, b := url2BucketAndObject(&dst)
+		if srcBucket == "" || dstBucket == "" {
+			return true, nil
+		}
+		if srcBucket != dstBucket {
+			return false, nil
+		}
+		if a == "" || b == "" {
+			return true, nil
+		}
+		// Use the listing prefixes. Repeated slashes and dot segments are literal.
+		a, b = appendURLKey(a, ""), appendURLKey(b, "")
+		return strings.HasPrefix(a, b) || strings.HasPrefix(b, a), nil
+	}
+	if contains, err := mirrorDirContains(src.Path, dst.Path); err != nil || contains {
+		return contains, err
+	}
+	return mirrorDirContains(dst.Path, src.Path)
+}
+
+func mirrorDirContains(root, child string) (bool, error) {
+	info, err := os.Stat(root)
+	if os.IsNotExist(err) {
+		return false, nil // A missing destination cannot contain the source.
+	}
+	if err != nil {
+		return false, err
+	}
+
+	// Resolve the nearest existing ancestor before walking up. A symlink can
+	// skip entire directories, and the destination may not exist yet.
+	for child = filepath.Clean(child); ; child = filepath.Dir(child) {
+		_, err := os.Lstat(child)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) || filepath.Dir(child) == child {
+			return false, err
+		}
+	}
+	dir, err := filepath.EvalSymlinks(child)
+	if err != nil {
+		return false, err
+	}
+	// Compare identities so alternate spellings on the volume also match.
+	for {
+		ancestor, err := os.Stat(dir)
+		if err != nil {
+			return false, err
+		}
+		if os.SameFile(info, ancestor) {
+			return true, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false, nil
+		}
+		dir = parent
+	}
+}
+
 func matchExcludeOptions(excludeOptions []string, srcSuffix string, typ ClientURLType) bool {
 	if typ == fileSystem {
 		srcSuffix = strings.TrimPrefix(filepath.ToSlash(srcSuffix), "/")
