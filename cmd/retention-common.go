@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/minio/cli"
 	json "github.com/minio/colorjson"
 	"github.com/minio/mc/pkg/probe"
 	"github.com/minio/minio-go/v7"
@@ -171,6 +172,36 @@ func parseRetentionValidity(validityStr string) (uint64, minio.ValidityUnit, *pr
 	return validity, unit, nil
 }
 
+func parseRetentionVersionFlags(cliCtx *cli.Context) (versionID string, timeRef time.Time, withVersions, recursive bool) {
+	versionID = cliCtx.String("version-id")
+	withVersions = cliCtx.Bool("versions")
+	recursive = cliCtx.Bool("recursive")
+	rewind := cliCtx.String("rewind")
+	if cliCtx.IsSet("version-id") && versionID == "" {
+		fatalIf(errInvalidArgument(), "--version-id cannot be empty.")
+	}
+	if cliCtx.IsSet("rewind") && rewind == "" {
+		fatalIf(errInvalidArgument(), "--rewind cannot be empty.")
+	}
+	if versionID != "" && (recursive || withVersions || rewind != "") {
+		fatalIf(errInvalidArgument(), "You cannot specify --version-id with either --rewind, --versions or --recursive.")
+	}
+	timeRef = parseRewindFlag(rewind)
+	return
+}
+
+func retentionVersionID(ctx context.Context, clnt Client, versionID string, timeRef time.Time) (string, error) {
+	if timeRef.IsZero() {
+		return versionID, nil
+	}
+	content, err := rewindObject(ctx, clnt, timeRef)
+	if err != nil {
+		errorIf(err.Trace(clnt.GetURL().String()), "Unable to resolve object version for --rewind.")
+		return "", exitStatus(globalErrorExitStatus)
+	}
+	return content.VersionID, nil
+}
+
 func fatalIfBucketLockNotSupported(ctx context.Context, aliasedURL string) {
 	_, err := getBucketLockStatus(ctx, aliasedURL)
 	if err != nil {
@@ -208,9 +239,12 @@ func applyRetention(ctx context.Context, op lockOpType, target, versionID string
 	}
 
 	alias, urlStr, _ := mustExpandAlias(target)
-	if versionID != "" || !isRecursive && !withVersions {
-		err := setRetentionSingle(ctx, op, alias, urlStr, versionID, mode, until, bypassGovernance)
+	if !isRecursive && !withVersions {
+		id, err := retentionVersionID(ctx, clnt, versionID, timeRef)
 		if err != nil {
+			return err
+		}
+		if err := setRetentionSingle(ctx, op, alias, urlStr, id, mode, until, bypassGovernance); err != nil {
 			return exitStatus(globalErrorExitStatus)
 		}
 		return nil

@@ -101,10 +101,7 @@ func parseInfoRetentionArgs(cliCtx *cli.Context) (target, versionID string, recu
 		fatalIf(errInvalidArgument().Trace(), "invalid target url '%v'", target)
 	}
 
-	versionID = cliCtx.String("version-id")
-	timeRef = parseRewindFlag(cliCtx.String("rewind"))
-	withVersions = cliCtx.Bool("versions")
-	recursive = cliCtx.Bool("recursive")
+	versionID, timeRef, withVersions, recursive = parseRetentionVersionFlags(cliCtx)
 	defaultMode = cliCtx.Bool("default")
 
 	if defaultMode && (versionID != "" || !timeRef.IsZero() || withVersions || recursive) {
@@ -314,9 +311,12 @@ func getRetention(ctx context.Context, target, versionID string, timeRef time.Ti
 	}
 
 	alias, urlStr, _ := mustExpandAlias(target)
-	if versionID != "" || !isRecursive && !withVersions {
-		err := infoRetentionSingle(ctx, alias, urlStr, versionID, false)
+	if !isRecursive && !withVersions {
+		id, err := retentionVersionID(ctx, clnt, versionID, timeRef)
 		if err != nil {
+			return err
+		}
+		if err := infoRetentionSingle(ctx, alias, urlStr, id, false); err != nil {
 			if _, ok := err.ToGoError().(ObjectNameEmpty); ok {
 				return showBucketLock(target)
 			}
