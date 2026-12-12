@@ -20,7 +20,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -200,13 +199,14 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 	}
 
 	if depth != 0 {
-		u, e := url.Parse(targetURL)
-		if e != nil {
-			panic(e)
+		// Keep the original local path since fsNew makes relative paths absolute.
+		prefix := targetURL
+		if target.Type == objectStorage {
+			prefix = target.Path
 		}
 
 		printMsg(duMessage{
-			Prefix:     strings.Trim(u.Path, "/"),
+			Prefix:     strings.Trim(prefix, "/"),
 			Size:       size,
 			Objects:    objects,
 			Status:     "success",
