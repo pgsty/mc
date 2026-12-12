@@ -1411,6 +1411,36 @@ func startMirrorWatchTestJob(t *testing.T, endpoint, source, target string, opts
 	return job, done
 }
 
+func TestMirrorWatchRelativeLocalTarget(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const key = "sub/item"
+	server := mirrorObjectServer(t, []string{key})
+	job, done := startMirrorWatchTestJob(t, server.URL, "b4/bucket/", "./backup/", mirrorOptions{
+		isOverwrite: true, skipErrors: true,
+	})
+	select {
+	case <-job.watchReady:
+	case <-done:
+		t.Fatal("initial scan failed")
+	case <-time.After(10 * time.Second):
+		t.Fatal("waiting for initial scan")
+	}
+
+	// Leave only the watch event to restore the file, without a rescan.
+	file := filepath.Join("backup", "sub", "item")
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	job.watchMirrorEvents(t.Context(), []EventInfo{{
+		Type: notification.ObjectCreatedPut, Path: server.URL + "/bucket/" + key, Size: int64(len("remote-" + key)),
+	}})
+	job.parallel.barrierSync.Lock()
+	defer job.parallel.barrierSync.Unlock()
+	if data, err := os.ReadFile(file); err != nil || string(data) != "remote-"+key {
+		t.Fatalf("watch download = %q, %v", data, err)
+	}
+}
+
 func TestMirrorWatchProtectsExcludedAlias(t *testing.T) {
 	for _, remove := range []bool{false, true} {
 		t.Run(fmt.Sprintf("remove=%t", remove), func(t *testing.T) { testMirrorWatchProtectsExcludedAlias(t, remove) })
@@ -1547,8 +1577,10 @@ func TestMirrorWatchExcludedVersionState(t *testing.T) {
 			defer status.(*QuietStatus).Stat()
 			opts := tc.opts
 			opts.isRemove, opts.isOverwrite, opts.isFake = true, true, true
+			target := t.TempDir()
 			job := &mirrorJob{
-				sourceURL: "b4/bucket/", targetURL: t.TempDir(), watchNames: &mirrorNames{watchExcluded: names}, opts: opts,
+				sourceURL: "b4/bucket/", targetURL: target, targetRoot: *newClientURL(target),
+				watchNames: &mirrorNames{watchExcluded: names}, opts: opts,
 				parallel: parallel, status: status, statusCh: results,
 			}
 			event := EventInfo{Type: tc.event, Path: server.URL + "/bucket/" + key}

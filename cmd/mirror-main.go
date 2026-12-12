@@ -891,8 +891,10 @@ func (mj *mirrorJob) sourceObjectGone(ctx context.Context, alias string, url Cli
 }
 
 func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) {
-	targetAlias, targetRootPath, _ := mustExpandAlias(mj.targetURL)
-	targetRoot := newClientURL(targetRootPath)
+	targetAlias, _, _ := mustExpandAlias(mj.targetURL)
+	// Use the same root as the initial scan. A relative local argument
+	// cannot be resolved against the absolute directory opened by mirror.
+	targetRoot := &mj.targetRoot
 	if mj.watchReady != nil {
 		select {
 		case <-mj.watchReady:
