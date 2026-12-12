@@ -339,14 +339,18 @@ func needsMetadataStream(values map[string]string) bool {
 func mergeCopyAttributes(metadata, attrs map[string]string) {
 	for k, v := range attrs {
 		key := http.CanonicalHeaderKey(k)
-		if !isCopyHeader(key) {
+		if bare, prefixed := strings.CutPrefix(key, copyMetaPrefix); prefixed {
+			// Only a conflicting short name needs classification. A real
+			// header such as Content-Type must coexist with its namesake.
+			if _, exists := metadata[bare]; exists && !isCopyHeader(bare) {
+				delete(metadata, bare)
+			}
+		} else if !isCopyHeader(key) {
+			delete(metadata, key)
 			key = copyMetaPrefix + key
 			if _, explicit := attrs[key]; explicit {
 				continue
 			}
-		}
-		if bare, ok := strings.CutPrefix(key, copyMetaPrefix); ok && !isCopyHeader(bare) {
-			delete(metadata, bare)
 		}
 		metadata[key] = strings.Trim(v, " \t")
 	}

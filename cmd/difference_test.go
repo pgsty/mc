@@ -126,23 +126,25 @@ func TestMirrorMetadataScope(t *testing.T) {
 }
 
 func TestMirrorMetadataOverrideConverges(t *testing.T) {
-	const full = "X-Amz-Meta-Team"
-	for _, attrs := range []map[string]string{
-		{"Team": "custom"},
-		{full: "custom"},
-		{"Team": "short", full: "custom"},
-	} {
-		// Streamed uploads receive the raw headers returned by GET.
-		headers := map[string]string{full: "one"}
-		mergeCopyAttributes(headers, attrs)
-		if len(headers) != 1 || headers[full] != "custom" && headers["Team"] != "custom" {
-			t.Fatalf("conflicting upload headers: %v", headers)
-		}
-		src := &ClientContent{UserMetadata: map[string]string{full: "one"}}
-		m := make(map[string]string)
-		collectMirrorMetadata(m, src, attrs)
-		if len(m) != 1 || m[full] != "custom" {
-			t.Fatalf("comparison disagrees with transfer: %v", m)
+	for _, short := range []string{"Team", "X-Amz-Custom"} {
+		full := "X-Amz-Meta-" + short
+		for _, attrs := range []map[string]string{
+			{short: "custom"},
+			{full: "custom"},
+			{short: "short", full: "custom"},
+		} {
+			// Uploads can have a short alias as well as the wire name.
+			headers := map[string]string{short: "stale", full: "one"}
+			mergeCopyAttributes(headers, attrs)
+			if len(headers) != 1 || headers[full] != "custom" {
+				t.Fatalf("conflicting upload headers for %v: %v", attrs, headers)
+			}
+			src := &ClientContent{UserMetadata: map[string]string{full: "one"}}
+			m := make(map[string]string)
+			collectMirrorMetadata(m, src, attrs)
+			if len(m) != 1 || m[full] != "custom" {
+				t.Fatalf("comparison disagrees with transfer for %v: %v", attrs, m)
+			}
 		}
 	}
 }
