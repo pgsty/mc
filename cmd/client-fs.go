@@ -1015,16 +1015,16 @@ func (f *fsClient) ListBuckets(_ context.Context) ([]*ClientContent, *probe.Erro
 
 // List - list files and folders.
 func (f *fsClient) List(ctx context.Context, opts ListOptions) <-chan *ClientContent {
-	contentCh := make(chan *ClientContent, 1)
 	filteredCh := make(chan *ClientContent, 1)
 	if opts.ListZip {
-		contentCh <- &ClientContent{
+		filteredCh <- &ClientContent{
 			Err: probe.NewError(errors.New("zip listing not supported for local files")),
 		}
 		close(filteredCh)
 		return filteredCh
 	}
 
+	contentCh := make(chan *ClientContent, 1)
 	if opts.Recursive {
 		if opts.ShowDir == DirNone {
 			go f.listRecursiveInRoutine(ctx, contentCh, opts)

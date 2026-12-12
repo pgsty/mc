@@ -306,3 +306,22 @@ func TestLSStreamsUnlessSorted(t *testing.T) {
 		})
 	}
 }
+
+func TestLSZipLocal(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "local.zip")
+	if err := os.WriteFile(archive, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{dir, archive} {
+		result := runCLI(t, "", nil, "--json", "ls", "--zip", target)
+		var msg errorMessageWrapper
+		if err := json.Unmarshal(result.stdout, &msg); err != nil || result.exitCode != 1 ||
+			msg.Status != "error" || !strings.Contains(msg.Error.Cause.Message, "zip listing not supported for local files") {
+			t.Errorf("ls --zip %q exited %d: %s%s", target, result.exitCode, result.stdout, result.stderr)
+		}
+	}
+	if rows := lsTestRows(t, "", dir); len(rows) != 1 || rows[0].Key != "local.zip" || rows[0].Size != 4 {
+		t.Errorf("ordinary local listing: %+v", rows)
+	}
+}
