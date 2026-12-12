@@ -19,6 +19,10 @@
 
 package cmd
 
+func existingCopyDirName(_, name string) (string, error) {
+	return name, nil
+}
+
 func normalizePath(path string) string {
 	return path
 }

@@ -269,6 +269,8 @@ func TestExactRewindSelection(t *testing.T) {
 					args = append(args, "v=old")
 				}
 				if op == "cp" {
+					// Windows does not auto-disable progress on redirected stdout.
+					args = append([]string{"--quiet"}, args...)
 					args = append(args, filepath.Join(t.TempDir(), "copy"))
 				}
 				r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
@@ -278,6 +280,11 @@ func TestExactRewindSelection(t *testing.T) {
 				if !tc.found {
 					if actions.Load() != 0 || len(r.stdout) != 0 {
 						t.Fatalf("unexpected requests=%d stdout=%s", actions.Load(), r.stdout)
+					}
+					if op == "cp" {
+						if _, err := os.Lstat(args[len(args)-1]); !os.IsNotExist(err) {
+							t.Fatalf("unexpected copy destination, stat error: %v", err)
+						}
 					}
 					return
 				}

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/text/cases"
@@ -81,6 +82,10 @@ func (d *localCopyDirs) resolve(dir string) (string, error) {
 	}
 	parent := filepath.Dir(abs)
 	if parent == abs {
+		// Match EvalSymlinks' drive letter even for a lowercase input.
+		if len(filepath.VolumeName(abs)) == 2 {
+			return strings.ToUpper(abs), nil
+		}
 		return abs, nil
 	}
 	parent, err = d.resolve(parent)
@@ -103,6 +108,16 @@ func (d *localCopyDirs) resolve(dir string) (string, error) {
 			return "", err
 		}
 	} else {
+		if info != nil && info.IsDir() {
+			stored, err := existingCopyDirName(path, name)
+			if err != nil {
+				return "", err
+			}
+			if stored != name {
+				name = stored
+				path = filepath.Join(parent, name)
+			}
+		}
 		key := filepath.Join(parent, foldLocalName(name))
 		for _, other := range d.spellings[key] {
 			var same bool

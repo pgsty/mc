@@ -23,6 +23,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 func normalizePath(path string) string {
@@ -34,4 +36,37 @@ func normalizePath(path string) string {
 		}
 	}
 	return path
+}
+
+// EvalSymlinks expands short (8.3) components on Windows. Use the same
+// stored spelling for the direct path, one cached directory at a time.
+func existingCopyDirName(path, name string) (string, error) {
+	p, err := windows.UTF16PtrFromString(copyLookupPath(path))
+	if err != nil {
+		return "", err
+	}
+	var data windows.Win32finddata
+	h, err := windows.FindFirstFile(p, &data)
+	if err == windows.ERROR_ACCESS_DENIED {
+		// A parent may allow traversal but not enumeration. Keep its
+		// original spelling as we do for paths that do not yet exist.
+		return name, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	_ = windows.FindClose(h)
+	return windows.UTF16ToString(data.FileName[:]), nil
+}
+
+// FindFirstFile lacks os.Lstat's long path handling. Only clean absolute
+// directory paths reach this lookup. Leave device names alone.
+func copyLookupPath(path string) string {
+	if len(path) < 248 || strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) || strings.HasPrefix(path, `\??\`) {
+		return path
+	}
+	if rest, ok := strings.CutPrefix(path, `\\`); ok {
+		return `\\?\UNC\` + rest
+	}
+	return `\\?\` + path
 }

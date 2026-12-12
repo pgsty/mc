@@ -1164,6 +1164,10 @@ func TestLocalRemoveTrailingSlash(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Other callers of Remove may not have run the CLI preflight.
+	missing := filepath.Join(dir, "missing") + string(filepath.Separator)
+	if err := deleteFile(missing, missing); err != nil {
+		t.Fatalf("already absent: %v", err)
+	}
 	for _, name := range []string{link, target} {
 		path := name + string(filepath.Separator)
 		if err := deleteFile(path, path); (err == nil) != (name == target) {

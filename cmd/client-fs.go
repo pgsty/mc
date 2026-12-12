@@ -871,8 +871,10 @@ func deleteFile(basePath, deletePath string) error {
 	// Some callers arrive without a prior stat. Never pass a symlink
 	// with a trailing separator to Remove: it can delete the referent.
 	if len(deletePath) > 0 && os.IsPathSeparator(deletePath[len(deletePath)-1]) {
-		entry, _, err := removalEntry(deletePath)
-		if os.IsNotExist(err) {
+		entry, info, err := removalEntry(deletePath)
+		// On Windows ENOTDIR also matches IsNotExist. A successful
+		// Lstat followed by a rejected separator is not a missing entry.
+		if info == nil && os.IsNotExist(err) {
 			return nil // already pruned
 		}
 		if err != nil {
