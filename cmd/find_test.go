@@ -20,11 +20,15 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -196,7 +200,7 @@ func TestMatchFind(t *testing.T) {
 
 	// Runs all the test cases and validate the expected conditions.
 	for i, testCase := range testCases {
-		gotMatch := matchFind(listFindContexts[i], testCase.content)
+		gotMatch := matchFind(listFindContexts[i], testCase.content, false)
 		if testCase.expectedMatch != gotMatch {
 			t.Errorf("Test: %d, expected match %t, got %t", i+1, testCase.expectedMatch, gotMatch)
 		}
@@ -476,5 +480,71 @@ func TestGetExitStatus(t *testing.T) {
 				t.Errorf("Expected exit status %d for %q, got %d", testCase.expectedExitStatus, testCase.command, exitStatus)
 			}
 		})
+	}
+}
+
+func TestFindRelativePatterns(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	dir := filepath.Join("files", "nested")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "name"), []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	abs, err := filepath.Abs("files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(abs, "nested", "name")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Path == "/files/" {
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/files/" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>nested/name</Key><Size>3</Size></Contents></ListBucketResult>")
+	}))
+	defer server.Close()
+	localDirs := []string{abs, filepath.Join(abs, "nested")}
+	for _, tc := range []struct {
+		target, key, relative, sep string
+		dirs                       []string
+	}{
+		{"b4/files", "b4/files/nested/name", "nested/name", "/", nil},
+		{"files", local, filepath.Join("nested", "name"), string(filepath.Separator), localDirs},
+		{abs, local, filepath.Join("nested", "name"), string(filepath.Separator), localDirs},
+	} {
+		for _, target := range []string{tc.target, tc.target + tc.sep} {
+			for _, filter := range []struct {
+				flag, pattern string
+				want          []string
+			}{
+				{"--path", tc.relative, []string{tc.key}},
+				{"--regex", "^" + regexp.QuoteMeta(tc.relative) + "$", []string{tc.key}},
+				{"--ignore", "nested" + tc.sep + "*", tc.dirs},
+				{"--path", "*" + tc.sep + "*", []string{tc.key}},
+				{"--regex", regexp.QuoteMeta(tc.sep), []string{tc.key}},
+				{"--name", "files", nil},
+				{"--name", filepath.Base(filepath.Dir(abs)), nil},
+				{"--ignore", "*" + tc.sep + "*", tc.dirs},
+			} {
+				r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "find", target, filter.flag, filter.pattern)
+				rows, err := parseFindJSONOutput(string(r.stdout))
+				var keys []string
+				for _, row := range rows {
+					keys = append(keys, row.Key)
+				}
+				if r.exitCode != 0 || err != nil || !slices.Equal(keys, filter.want) {
+					t.Errorf("find %q %s %q: exit=%d err=%v got %q want %q, stderr=%s", target, filter.flag, filter.pattern, r.exitCode, err, keys, filter.want, r.stderr)
+				}
+			}
+		}
 	}
 }

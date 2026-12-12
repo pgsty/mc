@@ -249,7 +249,7 @@ func getAliasedPath(ctx *findContext, path string) string {
 
 func find(ctxCtx context.Context, ctx *findContext, fileContent contentMessage) {
 	// Match the incoming content, didn't match return.
-	if !matchFind(ctx, fileContent) {
+	if !matchFind(ctx, fileContent, false) {
 		return
 	} // For all matching content
 
@@ -316,7 +316,7 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 		}
 
 		// Match the incoming content, didn't match return.
-		if !matchFind(ctx, fileContent) {
+		if !matchFind(ctx, fileContent, content.Type.IsDir()) {
 			continue
 		} // For all matching content
 
@@ -393,16 +393,15 @@ func stringsReplace(ctx context.Context, args string, fileContent contentMessage
 
 // matchFind matches whether fileContent matches appropriately with standard
 // "pattern matching" flags requested by the user, such as "name", "path", "regex" ..etc.
-func matchFind(ctx *findContext, fileContent contentMessage) (match bool) {
+func matchFind(ctx *findContext, fileContent contentMessage, isDir bool) (match bool) {
 	match = true
-	prefixPath := ctx.targetURL
-	// Add separator only if targetURL doesn't already have separator.
-	if !strings.HasPrefix(prefixPath, string(ctx.clnt.GetURL().Separator)) {
-		prefixPath = ctx.targetURL + string(ctx.clnt.GetURL().Separator)
+	// Only the pattern input is relative. Keep the original output key.
+	path := strings.TrimPrefix(fileContent.Key, ctx.matchPrefix)
+	// The filesystem lists the starting directory without a trailing
+	// separator. Its relative name is empty, not the absolute path.
+	if isDir && ctx.targetAlias == "" && fileContent.Key == strings.TrimSuffix(ctx.matchPrefix, string(filepath.Separator)) {
+		path = ""
 	}
-	// Trim the prefix such that we will apply file path matching techniques
-	// on path excluding the starting prefix.
-	path := strings.TrimPrefix(fileContent.Key, prefixPath)
 	if match && ctx.ignorePattern != "" {
 		match = !pathMatch(ctx.ignorePattern, path)
 	}

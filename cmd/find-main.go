@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"context"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -226,6 +227,7 @@ type findContext struct {
 	// Internal values
 	targetAlias   string
 	targetURL     string
+	matchPrefix   string
 	targetFullURL string
 	clnt          Client
 }
@@ -295,6 +297,17 @@ func mainFind(cliCtx *cli.Context) error {
 		fatalIf(probe.NewError(e), "Invalid regular expression `%s`.", cliCtx.String("regex"))
 	}
 
+	// File listings use absolute paths, while S3 results use the alias.
+	// Compute the root once, preserving literal slashes in object keys.
+	target := clnt.GetURL()
+	matchPrefix := target.Path
+	if target.Type == objectStorage {
+		matchPrefix = filepath.ToSlash(args[0])
+	}
+	if sep := string(target.Separator); !strings.HasSuffix(matchPrefix, sep) {
+		matchPrefix += sep
+	}
+
 	return doFind(ctx, &findContext{
 		Context:       cliCtx,
 		maxDepth:      cliCtx.Uint("maxdepth"),
@@ -312,6 +325,7 @@ func mainFind(cliCtx *cli.Context) error {
 		watch:         cliCtx.Bool("watch"),
 		targetAlias:   targetAlias,
 		targetURL:     args[0],
+		matchPrefix:   matchPrefix,
 		targetFullURL: targetFullURL,
 		clnt:          clnt,
 		matchMeta:     getRegexMap(cliCtx, "metadata"),
