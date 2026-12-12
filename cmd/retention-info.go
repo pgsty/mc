@@ -101,7 +101,7 @@ func parseInfoRetentionArgs(cliCtx *cli.Context) (target, versionID string, recu
 		fatalIf(errInvalidArgument().Trace(), "invalid target url '%v'", target)
 	}
 
-	versionID, timeRef, withVersions, recursive = parseRetentionVersionFlags(cliCtx)
+	versionID, timeRef, withVersions, recursive = parseVersionFlags(cliCtx)
 	defaultMode = cliCtx.Bool("default")
 
 	if defaultMode && (versionID != "" || !timeRef.IsZero() || withVersions || recursive) {

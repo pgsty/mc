@@ -188,22 +188,7 @@ func parseLegalHoldArgs(cliCtx *cli.Context) (targetURL, versionID string, timeR
 		fatalIf(errInvalidArgument(), "You cannot pass an empty target url.")
 	}
 
-	versionID = cliCtx.String("version-id")
-	recursive = cliCtx.Bool("recursive")
-	withVersions = cliCtx.Bool("versions")
-	rewind := cliCtx.String("rewind")
-
-	if cliCtx.IsSet("version-id") && versionID == "" {
-		fatalIf(errInvalidArgument(), "--version-id cannot be empty.")
-	}
-	if cliCtx.IsSet("rewind") && rewind == "" {
-		fatalIf(errInvalidArgument(), "--rewind cannot be empty.")
-	}
-	if versionID != "" && (recursive || withVersions || rewind != "") {
-		fatalIf(errInvalidArgument(), "You cannot pass --version-id with any of --versions, --recursive and --rewind flags.")
-	}
-
-	timeRef = parseRewindFlag(rewind)
+	versionID, timeRef, withVersions, recursive = parseVersionFlags(cliCtx)
 	return
 }
 

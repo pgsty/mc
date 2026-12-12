@@ -201,18 +201,11 @@ func writeHeadLines(w io.Writer, r io.Reader, nlines int64) error {
 func parseHeadSyntax(ctx *cli.Context) (args []string, versionID string, timeRef time.Time) {
 	args = ctx.Args()
 
-	versionID = ctx.String("version-id")
-	rewind := ctx.String("rewind")
-
-	if versionID != "" && rewind != "" {
-		fatalIf(errInvalidArgument().Trace(), "You cannot specify --version-id and --rewind at the same time")
-	}
-
+	versionID, timeRef, _, _ = parseVersionFlags(ctx)
 	if versionID != "" && len(args) != 1 {
-		fatalIf(errInvalidArgument().Trace(), "You need to pass at least one argument if --version-id is specified")
+		fatalIf(errInvalidArgument().Trace(), "--version-id requires exactly one argument.")
 	}
 
-	timeRef = parseRewindFlag(rewind)
 	return
 }
 

@@ -100,7 +100,7 @@ func parseClearRetentionArgs(cliCtx *cli.Context) (target, versionID string, tim
 		fatalIf(errInvalidArgument().Trace(), "invalid target url '%v'", target)
 	}
 
-	versionID, timeRef, withVersions, recursive = parseRetentionVersionFlags(cliCtx)
+	versionID, timeRef, withVersions, recursive = parseVersionFlags(cliCtx)
 	bucketMode = cliCtx.Bool("default")
 
 	if bucketMode && (versionID != "" || !timeRef.IsZero() || withVersions || recursive) {

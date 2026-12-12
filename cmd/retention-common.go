@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/minio/cli"
 	json "github.com/minio/colorjson"
 	"github.com/minio/mc/pkg/probe"
 	"github.com/minio/minio-go/v7"
@@ -170,24 +169,6 @@ func parseRetentionValidity(validityStr string) (uint64, minio.ValidityUnit, *pr
 	}
 
 	return validity, unit, nil
-}
-
-func parseRetentionVersionFlags(cliCtx *cli.Context) (versionID string, timeRef time.Time, withVersions, recursive bool) {
-	versionID = cliCtx.String("version-id")
-	withVersions = cliCtx.Bool("versions")
-	recursive = cliCtx.Bool("recursive")
-	rewind := cliCtx.String("rewind")
-	if cliCtx.IsSet("version-id") && versionID == "" {
-		fatalIf(errInvalidArgument(), "--version-id cannot be empty.")
-	}
-	if cliCtx.IsSet("rewind") && rewind == "" {
-		fatalIf(errInvalidArgument(), "--rewind cannot be empty.")
-	}
-	if versionID != "" && (recursive || withVersions || rewind != "") {
-		fatalIf(errInvalidArgument(), "You cannot specify --version-id with either --rewind, --versions or --recursive.")
-	}
-	timeRef = parseRewindFlag(rewind)
-	return
 }
 
 func retentionVersionID(ctx context.Context, clnt Client, versionID string, timeRef time.Time) (string, error) {

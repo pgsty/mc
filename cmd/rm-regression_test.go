@@ -948,3 +948,59 @@ func TestRmRewindUnsupported(t *testing.T) {
 		}
 	}
 }
+
+func TestRmRejectsLocalVersionSelectors(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		flags            []string
+		directory, stdin bool
+	}{
+		{"recursive rewind", []string{"-r", "--rewind=365d"}, true, false},
+		{"all versions", []string{"-r", "--versions"}, true, false},
+		{"single version", []string{"--vid=v1"}, false, false},
+		{"stdin", []string{"--version-id=null"}, false, true},
+		{"recursive stdin", []string{"-r", "--rewind=1d"}, true, true},
+		{"preview", []string{"--dry-run", "-r", "--rewind=1d"}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, "today")
+			if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			target := file
+			if tc.directory {
+				target = dir + string(os.PathSeparator)
+			}
+			args := append([]string{"--json", "rm", "--force"}, tc.flags...)
+			if tc.stdin {
+				args = append(args, "--stdin")
+			} else {
+				args = append(args, target)
+			}
+			c := cliCommand(t, "", nil, args...)
+			if tc.stdin {
+				c.Stdin = strings.NewReader(target + "\n")
+			}
+			var out bytes.Buffer
+			c.Stdout, c.Stderr = &out, &out
+			exit := cliExitCode(t, c)
+			if b, err := os.ReadFile(file); exit != 1 || err != nil || string(b) != "keep" || !strings.Contains(out.String(), "S3") {
+				t.Fatalf("exit=%d content=%q err=%v output=%s", exit, b, err, &out)
+			}
+		})
+	}
+}
+
+func TestRmChecksAllVersionTargetsBeforeRemoving(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "rm", "--rewind=1d", "b4/bucket/key", t.TempDir())
+	if r.exitCode != 1 || requests.Load() != 0 || !bytes.Contains(r.stdout, []byte("--rewind")) {
+		t.Fatalf("exit=%d requests=%d %s", r.exitCode, requests.Load(), r.stdout)
+	}
+}

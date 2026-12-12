@@ -83,7 +83,7 @@ func mainGet(cliCtx *cli.Context) error {
 		targetURL:               args[1],
 		encKeyDB:                encryptionKeys,
 		ignoreBucketExistsCheck: true,
-		versionID:               cliCtx.String("version-id"),
+		versionID:               versionIDFlag(cliCtx),
 	})
 	if urls.Error != nil {
 		printGetURLsError(&urls)

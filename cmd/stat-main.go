@@ -114,21 +114,14 @@ func parseAndCheckStatSyntax(ctx context.Context, cliCtx *cli.Context) ([]string
 		}
 	}
 
-	recursive := cliCtx.Bool("recursive")
-	versionID := cliCtx.String("version-id")
-	withVersions := cliCtx.Bool("versions")
+	versionID, rewind, withVersions, recursive := parseVersionFlags(cliCtx)
 	headOnly := cliCtx.Bool("no-list")
-	rewind := parseRewindFlag(cliCtx.String("rewind"))
 
 	// extract URLs.
 	URLs := cliCtx.Args()
 
 	if versionID != "" && len(args) > 1 {
 		fatalIf(errInvalidArgument().Trace(args...), "You cannot specify --version-id with multiple arguments.")
-	}
-
-	if versionID != "" && (recursive || withVersions || !rewind.IsZero()) {
-		fatalIf(errInvalidArgument().Trace(args...), "You cannot specify --version-id with either --rewind, --versions or --recursive.")
 	}
 
 	if (recursive || withVersions) && headOnly {

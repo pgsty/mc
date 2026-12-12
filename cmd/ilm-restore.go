@@ -99,10 +99,6 @@ func checkILMRestoreSyntax(ctx *cli.Context) {
 	if ctx.Int("days") <= 0 {
 		fatalIf(errDummy().Trace(), "--days should be equal or greater than 1")
 	}
-
-	if ctx.Bool("version-id") && (ctx.Bool("recursive") || ctx.Bool("versions")) {
-		fatalIf(errDummy().Trace(), "You cannot combine --version-id with --recursive or --versions flags.")
-	}
 }
 
 type restoreTarget struct {
@@ -311,7 +307,7 @@ func mainILMRestore(cliCtx *cli.Context) error {
 	args := cliCtx.Args()
 	aliasedURL := args.Get(0)
 
-	versionID := cliCtx.String("version-id")
+	versionID := versionIDFlag(cliCtx)
 	recursive := cliCtx.Bool("recursive")
 	includeVersions := cliCtx.Bool("versions")
 	days := cliCtx.Int("days")

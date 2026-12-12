@@ -220,26 +220,19 @@ func (r rmMessage) JSON() string {
 	return string(msgBytes)
 }
 
-// Validate command line arguments.
-func checkRmSyntax(_ context.Context, cliCtx *cli.Context) {
-	// Set command flags from context.
+// Parse once for both positional and streamed targets.
+func parseRmSyntax(cliCtx *cli.Context) removeOpts {
+	versionID, rewind, isVersions, isRecursive := parseVersionFlags(cliCtx)
 	isForce := cliCtx.Bool("force")
-	isRecursive := cliCtx.Bool("recursive")
 	isStdin := cliCtx.Bool("stdin")
-	isDangerous := cliCtx.Bool("dangerous")
-	isVersions := cliCtx.Bool("versions")
 	isNoncurrentVersion := cliCtx.Bool("non-current")
 	isForceDel := cliCtx.Bool("purge")
-	versionID := cliCtx.String("version-id")
-	rewind := cliCtx.String("rewind")
-
-	if versionID != "" && (isRecursive || isVersions || rewind != "") {
-		fatalIf(errDummy().Trace(),
-			"You cannot specify --version-id with any of --versions, --rewind and --recursive flags.")
+	isIncomplete := cliCtx.Bool("incomplete")
+	if !rewind.IsZero() && isForceDel {
+		fatalIf(errInvalidArgument(), "--rewind cannot be used with --purge.")
 	}
-
-	if cliCtx.IsSet("rewind") && (rewind == "" || isForceDel || cliCtx.Bool("incomplete")) {
-		fatalIf(errDummy().Trace(), "--rewind requires a time and cannot be used with --purge or --incomplete.")
+	if isIncomplete && (!rewind.IsZero() || isVersions || versionID != "") {
+		fatalIf(errInvalidArgument(), "--incomplete cannot be used with --rewind, --versions or --version-id.")
 	}
 
 	if isNoncurrentVersion && (!isVersions || !isRecursive) {
@@ -262,10 +255,6 @@ func checkRmSyntax(_ context.Context, cliCtx *cli.Context) {
 			"You cannot specify --purge flag with any flag(s) other than --force.")
 	}
 
-	for _, url := range cliCtx.Args() {
-		checkRmNamespace(url, isDangerous, isForce)
-	}
-
 	if !cliCtx.Args().Present() && !isStdin {
 		exitCode := 1
 		showCommandHelpAndExit(cliCtx, exitCode)
@@ -276,15 +265,36 @@ func checkRmSyntax(_ context.Context, cliCtx *cli.Context) {
 		fatalIf(errDummy().Trace(),
 			"Removal requires --force flag. This operation is *IRREVERSIBLE*. Please review carefully before performing this *DANGEROUS* operation.")
 	}
+	if isVersions && rewind.IsZero() {
+		rewind = time.Now().UTC()
+	}
+	return removeOpts{
+		versionID:         versionID,
+		timeRef:           rewind,
+		withVersions:      isVersions,
+		nonCurrentVersion: isNoncurrentVersion,
+		isForce:           isForce,
+		isRecursive:       isRecursive,
+		isIncomplete:      isIncomplete,
+		isFake:            cliCtx.Bool("dry-run") || cliCtx.Bool("fake"),
+		isBypass:          cliCtx.Bool("bypass"),
+		isForceDel:        isForceDel,
+		isDangerous:       cliCtx.Bool("dangerous"),
+		olderThan:         cliCtx.String("older-than"),
+		newerThan:         cliCtx.String("newer-than"),
+	}
 }
 
 // Check the resolved endpoint without a network lookup. A preceding bucket or
 // local directory must never hide a later site-wide target.
-func checkRmNamespace(url string, isDangerous, isForce bool) {
+func (opts removeOpts) checkNamespace(url string) {
 	_, expanded, aliasCfg, err := expandAlias(url)
 	fatalIf(err, "Invalid target `%s`.", url)
 	u := newClientURL(expanded)
 	if u.Type != objectStorage {
+		if opts.versionID != "" || opts.withVersions || !opts.timeRef.IsZero() {
+			fatalIf(errInvalidArgument().Trace(url), "--rewind, --versions and --version-id require an S3 target, got %s.", url)
+		}
 		return
 	}
 	var aliasURL string
@@ -295,14 +305,15 @@ func checkRmNamespace(url string, isDangerous, isForce bool) {
 	if invalid {
 		fatalIf(probe.NewError(BucketNameEmpty{}).Trace(url), "Invalid target `%s`.", url)
 	}
-	if siteRoot && (!isDangerous || !isForce) {
+	if siteRoot && (!opts.isDangerous || !opts.isForce) {
 		fatalIf(errDummy().Trace(),
 			"This operation results in site-wide removal of objects. If you are really sure, retry this command with ‘--dangerous’ and ‘--force’ flags.")
 	}
 }
 
 // Remove a single object or a single version in a versioned bucket
-func removeSingle(url, versionID string, opts removeOpts) error {
+func removeSingle(url string, opts removeOpts) error {
+	versionID := opts.versionID
 	ctx, cancel := context.WithCancel(globalContext)
 	defer cancel()
 
@@ -419,6 +430,8 @@ func reportRmError(err *probe.Error, target, version string) {
 }
 
 type removeOpts struct {
+	versionID         string
+	isDangerous       bool
 	timeRef           time.Time
 	withVersions      bool
 	nonCurrentVersion bool
@@ -708,108 +721,38 @@ listing:
 
 // main for rm command.
 func mainRm(cliCtx *cli.Context) error {
-	ctx, cancelRm := context.WithCancel(globalContext)
-	defer cancelRm()
-
-	checkRmSyntax(ctx, cliCtx)
-
-	isIncomplete := cliCtx.Bool("incomplete")
-	isRecursive := cliCtx.Bool("recursive")
-	isFake := cliCtx.Bool("dry-run") || cliCtx.Bool("fake")
-	isStdin := cliCtx.Bool("stdin")
-	isBypass := cliCtx.Bool("bypass")
-	olderThan := cliCtx.String("older-than")
-	newerThan := cliCtx.String("newer-than")
-	isForce := cliCtx.Bool("force")
-	isForceDel := cliCtx.Bool("purge")
-	withNoncurrentVersion := cliCtx.Bool("non-current")
-	withVersions := cliCtx.Bool("versions")
-	versionID := cliCtx.String("version-id")
-	rewind := parseRewindFlag(cliCtx.String("rewind"))
-
-	if withVersions && rewind.IsZero() {
-		rewind = time.Now().UTC()
-	}
-
-	// Set color.
-	console.SetColor("Removed", color.New(color.FgGreen, color.Bold))
-
-	var rerr error
-	var e error
-	// Support multiple targets.
+	opts := parseRmSyntax(cliCtx)
+	// Check every argument before removing the first object.
 	for _, url := range cliCtx.Args() {
-		if isRecursive || withVersions {
-			e = listAndRemove(url, removeOpts{
-				timeRef:           rewind,
-				withVersions:      withVersions,
-				nonCurrentVersion: withNoncurrentVersion,
-				isForce:           isForce,
-				isRecursive:       isRecursive,
-				isIncomplete:      isIncomplete,
-				isFake:            isFake,
-				isBypass:          isBypass,
-				olderThan:         olderThan,
-				newerThan:         newerThan,
-			})
+		opts.checkNamespace(url)
+	}
+	console.SetColor("Removed", color.New(color.FgGreen, color.Bold))
+	var firstErr error
+	remove := func(url string) {
+		var err error
+		if opts.isRecursive || opts.withVersions {
+			err = listAndRemove(url, opts)
 		} else {
-			e = removeSingle(url, versionID, removeOpts{
-				timeRef:      rewind,
-				isIncomplete: isIncomplete,
-				isFake:       isFake,
-				isForce:      isForce,
-				isForceDel:   isForceDel,
-				isBypass:     isBypass,
-				olderThan:    olderThan,
-				newerThan:    newerThan,
-			})
+			err = removeSingle(url, opts)
 		}
-		if rerr == nil {
-			rerr = e
+		if firstErr == nil {
+			firstErr = err
 		}
 	}
-
-	if !isStdin {
-		return rerr
+	for _, url := range cliCtx.Args() {
+		remove(url)
 	}
-
-	scanner := bufio.NewScanner(os.Stdin)
-	for scanner.Scan() {
-		url := scanner.Text()
-		checkRmNamespace(url, cliCtx.Bool("dangerous"), isForce)
-		if isRecursive || withVersions {
-			e = listAndRemove(url, removeOpts{
-				timeRef:           rewind,
-				withVersions:      withVersions,
-				nonCurrentVersion: withNoncurrentVersion,
-				isForce:           isForce,
-				isRecursive:       isRecursive,
-				isIncomplete:      isIncomplete,
-				isFake:            isFake,
-				isBypass:          isBypass,
-				olderThan:         olderThan,
-				newerThan:         newerThan,
-			})
-		} else {
-			e = removeSingle(url, versionID, removeOpts{
-				timeRef:      rewind,
-				isIncomplete: isIncomplete,
-				isFake:       isFake,
-				isForce:      isForce,
-				isForceDel:   isForceDel,
-				isBypass:     isBypass,
-				olderThan:    olderThan,
-				newerThan:    newerThan,
-			})
+	if cliCtx.Bool("stdin") {
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			url := scanner.Text()
+			opts.checkNamespace(url)
+			remove(url)
 		}
-		if rerr == nil {
-			rerr = e
+		if err := scanner.Err(); err != nil {
+			errorIf(probe.NewError(err), "Unable to read removal targets.")
+			return exitStatus(globalErrorExitStatus)
 		}
 	}
-
-	if err := scanner.Err(); err != nil {
-		errorIf(probe.NewError(err), "Unable to read removal targets.")
-		return exitStatus(globalErrorExitStatus)
-	}
-
-	return rerr
+	return firstErr
 }

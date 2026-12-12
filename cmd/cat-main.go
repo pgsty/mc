@@ -179,15 +179,9 @@ func parseCatSyntax(ctx *cli.Context) catOpts {
 	var o catOpts
 	o.args = ctx.Args()
 
-	o.versionID = ctx.String("version-id")
-	rewind := ctx.String("rewind")
-
-	if o.versionID != "" && rewind != "" {
-		fatalIf(errInvalidArgument().Trace(), "You cannot specify --version-id and --rewind at the same time")
-	}
-
+	o.versionID, o.timeRef, _, _ = parseVersionFlags(ctx)
 	if o.versionID != "" && len(o.args) != 1 {
-		fatalIf(errInvalidArgument().Trace(), "You need to pass at least one argument if --version-id is specified")
+		fatalIf(errInvalidArgument().Trace(), "--version-id requires exactly one argument.")
 	}
 
 	for _, arg := range o.args {
@@ -198,7 +192,6 @@ func parseCatSyntax(ctx *cli.Context) catOpts {
 
 	o.stdinMode = len(o.args) == 0
 
-	o.timeRef = parseRewindFlag(rewind)
 	o.isZip = ctx.Bool("zip")
 	o.startO = ctx.Int64("offset")
 	o.tailO = ctx.Int64("tail")
