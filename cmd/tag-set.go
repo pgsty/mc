@@ -19,7 +19,6 @@ package cmd
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/fatih/color"
@@ -192,9 +191,7 @@ func mainSetTag(cliCtx *cli.Context) error {
 			continue
 		}
 
-		// if excludeFolders dont set tags for subdirs
-		_, objName := url2BucketAndObject(&content.URL)
-		if strings.Index(objName, string(content.URL.Separator)) > 0 && excludeFolders {
+		if excludeFolders && content.Type.IsDir() {
 			continue
 		}
 
