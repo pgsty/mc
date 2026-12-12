@@ -143,7 +143,9 @@ func TestLegalHoldInvalidVersionFlags(t *testing.T) {
 	}))
 	defer server.Close()
 	for _, flags := range [][]string{
-		{"--rewind="}, {"--version-id="}, {"--vid="},
+		{"--rewind="},
+		{"--version-id="},
+		{"--vid="},
 		{"--rewind=", "--version-id=v1"},
 		{"--vid=", "--rewind=1d"},
 		{"--version-id=v1", "--rewind=1d"},
