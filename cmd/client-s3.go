@@ -1693,9 +1693,9 @@ func (c *S3Client) Stat(ctx context.Context, opts StatOptions) (*ClientContent, 
 	//     - /path/to/directory_marker
 	//     - /path/to/directory_marker/
 
-	// Start with a HEAD request first to return object metadata information.
-	// If the object is not found, continue to look for a directory marker or a prefix
-	if !strings.HasSuffix(path, string(c.targetURL.Separator)) && opts.timeRef.IsZero() {
+	// A version ID names an exact object even when the key ends in a slash.
+	// Without an ID, a trailing slash still requests a prefix lookup.
+	if opts.timeRef.IsZero() && (opts.versionID != "" || !strings.HasSuffix(path, string(c.targetURL.Separator))) {
 		o := minio.StatObjectOptions{ServerSideEncryption: opts.sse, VersionID: opts.versionID}
 		if opts.isZip {
 			o.Set("x-minio-extract", "true")

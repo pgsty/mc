@@ -289,11 +289,7 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 	}
 
 	lstOptions := ListOptions{Recursive: isRecursive, Incomplete: isIncomplete, ShowDir: DirNone}
-	switch {
-	case versionID != "":
-		lstOptions.WithOlderVersions = true
-		lstOptions.WithDeleteMarkers = true
-	case !timeRef.IsZero(), includeOlderVersions:
+	if !timeRef.IsZero() || includeOlderVersions {
 		lstOptions.WithOlderVersions = includeOlderVersions
 		lstOptions.WithDeleteMarkers = true
 		lstOptions.TimeRef = timeRef
@@ -335,17 +331,20 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 			return errTargetNotFound(targetURL).Trace(url, standardizedURL)
 		}
 
-		if versionID != "" {
-			if versionID != content.VersionID {
-				continue
-			}
-		}
-		_, stat, err := url2Stat(ctx, url2StatOptions{
+		statOpts := url2StatOptions{
 			urlStr: url, versionID: content.VersionID,
 			fileAttr: true, encKeyDB: encKeyDB,
-			timeRef: timeRef, isZip: false,
-			ignoreBucketExistsCheck: false,
-		})
+		}
+		// The listing already applied the cutoff. Rewinding again would
+		// select the newest matching version for every row of this key.
+		if content.VersionID == "" || content.IsDeleteMarker {
+			statOpts.timeRef = timeRef
+		}
+		if content.IsDeleteMarker && content.Type.IsDir() {
+			// Preserve the prefix lookup for delete markers on slash keys.
+			statOpts.versionID = ""
+		}
+		_, stat, err := url2Stat(ctx, statOpts)
 		if err != nil {
 			return err.Trace(url)
 		}
