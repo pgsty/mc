@@ -500,7 +500,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		}
 		defer reader.Close()
 
-		if uploadOpts.updateProgressTotal {
+		if uploadOpts.updateProgressTotal && content.Size >= 0 {
 			pg, ok := uploadOpts.progress.(*progressBar)
 			if ok {
 				pg.SetTotal(content.Size)

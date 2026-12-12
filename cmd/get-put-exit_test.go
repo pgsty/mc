@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -98,8 +99,9 @@ func TestGetPutFailureExitStatus(t *testing.T) {
 							errors++
 						}
 					}
-					// The existing transfer-start record may precede the final error.
-					if errors != 1 || record.Status != "error" || record.Error.Type != tc.errorType || (tc.errorType == "error" && records != 1) {
+					// Only put may emit a transfer-start record before the error.
+					singleError := tc.args[0] == "get" || tc.errorType == "error"
+					if errors != 1 || record.Status != "error" || record.Error.Type != tc.errorType || (singleError && records != 1) {
 						t.Errorf("wrong error contract: %s", result.stdout)
 					}
 					if len(result.stderr) != 0 {
@@ -177,5 +179,90 @@ func TestGetPutSuccessfulTransfers(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestGetJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, version                      string
+		directory, chunked, failWrite, truncated bool
+	}{
+		{name: "file", data: "hello"},
+		{name: "empty"},
+		{name: "saved version into directory", data: "older contents", version: "old", directory: true},
+		{name: "unknown length", data: strings.Repeat("chunk", 16384), chunked: true},
+		{name: "short response", data: "part", truncated: true},
+		{name: "local rename failure", data: "hello", directory: true, failWrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method != http.MethodGet || r.URL.Path != "/bucket/blob" || r.URL.Query().Get("versionId") != tc.version {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Last-Modified", time.Unix(100, 0).UTC().Format(http.TimeFormat))
+				w.Header().Set("ETag", `"test-etag"`)
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				} else if tc.truncated {
+					w.Header().Set("Content-Length", fmt.Sprint(len(tc.data)+1))
+				} else {
+					w.Header().Set("Content-Length", fmt.Sprint(len(tc.data)))
+				}
+				_, _ = io.WriteString(w, tc.data)
+			}))
+			defer server.Close()
+
+			dir := t.TempDir()
+			target := filepath.Join(dir, "download")
+			output := target
+			if tc.directory {
+				target, output = dir, filepath.Join(dir, "blob")
+			}
+			if tc.failWrite {
+				// The temporary file is fully written before rename fails.
+				if err := os.Mkdir(output, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := []string{"--json", "get"}
+			if tc.version != "" {
+				args = append(args, "--version-id", tc.version)
+			}
+			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/blob", target)...)
+			if requests.Load() != 1 || len(result.stderr) != 0 {
+				t.Fatalf("requests=%d stdout=%s stderr=%s", requests.Load(), result.stdout, result.stderr)
+			}
+			if tc.failWrite || tc.truncated {
+				var record struct{ Status string }
+				if result.exitCode != 1 || json.Unmarshal(result.stdout, &record) != nil || record.Status != "error" {
+					t.Fatalf("want only a transfer error, exit=%d stdout=%s", result.exitCode, result.stdout)
+				}
+				if _, err := os.Stat(output); tc.truncated && !os.IsNotExist(err) {
+					t.Errorf("short response published a file, stat error: %v", err)
+				}
+				return
+			}
+			got, err := os.ReadFile(output)
+			if result.exitCode != 0 || err != nil || string(got) != tc.data {
+				t.Fatalf("exit=%d download=%d bytes err=%v stdout=%s", result.exitCode, len(got), err, result.stdout)
+			}
+
+			decoder := json.NewDecoder(bytes.NewReader(result.stdout))
+			object := copyMessage{Size: -1, TotalSize: -1}
+			summary := accountStat{Total: -1, Transferred: -1}
+			if decoder.Decode(&object) != nil || decoder.Decode(&summary) != nil || decoder.Decode(new(any)) != io.EOF {
+				t.Fatalf("want object and summary, got %s", result.stdout)
+			}
+			size := int64(len(tc.data))
+			if object.Status != "success" || object.Source != "b4/bucket/blob" || object.Target != filepath.ToSlash(output) ||
+				object.TotalCount != 1 || object.Size != size || object.TotalSize != size ||
+				summary.Status != "success" || summary.Total != size || summary.Transferred != size {
+				t.Errorf("want one object and %d bytes, got %s", size, result.stdout)
+			}
+		})
 	}
 }

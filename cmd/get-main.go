@@ -63,7 +63,7 @@ EXAMPLES:
 }
 
 // mainGet is the entry point for get command.
-func mainGet(cliCtx *cli.Context) (e error) {
+func mainGet(cliCtx *cli.Context) error {
 	args := cliCtx.Args()
 	if len(args) != 2 {
 		showCommandHelpAndExit(cliCtx, 1) // last argument is exit code.
@@ -78,68 +78,48 @@ func mainGet(cliCtx *cli.Context) (e error) {
 	}
 	fatalIf(err, "unable to parse encryption keys")
 
-	// get source and target
-	sourceURLs := args[:len(args)-1]
-	targetURL := args[len(args)-1]
+	urls := prepareGetURLs(ctx, prepareCopyURLsOpts{
+		sourceURLs:              args[:1],
+		targetURL:               args[1],
+		encKeyDB:                encryptionKeys,
+		ignoreBucketExistsCheck: true,
+		versionID:               cliCtx.String("version-id"),
+	})
+	if urls.Error != nil {
+		printGetURLsError(&urls)
+		return exitStatus(globalErrorExitStatus)
+	}
 
-	getURLsCh := make(chan URLs, 10000)
-	var totalObjects, totalBytes int64
-
-	// Store a progress bar or an accounter
 	var pg ProgressReader
-	// Enable progress bar reader only during default mode.
-	if !globalQuiet && !globalJSON { // set up progress bar
-		pg = newProgressBar(totalBytes)
+	if globalQuiet || globalJSON {
+		pg = newAccounter(0)
 	} else {
-		pg = newAccounter(totalBytes)
+		pg = newProgressBar(0)
 	}
-	go func() {
-		opts := prepareCopyURLsOpts{
-			sourceURLs:              sourceURLs,
-			targetURL:               targetURL,
-			encKeyDB:                encryptionKeys,
-			ignoreBucketExistsCheck: true,
-			versionID:               cliCtx.String("version-id"),
-		}
+	urls = doCopy(ctx, doCopyOpts{
+		cpURLs:              urls,
+		pg:                  pg,
+		encryptionKeys:      encryptionKeys,
+		skipMessage:         true,
+		updateProgressTotal: true,
+	})
+	if urls.Error != nil {
+		showLastProgressBar(pg, urls.Error.ToGoError())
+		fatalIf(urls.Error.Trace(), "Unable to download.")
+		return exitStatus(globalErrorExitStatus)
+	}
 
-		for getURLs := range prepareGetURLs(ctx, opts) {
-			if getURLs.Error != nil {
-				getURLsCh <- getURLs
-				break
-			}
-			totalObjects++
-			getURLsCh <- getURLs
-		}
-		close(getURLsCh)
-	}()
-	for {
-		select {
-		case <-ctx.Done():
-			showLastProgressBar(pg, nil)
-			return
-		case getURLs, ok := <-getURLsCh:
-			if !ok {
-				showLastProgressBar(pg, nil)
-				return
-			}
-			if getURLs.Error != nil {
-				printGetURLsError(&getURLs)
-				showLastProgressBar(pg, getURLs.Error.ToGoError())
-				return exitStatus(globalErrorExitStatus)
-			}
-			urls := doCopy(ctx, doCopyOpts{
-				cpURLs:              getURLs,
-				pg:                  pg,
-				encryptionKeys:      encryptionKeys,
-				updateProgressTotal: true,
-			})
-			if urls.Error != nil {
-				showLastProgressBar(pg, urls.Error.ToGoError())
-				fatalIf(urls.Error.Trace(), "Unable to download.")
-				return
-			}
-		}
+	// The completed GET gives the exact size even without Content-Length.
+	size := pg.Get()
+	pg.SetTotal(size)
+	if globalQuiet || globalJSON {
+		urls.SourceContent.Size = size
+		urls.TotalCount = 1
+		urls.TotalSize = size
+		printCopyMessage(urls)
 	}
+	showLastProgressBar(pg, nil)
+	return nil
 }
 
 func printGetURLsError(cpURLs *URLs) {

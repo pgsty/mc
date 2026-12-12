@@ -25,40 +25,20 @@ import (
 	"github.com/minio/minio-go/v7"
 )
 
-// prepareGetURLs - prepares target and source clientURLs for copying.
-func prepareGetURLs(ctx context.Context, o prepareCopyURLsOpts) chan URLs {
-	copyURLsCh := make(chan URLs)
-	go func(o prepareCopyURLsOpts) {
-		defer close(copyURLsCh)
-		copyURLsContent, err := guessGetURLType(ctx, o)
-		if err != nil {
-			copyURLsCh <- URLs{Error: err}
-			return
-		}
-
-		switch copyURLsContent.copyType {
-		case copyURLsTypeA:
-			copyURLsCh <- prepareCopyURLsTypeA(ctx, *copyURLsContent, o)
-		case copyURLsTypeB:
-			copyURLsCh <- prepareCopyURLsTypeB(ctx, *copyURLsContent, o)
-		default:
-			copyURLsCh <- URLs{Error: errInvalidArgument().Trace(o.sourceURLs...)}
-		}
-	}(o)
-
-	finalCopyURLsCh := make(chan URLs)
-	go func() {
-		defer close(finalCopyURLsCh)
-		for cpURLs := range copyURLsCh {
-			if cpURLs.Error != nil {
-				finalCopyURLsCh <- cpURLs
-				continue
-			}
-			finalCopyURLsCh <- cpURLs
-		}
-	}()
-
-	return finalCopyURLsCh
+// prepareGetURLs resolves the single source and local target accepted by get.
+func prepareGetURLs(ctx context.Context, o prepareCopyURLsOpts) URLs {
+	cc, err := guessGetURLType(ctx, o)
+	if err != nil {
+		return URLs{Error: err}
+	}
+	switch cc.copyType {
+	case copyURLsTypeA:
+		return prepareCopyURLsTypeA(ctx, *cc, o)
+	case copyURLsTypeB:
+		return prepareCopyURLsTypeB(ctx, *cc, o)
+	default:
+		return URLs{Error: errInvalidArgument().Trace(o.sourceURLs...)}
+	}
 }
 
 // guessGetURLType guesses the type of clientURL. This approach all allows prepareURL
