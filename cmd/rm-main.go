@@ -477,6 +477,8 @@ func listAndRemove(url string, opts removeOpts) error {
 		remove(context.Context, s3RemoveOptions, <-chan *ClientContent) <-chan RemoveResult
 	}); ok {
 		resultCh = s3.remove(ctx, s3RemoveOptions{incomplete: opts.isIncomplete, bypass: opts.isBypass, stopOnRequestError: true}, contentCh)
+	} else if fs, ok := clnt.(*fsClient); ok {
+		resultCh = fs.remove(opts.isIncomplete, opts.isRecursive, contentCh)
 	} else {
 		resultCh = clnt.Remove(ctx, opts.isIncomplete, isRemoveBucket, opts.isBypass, false, contentCh)
 	}

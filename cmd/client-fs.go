@@ -866,42 +866,42 @@ func isSysErrNotEmpty(err error) bool {
 	return false
 }
 
-// deleteFile deletes a file path if its empty. If it's successfully deleted,
-// it will recursively delete empty parent directories
-// until it finds one with files in it. Returns nil for a non-empty directory.
+// deleteFile removes the requested path, then prunes empty parents within basePath.
 func deleteFile(basePath, deletePath string) error {
-	// Attempt to remove path.
-	if e := os.Remove(deletePath); e != nil {
-		if isSysErrNotEmpty(e) {
+	if err := os.Remove(deletePath); err != nil {
+		if os.IsNotExist(err) {
 			return nil
 		}
-		if os.IsNotExist(e) {
-			return nil
-		}
-		return e
+		return err
 	}
 
-	// Trailing slash is removed when found to ensure
-	// slashpath.Dir() to work as intended.
-	parentPath := strings.TrimSuffix(deletePath, slashSeperator)
-	parentPath = path.Dir(parentPath)
-
-	if !strings.HasPrefix(parentPath, basePath) {
-		// If parentPath jumps out of the original basePath,
-		// make sure to cancel such calls, we don't want
-		// to be deleting more than we should.
+	parent := path.Dir(strings.TrimSuffix(deletePath, slashSeperator))
+	if parent == "." || parent == "/" {
 		return nil
 	}
-
-	if parentPath != "." {
-		return deleteFile(basePath, parentPath)
+	// Preserve a trailing slash on the base as a boundary and never prune
+	// a sibling that merely shares its name prefix.
+	if parent != basePath {
+		rest, ok := strings.CutPrefix(parent, strings.TrimSuffix(basePath, slashSeperator))
+		if !ok || !strings.HasPrefix(rest, slashSeperator) {
+			return nil
+		}
 	}
 
-	return nil
+	// A non-empty parent ends cleanup without invalidating the removal.
+	err := deleteFile(basePath, parent)
+	if isSysErrNotEmpty(err) {
+		return nil
+	}
+	return err
 }
 
 // Remove - remove entry read from clientContent channel.
 func (f *fsClient) Remove(_ context.Context, isIncomplete, _, _, _ bool, contentCh <-chan *ClientContent) <-chan RemoveResult {
+	return f.remove(isIncomplete, false, contentCh)
+}
+
+func (f *fsClient) remove(isIncomplete, recursive bool, contentCh <-chan *ClientContent) <-chan RemoveResult {
 	resultCh := make(chan RemoveResult)
 
 	// Goroutine reads from contentCh and removes the entry in content.
@@ -927,8 +927,12 @@ func (f *fsClient) Remove(_ context.Context, isIncomplete, _, _, _ bool, content
 				resultCh <- res
 				continue
 			}
-			if os.IsNotExist(e) {
-				// ignore if path already removed.
+			if isSysErrNotEmpty(e) {
+				// Recursive listings include directories after their children.
+				// Filters can leave children behind, so skip the cleanup receipt.
+				if !recursive || !content.Type.IsDir() {
+					resultCh <- RemoveResult{Err: probe.NewError(e)}
+				}
 				continue
 			}
 			if os.IsPermission(e) {

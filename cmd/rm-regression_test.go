@@ -120,6 +120,88 @@ func TestRmDirectoryReceiptCLI(t *testing.T) {
 	}
 }
 
+func TestRmNonEmptyLocalDirectoryCLI(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "nonempty")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(dir, "item")
+	if err := os.WriteFile(child, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{dir, dir + string(filepath.Separator)} {
+		result := runCLI(t, "", nil, "--json", "rm", target)
+		var msg errorMessageWrapper
+		if err := json.Unmarshal(result.stdout, &msg); err != nil || result.exitCode != 1 ||
+			msg.Status != "error" || !strings.Contains(msg.Error.Message, target) || msg.Error.Cause.Message == "" {
+			t.Errorf("target=%q exit=%d stdout=%s stderr=%s", target, result.exitCode, result.stdout, result.stderr)
+		}
+		if data, err := os.ReadFile(child); err != nil || string(data) != "keep" {
+			t.Fatalf("target=%q child=%q error=%v", target, data, err)
+		}
+	}
+}
+
+func TestRmLocalDirectoryCleanupCLI(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "nested")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old, fresh := filepath.Join(dir, "old"), filepath.Join(dir, "fresh")
+	for _, file := range []string{old, fresh} {
+		if err := os.WriteFile(file, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both the file and the directory match, but the fresh sibling must stay.
+	past := time.Now().Add(-48 * time.Hour)
+	for _, name := range []string{old, dir} {
+		if err := os.Chtimes(name, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRemoval := func(target string, result cliResult) {
+		t.Helper()
+		var msg rmMessage
+		if err := json.Unmarshal(result.stdout, &msg); err != nil || result.exitCode != 0 ||
+			msg.Status != "success" || filepath.Clean(msg.Key) != target {
+			t.Fatalf("expected only %q to be removed: exit=%d stdout=%s stderr=%s", target, result.exitCode, result.stdout, result.stderr)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("target %q still present: %v", target, err)
+		}
+	}
+	checkRemoval(old, runCLI(t, "", nil, "--json", "rm", "--recursive", "--force", "--older-than=1d", root+string(filepath.Separator)))
+	if data, err := os.ReadFile(fresh); err != nil || string(data) != "data" {
+		t.Fatalf("fresh file=%q error=%v", data, err)
+	}
+	checkRemoval(fresh, runCLI(t, "", nil, "--json", "rm", fresh))
+	checkRemoval(dir, runCLI(t, "", nil, "--json", "rm", dir))
+	if _, err := os.Stat(root); err != nil {
+		t.Fatalf("removed parent outside the target: %v", err)
+	}
+}
+
+func TestRmLocalParentBoundary(t *testing.T) {
+	// A shared filesystem client can receive paths outside its initial base.
+	base := filepath.Join(t.TempDir(), "base")
+	sibling := base + "-other"
+	if err := os.Mkdir(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sibling, "item")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := deleteFile(base, file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sibling); err != nil {
+		t.Fatalf("pruned sibling sharing the base prefix: %v", err)
+	}
+}
+
 func TestRmPurgeDryRunDoesNotDeleteLocalFile(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "object")
 	if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
