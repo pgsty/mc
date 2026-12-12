@@ -1999,3 +1999,96 @@ func TestMirrorWatchBucketRemoval(t *testing.T) {
 		})
 	}
 }
+
+func TestMirrorRemoveProtectsLocalPartialFiles(t *testing.T) {
+	src := t.TempDir()
+	if err := os.Mkdir(filepath.Join(src, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"dir/nested.part.minio", "work.part.minio"} {
+		if err := os.WriteFile(filepath.Join(src, key), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var deletes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/bucket/":
+		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+			_, _ = io.WriteString(w, "<ListBucketResult>")
+			for _, key := range []string{"dir/", "dir/nested.part.minio", "dir/stale", "work.part.minio"} {
+				fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>0</Size></Contents>", key)
+			}
+			_, _ = io.WriteString(w, "</ListBucketResult>")
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			var req struct {
+				Keys []string `xml:"Object>Key"`
+			}
+			if err := xml.NewDecoder(r.Body).Decode(&req); err != nil || !slices.Equal(req.Keys, []string{"dir/stale"}) {
+				t.Errorf("unexpected removal %q, err=%v", req.Keys, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			deletes.Add(1)
+			_, _ = io.WriteString(w, "<DeleteResult><Deleted><Key>dir/stale</Key></Deleted></DeleteResult>")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", src, "b4/bucket/")
+	if r.exitCode != 0 || deletes.Load() != 1 {
+		t.Fatalf("exit=%d deletes=%d %s %s", r.exitCode, deletes.Load(), r.stdout, r.stderr)
+	}
+}
+
+func TestMirrorWatchIgnoresLocalPartialFiles(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	const key = "work.part.minio"
+	backup := filepath.Join(dst, key)
+	if err := os.WriteFile(backup, []byte("backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	job, done := startMirrorWatchTestJob(t, "http://localhost", src, dst, mirrorOptions{isRemove: true, isOverwrite: true})
+	select {
+	case <-job.watchReady:
+	case <-done:
+		t.Fatal("watch failed")
+	case <-time.After(10 * time.Second):
+		t.Fatal("waiting for baseline")
+	}
+	job.watchMirrorEvents(t.Context(), []EventInfo{{Type: notification.ObjectRemovedDelete, Path: filepath.Join(src, key)}})
+	job.parallel.barrierSync.Lock()
+	defer job.parallel.barrierSync.Unlock()
+	if data, err := os.ReadFile(backup); err != nil || string(data) != "backup" {
+		t.Fatalf("backup %q, %v", data, err)
+	}
+}
+
+func TestMirrorRemotePartialNameUpdatesLocalTarget(t *testing.T) {
+	const key = "work.part.minio"
+	server := mirrorObjectServer(t, []string{key})
+	for _, remove := range []bool{false, true} {
+		dst := t.TempDir()
+		target := filepath.Join(dst, key)
+		if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--json", "mirror", "--overwrite"}
+		if remove {
+			args = append(args, "--remove")
+		}
+		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/", dst)...)
+		data, err := os.ReadFile(target)
+		// With --remove the local inventory cannot confirm the identity
+		// of a filtered destination. An explicit conflict is safe, a
+		// successful no-op leaving stale bytes is not.
+		if remove && r.exitCode == 1 && err == nil && string(data) == "old" && bytes.Contains(r.stdout, []byte("Failed to copy")) {
+			continue
+		}
+		if r.exitCode != 0 || err != nil || string(data) != "remote-"+key {
+			t.Fatalf("remove=%v exit=%d data=%q err=%v stdout=%s stderr=%s", remove, r.exitCode, data, err, r.stdout, r.stderr)
+		}
+	}
+}

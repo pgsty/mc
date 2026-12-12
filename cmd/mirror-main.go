@@ -945,6 +945,10 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		if !ok || objectKey == "" {
 			continue
 		}
+		// Match the local scan even for removal events after the file is gone.
+		if sourceAlias == "" && strings.HasSuffix(objectKey, partSuffix) {
+			continue
+		}
 		bucketEvent := event.Type == notification.BucketCreatedAll || event.Type == notification.BucketRemovedAll
 		if mj.opts.excludesBucket(objectKey) {
 			continue

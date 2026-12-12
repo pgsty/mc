@@ -1468,6 +1468,12 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 			continue
 		}
 		empty = false
+		// List filters partial transfers after traversal. Protect a matching
+		// backup on --remove, but allow S3 keys with this suffix to download.
+		if !opts.mirrorTarget && !opts.Incomplete && strings.HasSuffix(entry.Name(), partSuffix) {
+			opts.mirrorScan.record(name, entry)
+			continue
+		}
 		if entry.Mode()&os.ModeSymlink != 0 {
 			if opts.listMirrorParents {
 				// A target symlink can point outside the mirror. Keep that entry
