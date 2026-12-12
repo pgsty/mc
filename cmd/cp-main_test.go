@@ -314,6 +314,16 @@ func TestCopyMoveValidAttributes(t *testing.T) {
 	}
 }
 
+func TestCopyIntoLiteralObjectPrefix(t *testing.T) {
+	cc := copyURLsContent{
+		sourceContent: &ClientContent{URL: *newClientURL("https://example.org/source/dir/item")},
+		targetURL:     "https://example.org/target/sub//",
+	}
+	if got := makeCopyContentTypeB(cc).TargetContent.URL.Path; got != "/target/sub//item" {
+		t.Fatalf("changed literal destination prefix: %q", got)
+	}
+}
+
 // This fixture keeps different source bytes at identical keys on two endpoints.
 // Checking copied bytes and surviving sources detects both wrong reads and
 // wrong delete routing, even when every HTTP request succeeds.
@@ -322,8 +332,11 @@ func TestCopyMoveMultipleAliases(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			var mu sync.Mutex
 			objects := []map[string]string{
-				{"/source/first": "A-first", "/source/second": "A-decoy"},
-				{"/source/second": "B-correct"},
+				{
+					"/source/first": "A-first", "/source/second": "A-decoy",
+					"/source/first.old": "A-sibling", "/target/first.old": "backup",
+				},
+				{"/source/second": "B-correct", "/source/second.old": "B-sibling"},
 			}
 			newServer := func(index int) *httptest.Server {
 				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -408,6 +421,13 @@ func TestCopyMoveMultipleAliases(t *testing.T) {
 			defer mu.Unlock()
 			if objects[0]["/target/first"] != "A-first" || objects[0]["/target/second"] != "B-correct" {
 				t.Fatalf("wrong copied content: %+v; stdout=%s stderr=%s", objects, result.stdout, result.stderr)
+			}
+			if objects[0]["/source/first.old"] != "A-sibling" || objects[0]["/target/first.old"] != "backup" ||
+				objects[1]["/source/second.old"] != "B-sibling" {
+				t.Fatalf("unrequested prefix match changed: %+v", objects)
+			}
+			if _, copied := objects[0]["/target/second.old"]; copied {
+				t.Fatal("copied an unrequested prefix match")
 			}
 			_, firstExists := objects[0]["/source/first"]
 			_, secondExists := objects[1]["/source/second"]

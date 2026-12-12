@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"context"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -145,7 +146,7 @@ func makeCopyContentTypeA(cc copyURLsContent) URLs {
 func prepareCopyURLsTypeB(ctx context.Context, cc copyURLsContent, o prepareCopyURLsOpts) URLs {
 	var err *probe.Error
 	if cc.sourceContent == nil {
-		_, cc.sourceContent, err = url2Stat(ctx, url2StatOptions{urlStr: cc.sourceURL, versionID: cc.sourceVersionID, fileAttr: false, encKeyDB: o.encKeyDB, timeRef: time.Time{}, isZip: o.isZip, ignoreBucketExistsCheck: o.ignoreBucketExistsCheck})
+		_, cc.sourceContent, err = url2Stat(ctx, url2StatOptions{urlStr: cc.sourceURL, versionID: cc.sourceVersionID, fileAttr: false, encKeyDB: o.encKeyDB, timeRef: o.timeRef, isZip: o.isZip, ignoreBucketExistsCheck: o.ignoreBucketExistsCheck})
 		if err != nil {
 			// Source does not exist or insufficient privileges.
 			return URLs{Error: err.Trace(cc.sourceURL)}
@@ -176,8 +177,15 @@ func prepareCopyURLsTypeB(ctx context.Context, cc copyURLsContent, o prepareCopy
 func makeCopyContentTypeB(cc copyURLsContent) URLs {
 	// All OK.. We can proceed. Type B: source is a file, target is a folder and exists.
 	targetURLParse := newClientURL(cc.targetURL)
-	targetURLParse.Path = filepath.ToSlash(filepath.Join(targetURLParse.Path, filepath.Base(cc.sourceContent.URL.Path)))
-	cc.targetURL = targetURLParse.String()
+	if targetURLParse.Type == objectStorage {
+		// S3 prefixes are literal. Joining a filesystem path can collapse
+		// repeated separators and send a move to a different key.
+		src := cc.sourceContent.URL
+		cc.targetURL = appendURLKey(cc.targetURL, path.Base(mirrorKey(src, src.Path)))
+	} else {
+		targetURLParse.Path = filepath.ToSlash(filepath.Join(targetURLParse.Path, filepath.Base(cc.sourceContent.URL.Path)))
+		cc.targetURL = targetURLParse.String()
+	}
 	return makeCopyContentTypeA(cc)
 }
 
@@ -284,6 +292,11 @@ func prepareCopyURLsTypeD(ctx context.Context, cc copyURLsContent, o prepareCopy
 			newCC.sourceURL = sourceURL
 			newCC.sourceAlias, _, _ = mustExpandAlias(sourceURL)
 
+			// Listing an exact S3 source would also select any key with that prefix.
+			if !o.isRecursive {
+				copyURLsFilterCh <- prepareCopyURLsTypeB(ctx, newCC, o)
+				continue
+			}
 			for cpURLs := range prepareCopyURLsTypeC(ctx, newCC, o) {
 				copyURLsFilterCh <- cpURLs
 			}
