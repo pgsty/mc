@@ -105,119 +105,120 @@ func checkILMRestoreSyntax(ctx *cli.Context) {
 	}
 }
 
-// Send Restore S3 API
-func restoreObject(ctx context.Context, targetAlias, targetURL, versionID string, days int) *probe.Error {
-	clnt, err := newClientFromAlias(targetAlias, targetURL)
-	if err != nil {
-		return err
-	}
-
-	return clnt.Restore(ctx, versionID, days)
+type restoreTarget struct {
+	url, versionID string
+	client         Client // nil if the request failed
 }
 
-// Send restore S3 API request to one or more objects depending on the arguments
-func sendRestoreRequests(ctx context.Context, targetAlias, targetURL, targetVersionID string, recursive, applyOnVersions bool, days int, restoreSentReq chan *probe.Error) {
-	defer close(restoreSentReq)
+type restoreResult struct {
+	err     *probe.Error
+	message string
+}
 
-	client, err := newClientFromAlias(targetAlias, targetURL)
-	if err != nil {
-		restoreSentReq <- err
-		return
+// List once and pass the exact requested versions to the status checker.
+func sendRestoreRequests(ctx context.Context, targetAlias, targetURL, targetVersionID string, recursive, applyOnVersions bool, days int, pending chan<- restoreTarget, sent chan<- restoreResult) {
+	defer close(pending)
+	defer close(sent)
+
+	var prev string
+	send := func(url, versionID string) {
+		client, err := newClientFromAlias(targetAlias, url)
+		if err == nil {
+			err = client.Restore(ctx, versionID, days)
+		}
+		if err != nil {
+			sent <- restoreResult{err.Trace(), "Unable to send restore request."}
+			// Keep failures in version order so a partially restored key
+			// is not counted as fully restored.
+			client = nil
+		} else if prev != url {
+			prev = url
+			sent <- restoreResult{}
+		}
+		pending <- restoreTarget{url, versionID, client}
 	}
 
 	if !recursive {
-		err := restoreObject(ctx, targetAlias, targetURL, targetVersionID, days)
-		restoreSentReq <- err
+		if ctx.Err() == nil {
+			send(targetURL, targetVersionID)
+		}
 		return
 	}
 
-	prev := ""
+	client, err := newClientFromAlias(targetAlias, targetURL)
+	if err != nil {
+		sent <- restoreResult{err.Trace(), "Unable to list folder."}
+		return
+	}
 	for content := range client.List(ctx, ListOptions{
 		Recursive:         true,
 		WithOlderVersions: applyOnVersions,
 		ShowDir:           DirNone,
 	}) {
+		if ctx.Err() != nil {
+			continue // Drain the listing without issuing more requests.
+		}
 		if content.Err != nil {
-			errorIf(content.Err.Trace(client.GetURL().String()), "Unable to list folder.")
+			sent <- restoreResult{content.Err.Trace(client.GetURL().String()), "Unable to list folder."}
 			continue
 		}
-		err := restoreObject(ctx, targetAlias, content.URL.String(), content.VersionID, days)
-		if err != nil {
-			restoreSentReq <- err
-			continue
-		}
-		// Avoid sending the status of each separate version
-		// of the same object name.
-		if prev != content.URL.String() {
-			prev = content.URL.String()
-			restoreSentReq <- nil
-		}
+		send(content.URL.String(), content.VersionID)
 	}
 }
 
-// Wait until an object which receives restore request is completely restored in the fast tier
-func waitRestoreObject(ctx context.Context, targetAlias, targetURL, versionID string, encKeyDB map[string][]prefixSSEPair) *probe.Error {
-	clnt, err := newClientFromAlias(targetAlias, targetURL)
-	if err != nil {
-		return err
+func waitRestoreObject(ctx context.Context, targetAlias string, target restoreTarget, encKeyDB map[string][]prefixSSEPair) *probe.Error {
+	opts := StatOptions{
+		versionID: target.versionID,
+		sse:       getSSE(targetAlias+target.client.GetURL().Path, encKeyDB[targetAlias]),
+		headOnly:  true,
 	}
-
 	for {
-		opts := StatOptions{
-			versionID: versionID,
-			sse:       getSSE(targetAlias+clnt.GetURL().Path, encKeyDB[targetAlias]),
-		}
-		st, err := clnt.Stat(ctx, opts)
+		st, err := target.client.Stat(ctx, opts)
 		if err != nil {
 			return err
 		}
 		if st.Restore == nil {
-			return probe.NewError(fmt.Errorf("`%s` did not receive restore request", targetURL))
+			return probe.NewError(fmt.Errorf("`%s` did not receive restore request", target.url))
 		}
-		if st.Restore != nil && !st.Restore.OngoingRestore {
+		if !st.Restore.OngoingRestore {
 			return nil
 		}
-		// Restore still going on, wait for 5 seconds before checking again
-		time.Sleep(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			return probe.NewError(ctx.Err())
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 
-// Check and wait the restore status of one or more objects one by one.
-func checkRestoreStatus(ctx context.Context, targetAlias, targetURL, targetVersionID string, recursive, applyOnVersions bool, encKeyDB map[string][]prefixSSEPair, restoreStatus chan *probe.Error) {
-	defer close(restoreStatus)
+func checkRestoreStatus(ctx context.Context, targetAlias string, encKeyDB map[string][]prefixSSEPair, pending <-chan restoreTarget, finished chan<- *probe.Error) {
+	defer close(finished)
 
-	client, err := newClientFromAlias(targetAlias, targetURL)
-	if err != nil {
-		restoreStatus <- err
-		return
-	}
-
-	if !recursive {
-		restoreStatus <- waitRestoreObject(ctx, targetAlias, targetURL, targetVersionID, encKeyDB)
-		return
-	}
-
-	prev := ""
-	for content := range client.List(ctx, ListOptions{
-		Recursive:         true,
-		WithOlderVersions: applyOnVersions,
-		ShowDir:           DirNone,
-	}) {
-		if content.Err != nil {
-			restoreStatus <- content.Err
+	// Versions of a key are adjacent in the listing. Count the object
+	// once, after every selected version has finished.
+	var prev string
+	var complete bool
+	for target := range pending {
+		if ctx.Err() != nil {
 			continue
 		}
-
-		err := waitRestoreObject(ctx, targetAlias, content.URL.String(), content.VersionID, encKeyDB)
-		if err != nil {
-			restoreStatus <- err
+		if target.url != prev {
+			if complete {
+				finished <- nil
+			}
+			prev, complete = target.url, true
+		}
+		if target.client == nil {
+			complete = false
 			continue
 		}
-
-		if prev != content.URL.String() {
-			prev = content.URL.String()
-			restoreStatus <- nil
+		if err := waitRestoreObject(ctx, targetAlias, target, encKeyDB); err != nil {
+			complete = false
+			finished <- err
 		}
+	}
+	if complete && ctx.Err() == nil {
+		finished <- nil
 	}
 }
 
@@ -235,69 +236,73 @@ func printStatus(msg string, args ...any) {
 	fmt.Printf(msg+string(dots), args...)
 }
 
-// Receive restore request & restore finished status and print in the console
-func showRestoreStatus(restoreReqStatus, restoreFinishedStatus chan *probe.Error, doneCh chan struct{}) {
+// Consume both stages concurrently so a slow restore does not block new requests.
+func showRestoreStatus(ctx context.Context, requests <-chan restoreResult, restores <-chan *probe.Error) error {
 	var sent, finished int
-	var done bool
-
-	ticker := time.NewTicker(1 * time.Second)
+	var failed bool
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
-	for !done {
+	for requests != nil || restores != nil {
 		select {
-		case err, ok := <-restoreReqStatus:
+		case result, ok := <-requests:
 			if !ok {
-				done = true
-				break
-			}
-			errorIf(err.Trace(), "Unable to send restore request.")
-			if err == nil {
+				requests = nil
+				if !globalJSON {
+					fmt.Println()
+				}
+			} else if result.err != nil {
+				failed = true
+				errorIf(result.err, "%s", result.message)
+			} else {
 				sent++
 			}
-		case <-ticker.C:
-		}
-
-		printStatus("Sent restore requests to %d object(s)", sent)
-	}
-
-	if !globalJSON {
-		fmt.Println("")
-	}
-
-	done = false
-
-	for !done {
-		select {
-		case err, ok := <-restoreFinishedStatus:
+		case err, ok := <-restores:
 			if !ok {
-				done = true
-				break
-			}
-			errorIf(err.Trace(), "Unable to check for restore status")
-			if err == nil {
+				restores = nil
+			} else if err != nil {
+				failed = true
+				errorIf(err.Trace(), "Unable to check for restore status")
+			} else {
 				finished++
 			}
 		case <-ticker.C:
 		}
-		printStatus("%d/%d object(s) successfully restored", finished, sent)
+		if requests != nil {
+			printStatus("Sent restore requests to %d object(s)", sent)
+		} else {
+			printStatus("%d/%d object(s) successfully restored", finished, sent)
+		}
 	}
 
 	if !globalJSON {
-		fmt.Println("")
-	} else {
+		fmt.Println()
+	}
+	if err := ctx.Err(); err != nil {
+		if !failed {
+			errorIf(probe.NewError(err), "Restore canceled.")
+		}
+		return exitStatus(globalCancelExitStatus)
+	}
+	if globalJSON && (!failed || sent > 0) {
 		type ilmRestore struct {
 			Status   string `json:"status"`
 			Restored int    `json:"restored"`
 		}
-
-		msgBytes, _ := json.Marshal(ilmRestore{Status: "success", Restored: sent})
+		msg := ilmRestore{Status: "success", Restored: finished}
+		if failed {
+			msg.Status = "failure"
+		}
+		msgBytes, _ := json.Marshal(msg)
 		fmt.Println(string(msgBytes))
 	}
-
-	close(doneCh)
+	if failed {
+		return exitStatus(globalErrorExitStatus)
+	}
+	return nil
 }
 
-func mainILMRestore(cliCtx *cli.Context) (cErr error) {
+func mainILMRestore(cliCtx *cli.Context) error {
 	ctx, cancelILMRestore := context.WithCancel(globalContext)
 	defer cancelILMRestore()
 
@@ -319,20 +324,11 @@ func mainILMRestore(cliCtx *cli.Context) (cErr error) {
 		fatalIf(errDummy().Trace(), "Unable to restore the given URL")
 	}
 
-	restoreReqStatus := make(chan *probe.Error)
-	restoreStatus := make(chan *probe.Error)
-
-	done := make(chan struct{})
-
-	go func() {
-		showRestoreStatus(restoreReqStatus, restoreStatus, done)
-	}()
-
-	sendRestoreRequests(ctx, targetAlias, targetURL, versionID, recursive, includeVersions, days, restoreReqStatus)
-	checkRestoreStatus(ctx, targetAlias, targetURL, versionID, recursive, includeVersions, encKeyDB, restoreStatus)
-
-	// Wait until the UI printed all the status
-	<-done
-
-	return nil
+	// Bound the number of outstanding versions to one S3 listing page.
+	pending := make(chan restoreTarget, 1000)
+	requests := make(chan restoreResult)
+	restores := make(chan *probe.Error)
+	go sendRestoreRequests(ctx, targetAlias, targetURL, versionID, recursive, includeVersions, days, pending, requests)
+	go checkRestoreStatus(ctx, targetAlias, encKeyDB, pending, restores)
+	return showRestoreStatus(ctx, requests, restores)
 }
