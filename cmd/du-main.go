@@ -136,14 +136,27 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 	// just do a recursive listing
 	recursive := depth == 1
 
-	targetAbsolutePath := path.Clean(clnt.GetURL().String())
+	// A listing may include the requested prefix's own marker. S3 keys
+	// must match exactly, including repeated and trailing slashes.
+	target := clnt.GetURL()
+	if target.Type == fileSystem {
+		target.Path = path.Clean(target.Path)
+	}
 
-	contentCh := clnt.List(ctx, ListOptions{
+	opts := ListOptions{
 		TimeRef:           timeRef,
 		WithOlderVersions: withVersions,
 		Recursive:         recursive,
 		ShowDir:           DirFirst,
-	})
+	}
+	if !recursive && target.Type == objectStorage && target.Path == "/" {
+		// A version listing at the alias root includes both buckets and
+		// their contents. Visit only buckets here and apply history options
+		// when descending into each one.
+		opts.TimeRef = time.Time{}
+		opts.WithOlderVersions = false
+	}
+	contentCh := clnt.List(ctx, opts)
 	size := int64(0)
 	objects := int64(0)
 	for content := range contentCh {
@@ -160,7 +173,7 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 			return 0, 0, exitStatus(globalErrorExitStatus)
 		}
 
-		if content.URL.Path == targetAbsolutePath {
+		if content.URL.Path == target.Path {
 			continue
 		}
 
@@ -170,10 +183,8 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 				depth--
 			}
 
-			subDirAlias := content.URL.Path
-			if targetAlias != "" {
-				subDirAlias = targetAlias + "/" + content.URL.Path
-			}
+			// S3 paths already start with /bucket. Local paths have no alias.
+			subDirAlias := targetAlias + content.URL.Path
 			used, n, err := du(ctx, subDirAlias, timeRef, withVersions, depth)
 			if err != nil {
 				return 0, 0, err
