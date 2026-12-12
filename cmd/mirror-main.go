@@ -1933,9 +1933,10 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 					if err != nil && mj.opts.activeActive {
 						return true
 					}
-					if err == nil {
+					// This setting applies to the whole job. A locked bucket
+					// must not replace an explicitly selected checksum.
+					if err == nil && !mj.opts.checksum.IsSet() {
 						mj.opts.md5 = true
-						mj.opts.checksum = minio.ChecksumNone
 					}
 				}
 				errorIf(copyBucketPolicies(ctx, newSrcClt, newDstClt, isOverwrite),

@@ -36,7 +36,6 @@ import (
 	"github.com/minio/cli"
 	json "github.com/minio/colorjson"
 	"github.com/minio/mc/pkg/probe"
-	"github.com/minio/minio-go/v7"
 	"github.com/pgsty/silo-pkg/v3/console"
 )
 
@@ -444,18 +443,16 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 	sourceURLs := cli.Args()[:len(cli.Args())-1]
 	targetURL := cli.Args()[len(cli.Args())-1] // Last one is target
 
-	// Check if the target path has object locking enabled
-	withLock, _ := isBucketLockEnabled(ctx, targetURL)
-
 	isRecursive := cli.Bool("recursive")
 	olderThan := cli.String("older-than")
 	newerThan := cli.String("newer-than")
 	rewind := cli.String("rewind")
 	versionID := cli.String("version-id")
 	md5, checksum := parseChecksum(cli)
-	if withLock {
-		// The Content-MD5 header is required for any request to upload an object with a retention period configured using Amazon S3 Object Lock.
-		md5, checksum = true, minio.ChecksumNone
+	// Object lock needs an integrity check. Keep an explicit checksum
+	// and only probe for the MD5 default when none was requested.
+	if !md5 && !checksum.IsSet() {
+		md5, _ = isBucketLockEnabled(ctx, targetURL)
 	}
 
 	go func() {
