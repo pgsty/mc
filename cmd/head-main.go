@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
 	"context"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/minio/cli"
 	"github.com/minio/mc/pkg/probe"
@@ -120,52 +122,79 @@ func headURL(sourceURL, sourceVersion string, timeRef time.Time, encKeyDB map[st
 	return headOut(reader, nlines).Trace(sourceURL)
 }
 
-// headOut reads from reader stream and writes to stdout. Also check the length of the
-// read bytes against size parameter (if not -1) and return the appropriate error
+// headOut prints at most nlines logical lines, with a final newline.
 func headOut(r io.Reader, nlines int64) *probe.Error {
-	var stdout io.Writer
-
-	// In case of a user showing the object content in a terminal,
-	// avoid printing control and other bad characters to avoid
-	// terminal session corruption
+	var stdout io.Writer = os.Stdout
 	if isTerminal() {
 		stdout = newPrettyStdout(os.Stdout)
-	} else {
-		stdout = os.Stdout
 	}
+	err := writeHeadLines(stdout, r, nlines)
+	if errors.Is(err, syscall.EPIPE) {
+		// The downstream reader closed the pipe.
+		return nil
+	}
+	return probe.NewError(err)
+}
 
-	// Initialize a new scanner.
-	br := bufio.NewReader(r)
-
-	// Negative number of lines means default number of lines.
+func writeHeadLines(w io.Writer, r io.Reader, nlines int64) error {
 	if nlines < 0 {
 		nlines = 10
 	}
 
-	for nlines > 0 {
-		line, _, err := br.ReadLine()
-		if err != nil && !errors.Is(err, io.EOF) {
-			return probe.NewError(err)
+	// Stream long lines without growing the buffer or splitting a rune
+	// across writes to prettyStdout. Retain the last rune (possibly CR)
+	// so a full buffer ending at EOF still has a final fragment.
+	const chunkSize = 4096
+	scan := bufio.NewScanner(r)
+	scan.Buffer(make([]byte, chunkSize), chunkSize)
+	var more bool
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		more = false
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			return i + 1, bytes.TrimSuffix(data[:i], []byte{'\r'}), nil
 		}
-		if errors.Is(err, io.EOF) {
-			break
+		// Scanner also signals atEOF on a read failure. Do not
+		// complete a partial record when its remaining bytes were lost.
+		if atEOF && scan.Err() != nil {
+			return 0, nil, scan.Err()
 		}
-		if _, e := stdout.Write(line); e != nil {
-			switch e := e.(type) {
-			case *os.PathError:
-				if e.Err == syscall.EPIPE {
-					// stdout closed by the user. Gracefully exit.
-					return nil
-				}
-				return probe.NewError(e)
-			default:
-				return probe.NewError(e)
+		if atEOF && len(data) > 0 {
+			return len(data), data, nil
+		}
+		if len(data) < chunkSize {
+			return 0, nil, nil
+		}
+		// Four trailing continuation bytes cannot be a single rune.
+		// In that case only retain the last (invalid) byte.
+		cut := len(data) - 1
+		for i := cut; i >= len(data)-utf8.UTFMax; i-- {
+			if utf8.RuneStart(data[i]) {
+				cut = i
+				break
 			}
 		}
-		stdout.Write([]byte("\n"))
+		more = true
+		return cut, data[:cut], nil
+	})
+
+	newline := []byte("\n")
+	for nlines > 0 && scan.Scan() {
+		if n, err := w.Write(scan.Bytes()); err != nil {
+			return err
+		} else if n != len(scan.Bytes()) {
+			return io.ErrShortWrite
+		}
+		if more {
+			continue
+		}
+		if n, err := w.Write(newline); err != nil {
+			return err
+		} else if n != 1 {
+			return io.ErrShortWrite
+		}
 		nlines--
 	}
-	return nil
+	return scan.Err()
 }
 
 // parseHeadSyntax performs command-line input validation for head command.
