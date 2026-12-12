@@ -189,11 +189,14 @@ func watchFind(ctxCtx context.Context, ctx *findContext) {
 					continue
 				}
 
-				find(ctxCtx, ctx, contentMessage{
+				item := contentMessage{
 					Key:  getAliasedPath(ctx, event.Path),
 					Time: time,
 					Size: event.Size,
-				})
+				}
+				if ctx.limitDepth(&item) {
+					find(ctxCtx, ctx, item, false)
+				}
 			}
 		case err, ok := <-watchObj.Errors():
 			if !ok {
@@ -205,51 +208,60 @@ func watchFind(ctxCtx context.Context, ctx *findContext) {
 	}
 }
 
-// Descend at most (a non-negative integer) levels of files
-// below the starting-prefix and trims the suffix. This function
-// returns path as is without manipulation if the maxDepth is 0
-// i.e (not set).
-func trimSuffixAtMaxDepth(startPrefix, path, separator string, maxDepth uint) string {
+// trimSuffixAtMaxDepth counts components below startPrefix. Stop at the
+// requested level without allocating a slice for every component.
+func trimSuffixAtMaxDepth(startPrefix, key, separator string, maxDepth uint) string {
 	if maxDepth == 0 {
-		return path
+		return key
 	}
-	// Remove the requested prefix from consideration, maxDepth is
-	// only considered for all other levels excluding the starting prefix.
-	path = strings.TrimPrefix(path, startPrefix)
-	pathComponents := strings.SplitAfter(path, separator)
-	if len(pathComponents) >= int(maxDepth) {
-		pathComponents = pathComponents[:maxDepth]
-	}
-	pathComponents = append([]string{startPrefix}, pathComponents...)
-	return strings.Join(pathComponents, "")
-}
-
-// Get aliased path used finally in printing, trim paths to ensure
-// that we have removed the fully qualified paths and original
-// start prefix (targetAlias) is retained. This function also honors
-// maxDepth if set then the resultant path will be trimmed at requested
-// maxDepth.
-func getAliasedPath(ctx *findContext, path string) string {
-	separator := string(ctx.clnt.GetURL().Separator)
-	prefixPath := ctx.clnt.GetURL().String()
-	var aliasedPath string
-	if ctx.targetAlias != "" {
-		aliasedPath = ctx.targetAlias + strings.TrimPrefix(path, strings.TrimSuffix(ctx.targetFullURL, separator))
-	} else {
-		aliasedPath = path
-		// look for prefix path, if found filter at that, Watch calls
-		// for example always provide absolute path. So for relative
-		// prefixes we need to employ this kind of code.
-		if i := strings.Index(path, prefixPath); i > 0 {
-			aliasedPath = path[i:]
+	rest, found := strings.CutPrefix(key, startPrefix)
+	n := 0
+	for part := range strings.SplitAfterSeq(rest, separator) {
+		n += len(part)
+		maxDepth--
+		if maxDepth == 0 {
+			break
 		}
 	}
-	return trimSuffixAtMaxDepth(ctx.targetURL, aliasedPath, separator, ctx.maxDepth)
+	if !found {
+		return startPrefix + rest[:n]
+	}
+	return key[:len(startPrefix)+n]
 }
 
-func find(ctxCtx context.Context, ctx *findContext, fileContent contentMessage) {
+// getAliasedPath replaces the full endpoint with the caller's alias.
+func getAliasedPath(ctx *findContext, path string) string {
+	if ctx.targetAlias != "" {
+		return ctx.targetAlias + strings.TrimPrefix(path, strings.TrimSuffix(ctx.targetFullURL, "/"))
+	}
+	// Watch events may use an absolute path.
+	if i := strings.Index(path, ctx.clnt.GetURL().String()); i > 0 {
+		return path[i:]
+	}
+	return path
+}
+
+// limitDepth keeps the root and its descendants. A raw S3 prefix can
+// also return siblings such as "directory" when looking up "dir".
+func (ctx *findContext) limitDepth(item *contentMessage) bool {
+	if ctx.maxDepth == 0 {
+		return true
+	}
+	sep := string(ctx.clnt.GetURL().Separator)
+	if !strings.HasPrefix(item.Key, ctx.matchPrefix) {
+		return item.Key == strings.TrimSuffix(ctx.matchPrefix, sep)
+	}
+	key := trimSuffixAtMaxDepth(ctx.matchPrefix, item.Key, sep, ctx.maxDepth)
+	if key != item.Key {
+		// A collapsed prefix has no object version or metadata of its own.
+		*item = contentMessage{Key: key, Filetype: "folder"}
+	}
+	return true
+}
+
+func find(ctxCtx context.Context, ctx *findContext, fileContent contentMessage, isDir bool) {
 	// Match the incoming content, didn't match return.
-	if !matchFind(ctx, fileContent, false) {
+	if !matchFind(ctx, fileContent, isDir) {
 		return
 	} // For all matching content
 
@@ -280,7 +292,10 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 		WithMetadata:      len(ctx.matchMeta) > 0 || len(ctx.matchTags) > 0,
 	}
 
-	// iterate over all content which is within the given directory
+	// S3 lists keys in order and local directories precede their children.
+	// A single prefix spans adjacent descendants, including across pages.
+	var lastDir string
+	sep := string(ctx.clnt.GetURL().Separator)
 	for content := range ctx.clnt.List(globalContext, lstOptions) {
 		if content.Err != nil {
 			switch content.Err.ToGoError().(type) {
@@ -314,22 +329,25 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 			Metadata:  content.UserMetadata,
 			Tags:      content.Tags,
 		}
-
-		// Match the incoming content, didn't match return.
-		if !matchFind(ctx, fileContent, content.Type.IsDir()) {
-			continue
-		} // For all matching content
-
-		// proceed to either exec, format the output string.
-		if ctx.execCmd != "" {
-			execFind(ctxCtx, ctx.execCmd, fileContent)
-			continue
+		if ctx.maxDepth != 0 {
+			if !ctx.limitDepth(&fileContent) {
+				continue
+			}
+			switch {
+			case fileContent.Key != fileKeyName:
+				if fileContent.Key == lastDir {
+					continue
+				}
+				lastDir = fileContent.Key
+			case content.Type.IsDir():
+				// Keep real directories and all explicit marker versions.
+				lastDir = fileKeyName
+				if !strings.HasSuffix(lastDir, sep) {
+					lastDir += sep
+				}
+			}
 		}
-		if ctx.printFmt != "" {
-			fileContent.Key = stringsReplace(ctxCtx, ctx.printFmt, fileContent)
-		}
-
-		printMsg(findMessage{fileContent})
+		find(ctxCtx, ctx, fileContent, content.Type.IsDir())
 	}
 
 	// Success, notice watch will execute in defer only if enabled and this call

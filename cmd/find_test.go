@@ -29,6 +29,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -545,6 +546,137 @@ func TestFindRelativePatterns(t *testing.T) {
 					t.Errorf("find %q %s %q: exit=%d err=%v got %q want %q, stderr=%s", target, filter.flag, filter.pattern, r.exitCode, err, keys, filter.want, r.stderr)
 				}
 			}
+		}
+	}
+}
+
+func TestFindMaxDepth(t *testing.T) {
+	const (
+		name     = "<Contents><Key>name</Key><Size>3</Size></Contents><Contents><Key>name/child</Key><Size>7</Size></Contents>"
+		nested   = "<Contents><Key>nested/a</Key><Size>4</Size></Contents><Contents><Key>nested/b</Key><Size>6</Size></Contents>"
+		marker   = "<Contents><Key>other/</Key><Size>0</Size></Contents><Contents><Key>other/dir/key</Key><Size>7</Size></Contents>"
+		versions = "<Version><Key>name</Key><VersionId>v2</VersionId><Size>3</Size></Version><Version><Key>name</Key><VersionId>v1</VersionId><Size>2</Size></Version><Version><Key>nested/a</Key><VersionId>hidden</VersionId><Size>4</Size></Version>"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/files/":
+		case r.Method == http.MethodGet && r.URL.Path == "/files/" && r.URL.Query().Has("versions"):
+			_, _ = io.WriteString(w, "<ListVersionsResult>"+versions+"</ListVersionsResult>")
+		case r.Method == http.MethodGet && r.URL.Path == "/files/":
+			_, _ = io.WriteString(w, "<ListBucketResult>"+name+nested+marker+"</ListBucketResult>")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	for _, root := range []string{"b4/files", "b4/files/"} {
+		for _, tc := range []struct {
+			flags []string
+			want  []string
+		}{
+			{[]string{"--maxdepth=1"}, []string{"name", "name/", "nested/", "other/"}},
+			{[]string{"--maxdepth=2"}, []string{"name", "name/child", "nested/a", "nested/b", "other/", "other/dir/"}},
+			{[]string{"--maxdepth=1", "--versions"}, []string{"name:v2", "name:v1", "nested/"}},
+			{[]string{"--maxdepth=1", "--regex=^nested/$"}, []string{"nested/"}},
+			{[]string{"--maxdepth=0"}, []string{"name", "name/child", "nested/a", "nested/b", "other/", "other/dir/key"}},
+		} {
+			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append([]string{"--json", "find", root}, tc.flags...)...)
+			rows, err := parseFindJSONOutput(string(r.stdout))
+			if r.exitCode != 0 || err != nil {
+				t.Fatalf("exit=%d err=%v %s %s", r.exitCode, err, r.stdout, r.stderr)
+			}
+			var keys []string
+			for _, row := range rows {
+				key := strings.TrimPrefix(row.Key, "b4/files/")
+				if key == "name/" || key == "nested/" || key == "other/dir/" {
+					if row.Filetype != "folder" || row.Size != 0 || row.VersionID != "" || !row.Time.IsZero() {
+						t.Errorf("prefix has child metadata: %s", row.JSON())
+					}
+				}
+				if row.VersionID != "" {
+					key += ":" + row.VersionID
+				}
+				keys = append(keys, key)
+			}
+			if !slices.Equal(keys, tc.want) {
+				t.Errorf("find %s %v got %q want %q", root, tc.flags, keys, tc.want)
+			}
+		}
+	}
+}
+
+func TestFindMaxDepthLocal(t *testing.T) {
+	t.Chdir(t.TempDir())
+	dir := filepath.Join("files", "nested")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(dir, "a"), filepath.Join(dir, "b"), filepath.Join("files", "top")} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	abs, err := filepath.Abs("files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{abs, filepath.Join(abs, "nested"), filepath.Join(abs, "top")}
+	for _, target := range []string{"files", "files" + string(filepath.Separator), abs, abs + string(filepath.Separator)} {
+		r := runCLI(t, "", nil, "--json", "find", target, "--maxdepth=1")
+		rows, err := parseFindJSONOutput(string(r.stdout))
+		var keys []string
+		for _, row := range rows {
+			keys = append(keys, row.Key)
+		}
+		if r.exitCode != 0 || err != nil || !slices.Equal(keys, want) {
+			t.Errorf("target %q exit=%d err=%v keys=%q want %q", target, r.exitCode, err, keys, want)
+		}
+	}
+}
+
+func TestFindDepthBoundary(t *testing.T) {
+	ctx := &findContext{matchPrefix: "lab/bucket/dir/", maxDepth: 1, clnt: &S3Client{targetURL: newClientURL("https://example.org/bucket/dir")}}
+	for _, tc := range []struct{ key, want string }{
+		{"dir", "dir"},
+		{"dir/", "dir/"},
+		{"dir/file", "dir/file"},
+		{"dir//file", "dir//"},
+		{"dir/inner/file", "dir/inner/"},
+		{"dir2", ""},
+		{"dir-sibling/child/file", ""},
+	} {
+		item := contentMessage{Key: "lab/bucket/" + tc.key}
+		if !ctx.limitDepth(&item) {
+			item.Key = ""
+		}
+		want := tc.want
+		if want != "" {
+			want = "lab/bucket/" + want
+		}
+		if item.Key != want {
+			t.Errorf("key %q: got %q want %q", tc.key, item.Key, want)
+		}
+	}
+	if got := trimSuffixAtMaxDepth("dir/", "dir/a/b", "/", ^uint(0)); got != "dir/a/b" {
+		t.Errorf("large maxdepth changed path to %q", got)
+	}
+}
+
+// A URL without an alias must keep its authority when formatting a find
+// result. Only local watch events may have extra leading path components.
+func TestFindUnaliasedPath(t *testing.T) {
+	const root = "http://example.test/files/"
+	ctx := &findContext{
+		clnt:        &S3Client{targetURL: newClientURL(strings.TrimSuffix(root, "/"))},
+		matchPrefix: root,
+	}
+	for _, depth := range []uint{0, 1} {
+		ctx.maxDepth = depth
+		item := contentMessage{Key: getAliasedPath(ctx, root+"top")}
+		if !ctx.limitDepth(&item) || item.Key != root+"top" {
+			t.Errorf("depth %d: got %q, want %q", depth, item.Key, root+"top")
 		}
 	}
 }

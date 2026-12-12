@@ -226,7 +226,6 @@ type findContext struct {
 
 	// Internal values
 	targetAlias   string
-	targetURL     string
 	matchPrefix   string
 	targetFullURL string
 	clnt          Client
@@ -324,7 +323,6 @@ func mainFind(cliCtx *cli.Context) error {
 		smallerSize:   smallerSize,
 		watch:         cliCtx.Bool("watch"),
 		targetAlias:   targetAlias,
-		targetURL:     args[0],
 		matchPrefix:   matchPrefix,
 		targetFullURL: targetFullURL,
 		clnt:          clnt,
