@@ -18,6 +18,7 @@
 package ilm
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -84,13 +85,16 @@ type LifecycleOptions struct {
 
 // Filter returns lifecycle.Filter appropriate for opts
 func (opts LifecycleOptions) Filter() lifecycle.Filter {
-	var f lifecycle.Filter
 	var tags []lifecycle.Tag
-	var predCount int
 	if opts.Tags != nil {
 		tags = extractILMTags(*opts.Tags)
-		predCount += len(tags)
 	}
+	return opts.filterWithTags(tags)
+}
+
+func (opts LifecycleOptions) filterWithTags(tags []lifecycle.Tag) lifecycle.Filter {
+	var f lifecycle.Filter
+	predCount := len(tags)
 	var prefix string
 	if opts.Prefix != nil {
 		prefix = *opts.Prefix
@@ -405,21 +409,40 @@ func GetLifecycleOptions(ctx *cli.Context) (LifecycleOptions, *probe.Error) {
 	}, nil
 }
 
-// ApplyRuleFields applies non nil fields of LifcycleOptions to the existing lifecycle rule
-func ApplyRuleFields(dest *lifecycle.Rule, opts LifecycleOptions) *probe.Error {
-	// If src has tags, it should override the destination
-	if opts.Tags != nil {
-		dest.RuleFilter.And.Tags = extractILMTags(*opts.Tags)
+// editedFilter merges predicates before choosing the scalar or And form.
+// The XML encoder ignores scalar fields when And is present.
+func editedFilter(rule *lifecycle.Rule, opts LifecycleOptions) lifecycle.Filter {
+	f := &rule.RuleFilter
+	var merged LifecycleOptions
+	prefix := getPrefix(*rule)
+	if opts.Prefix != nil {
+		prefix = *opts.Prefix
+	}
+	if prefix != "" {
+		merged.Prefix = &prefix
+	}
+	if lt := cmp.Or(f.ObjectSizeLessThan, f.And.ObjectSizeLessThan); lt != 0 {
+		merged.ObjectSizeLessThan = &lt
+	}
+	if gt := cmp.Or(f.ObjectSizeGreaterThan, f.And.ObjectSizeGreaterThan); gt != 0 {
+		merged.ObjectSizeGreaterThan = &gt
 	}
 
-	// since prefix is a part of command args, it is always present in the src rule and
-	// it should be always set to the destination.
-	if opts.Prefix != nil {
-		if dest.RuleFilter.And.Tags != nil {
-			dest.RuleFilter.And.Prefix = *opts.Prefix
-		} else {
-			dest.RuleFilter.Prefix = *opts.Prefix
-		}
+	// Existing tag keys and values may contain the CLI separators '&' and '='.
+	tags := f.And.Tags
+	if opts.Tags != nil {
+		tags = extractILMTags(*opts.Tags)
+	} else if !f.Tag.IsEmpty() {
+		tags = []lifecycle.Tag{f.Tag}
+	}
+	return merged.filterWithTags(tags)
+}
+
+// ApplyRuleFields applies non-nil fields of LifecycleOptions to the existing lifecycle rule.
+func ApplyRuleFields(dest *lifecycle.Rule, opts LifecycleOptions) *probe.Error {
+	if opts.Tags != nil || opts.Prefix != nil {
+		dest.RuleFilter = editedFilter(dest, opts)
+		dest.Prefix = "" // The filter now holds any legacy rule-level prefix.
 	}
 
 	// only one of expiration day, date or transition day, date is expected
