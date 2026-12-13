@@ -124,12 +124,16 @@ func (r duMessage) JSON() string {
 	return string(msgBytes)
 }
 
-// Keep the separator of a local volume root. Other prefixes retain the
-// existing display format, including the empty prefix for an S3 alias.
+// Preserve the first separator of a local root. On Windows a run of
+// separators like "//" can itself be parsed as a UNC volume, so check
+// for an empty base before asking for the volume name.
 func duLocalPrefix(name string) string {
-	root := trimLocalSeparators(name)
-	if len(root) == len(filepath.VolumeName(root))+1 && os.IsPathSeparator(root[len(root)-1]) {
-		return root
+	end := len(name)
+	for end > 0 && os.IsPathSeparator(name[end-1]) {
+		end--
+	}
+	if end < len(name) && (end == 0 || end == len(filepath.VolumeName(name))) {
+		return name[:end+1]
 	}
 	return strings.Trim(name, "/")
 }

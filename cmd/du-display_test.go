@@ -84,12 +84,22 @@ func TestDuDisplayS3(t *testing.T) {
 
 func TestDuDisplayVolumeRoot(t *testing.T) {
 	roots := []string{"/"}
+	suffixes := []string{"", "/", "//"}
 	if runtime.GOOS == "windows" {
-		roots = append(roots, `C:\`, "C:/", `\\server\share\`)
+		roots = append(roots, `\`, `C:\`, "C:/", `\\server\share\`, "//server/share/", `\\?\C:\`, `\\?\UNC\server\share\`)
+		suffixes = append(suffixes, `\`, `\/\`)
 	}
 	for _, root := range roots {
-		if got := duLocalPrefix(root + "/"); got != root {
-			t.Errorf("du root %q displayed as %q", root, got)
+		for _, suffix := range suffixes {
+			name := root + suffix
+			if got := duLocalPrefix(name); got != root {
+				t.Errorf("du prefix %q displayed as %q, want %q", name, got, root)
+			}
+		}
+	}
+	for name, want := range map[string]string{"": "", "relative///": "relative", "/dir//child/": "dir//child", "./": "."} {
+		if got := duLocalPrefix(name); got != want {
+			t.Errorf("du prefix %q displayed as %q, want %q", name, got, want)
 		}
 	}
 }
