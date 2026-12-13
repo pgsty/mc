@@ -109,9 +109,10 @@ func TestMirrorLockEvent(t *testing.T) {
 				urls.TargetContent.URL = *newClientURL(t.TempDir())
 			}
 			ev := EventInfo{VersionID: "current", Type: kind}
-			if tc.name == "stale" {
+			switch tc.name {
+			case "stale":
 				ev.VersionID = "previous"
-			} else if tc.name == "unversioned event" {
+			case "unversioned event":
 				ev.VersionID = ""
 			}
 			got := job.doMirrorWatch(t.Context(), nil, urls, ev)

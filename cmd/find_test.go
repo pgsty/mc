@@ -722,7 +722,7 @@ func TestFindLocalRootAttributes(t *testing.T) {
 	}
 }
 
-// Exercise the recursive walker used by find and du on a synthetic empty volume.
+// Exercise the recursive walker used by find and du on a synthetic volume root.
 type findRootListing struct {
 	*fsClient
 	child os.FileInfo
