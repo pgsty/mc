@@ -42,6 +42,7 @@ func TestMirrorDeleteOrigin(t *testing.T) {
 		{"unknown protocol", "aa-v2", "proxy", "remote", true, false, true},
 		{"local target", "aa-v1", "proxy", "", true, false, false},
 		{"one way cascade", "aa-v1", "mc-mirror:local/aa-v1.x", "third", false, false, false},
+		{"one way cascade shared alias", "aa-v1", "mc-mirror:remote/aa-v1.x", "remote", false, false, false},
 		{"one way reverse", "local", "mc-mirror:remote/x", "remote", false, true, false},
 		{"old server", "", "SDK/v1 mc-mirror:local/aa-v1.x", "remote", true, true, false},
 		{"old reverse", "", "SDK/v1 mc-mirror:remote/x", "remote", true, true, false},

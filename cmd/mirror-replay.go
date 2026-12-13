@@ -19,7 +19,6 @@ package cmd
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -28,8 +27,8 @@ import (
 	"strings"
 
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/notification"
 	"github.com/minio/minio-go/v7/pkg/s3utils"
-	"github.com/minio/minio-go/v7/pkg/signer"
 )
 
 const (
@@ -39,16 +38,38 @@ const (
 
 var errMirrorReplayAccess = errors.New("active-active delete requires s3:DeleteObject and s3:ReplicateDelete")
 
+var errMirrorWriteAccess = errors.New("active-active write requires source read access, target s3:PutObject and s3:ReplicateObject")
+
+// The timestamp describes data history. A user copy can inherit it, so it
+// must never override the current operation's provenance on a new server.
+func (e EventInfo) skipMirrorWrite(source *ClientContent) (bool, error) {
+	switch e.mirrorReplay {
+	case mirrorReplayActive:
+		return true, nil
+	case "local":
+		return false, nil
+	case "":
+		// Older servers have no operation origin. Keep their PUT convention
+		// without swallowing an ordinary CopyObject of a mirrored object.
+		return e.Type != notification.ObjectCreatedCopy && source.mirrorOrigin() != "", nil
+	default:
+		return false, errors.New("unsupported SILO mirror write origin")
+	}
+}
+
 // Only reciprocal S3 mirrors consume replay provenance. A one-way watch
 // may legitimately forward the same deletion to a third site.
 func (e EventInfo) skipMirrorDelete(targetAlias string, active bool) (bool, error) {
 	if targetAlias == "" {
 		return false, nil
 	}
+	if e.mirrorReplay == mirrorReplayActive {
+		// For an ordinary cascade the destination can share the original
+		// sender's alias while referring to a different bucket.
+		return active, nil
+	}
 	if active && e.mirrorReplay != "" {
 		switch e.mirrorReplay {
-		case mirrorReplayActive:
-			return true, nil
 		case "local":
 			return false, nil
 		default:
@@ -80,40 +101,7 @@ func (c *S3Client) removeMirrorReplay(ctx context.Context, app string) (bool, er
 	if err := s3utils.CheckValidObjectName(key); err != nil {
 		return false, err
 	}
-	region, err := c.api.GetBucketLocation(ctx, bucket)
-	if err != nil {
-		return false, err
-	}
-	cc := c.api.CredContext()
-	cc.Context = ctx
-	creds, err := c.creds.GetWithContext(cc)
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	if err != nil {
-		return false, err
-	}
-	if !creds.SignerType.IsV4() || creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
-		return false, errors.New("active-active delete requires signed S3v4 credentials")
-	}
-	endpoint := c.api.EndpointURL()
-	if c.virtualStyle {
-		endpoint.Host = bucket + "." + endpoint.Host
-		endpoint.Path = "/" + key
-	} else {
-		endpoint.Path = "/" + bucket + "/" + key
-	}
-	endpoint.RawPath = s3utils.EncodePath(endpoint.Path)
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint.String(), nil)
-	if err != nil {
-		return false, err
-	}
-	req.Header.Set("User-Agent", app+"/"+mirrorReplayActive+"."+ReleaseTag)
-	req.Header.Set("If-Match", "*")
-	req.Header.Set(mirrorReplayHeader, mirrorReplayActive)
-	req.Header.Set("X-Amz-Content-Sha256", fmt.Sprintf("%x", sha256.Sum256(nil)))
-	req = signer.SignV4(*req, creds.AccessKeyID, creds.SecretAccessKey, creds.SessionToken, region)
-	resp, err := cc.Client.Transport.RoundTrip(req)
+	resp, err := c.mirrorControl(ctx, http.MethodDelete, bucket, key, app)
 	if err != nil {
 		return false, err
 	}

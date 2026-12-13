@@ -392,6 +392,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 
 	var err *probe.Error
 	source, target := uploadOpts.urls.SourceContent, uploadOpts.urls.TargetContent
+	replay := uploadOpts.mirrorReplay
 	// A local empty directory represents a zero-byte marker. A remote key
 	// ending in '/' can carry both object data and metadata.
 	localDirMarker := sourceURL.Type == fileSystem && length == 0 && source.Type.IsDir()
@@ -410,7 +411,14 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	// A known collision can go straight to GET without a preliminary HEAD.
 	multipart := canCopy && sourceURL.Type == objectStorage &&
 		useMultipartCopy(length, uploadOpts.urls.DisableMultipart)
-	if canCopy && !multipart && (needsMetadataStream(copySourceHeaders(source)) || needsMetadataStream(target.UserMetadata)) {
+	// A pre-origin client always reflects Copy notifications. A user
+	// copying an existing replica still needs forwarding. Use the legacy
+	// PUT convention on this ambiguous path so an old peer also stops.
+	needsStream := func(src *ClientContent) bool {
+		return replay != nil && src.mirrorOrigin() != "" ||
+			needsMetadataStream(copySourceHeaders(src)) || needsMetadataStream(target.UserMetadata)
+	}
+	if canCopy && !multipart && needsStream(source) {
 		canCopy = false
 	}
 
@@ -421,20 +429,33 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		canCopy && sourceURL.Type == objectStorage && replacesCopyMetadata(target)
 	haveMetadata := sourceURL.Type == objectStorage && len(source.Metadata) != 0 && source.UserMetadata != nil
 	needTags := multipart && copyTags && knownCount != "" && knownCount != "0"
-	if needMetadata && !haveMetadata || needTags {
-		source, err = statCopySource(ctx, sourceAlias, source, srcSSE, multipart && copyTags)
+	// A current-version copy must use the same source for metadata and
+	// bytes, even if the key changed since LIST. Refresh before choosing
+	// between single and multipart copies, including the tag set.
+	pin := replay != nil && canCopy
+	if needMetadata && !haveMetadata || needTags || pin && sourceVersion == "" {
+		source, err = statCopySource(ctx, sourceAlias, source, srcSSE, (multipart || pin) && copyTags)
 		if err != nil {
 			return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
+		}
+		if pin {
+			multipart = useMultipartCopy(source.Size, uploadOpts.urls.DisableMultipart)
 		}
 		if knownCount == "" {
 			knownCount = source.Metadata["X-Amz-Tagging-Count"]
 		}
-		if canCopy && !multipart && needsMetadataStream(copySourceHeaders(source)) {
+		if canCopy && !multipart && needsStream(source) {
 			canCopy = false
 		}
 	}
 
 	if canCopy {
+		if replay != nil {
+			length = replay.bind(uploadOpts.urls.SourceContent, source, target)
+			if source.VersionID != "null" {
+				sourceVersion = source.VersionID
+			}
+		}
 		metadata := copyMetadata(source, target)
 		if multipart && copyTags {
 			if err := setCopyTags(metadata, source, knownCount); err != nil {
@@ -443,6 +464,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		}
 		sourcePath := mirrorKey(sourceURL, sourceURL.Path)
 		opts := CopyOptions{
+			mirrorReplay:     replay,
 			mirrorLocal:      uploadOpts.mirrorLocal,
 			srcSSE:           srcSSE,
 			tgtSSE:           tgtSSE,
@@ -477,6 +499,9 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			}
 		}
 		defer reader.Close()
+		if replay != nil {
+			length = replay.bind(uploadOpts.urls.SourceContent, content, target)
+		}
 
 		if uploadOpts.updateProgressTotal && content.Size >= 0 {
 			pg, ok := uploadOpts.progress.(*progressBar)
@@ -518,6 +543,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		}
 
 		putOpts := PutOptions{
+			mirrorReplay:     replay,
 			mirrorLocal:      uploadOpts.mirrorLocal,
 			metadata:         filterMetadata(metadata),
 			sse:              tgtSSE,
@@ -602,6 +628,7 @@ func ParseForm(r *http.Request) error {
 }
 
 type uploadSourceToTargetURLOpts struct {
+	mirrorReplay        *mirrorWrite
 	mirrorLocal         *mirrorPublication
 	urls                URLs
 	progress            io.Reader
