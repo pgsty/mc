@@ -316,7 +316,8 @@ func runMirrorDeleteEvent(ctx context.Context, t *testing.T, source, target stri
 	status := NewQuietStatus(parallel)
 	defer status.(*QuietStatus).Stat()
 	_, expandedSource, _ := mustExpandAlias(source)
-	job := &mirrorJob{sourceURL: source, targetURL: target, sourceRoot: *newClientURL(expandedSource), targetRoot: *newClientURL(target), opts: opts, parallel: parallel, status: status}
+	_, expandedTarget, _ := mustExpandAlias(target)
+	job := &mirrorJob{sourceURL: source, targetURL: target, sourceRoot: *newClientURL(expandedSource), targetRoot: *newClientURL(expandedTarget), opts: opts, parallel: parallel, status: status}
 	if job.sourceRoot.Type == fileSystem {
 		root, err := os.OpenRoot(job.sourceRoot.Path)
 		if err != nil {
@@ -2033,6 +2034,73 @@ func TestMirrorWatchBucketRemoval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMirrorWatchBucketRemovalDryRun(t *testing.T) {
+	var recreated atomic.Bool
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.URL.Path != "/reports/" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+		if recreated.Load() {
+			return
+		}
+		w.Header().Set("X-Minio-Error-Code", "NoSuchBucket")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer origin.Close()
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("preview sent %s %s to the destination", r.Method, r.URL)
+		http.NotFound(w, r)
+	}))
+	defer backup.Close()
+	t.Setenv("MC_HOST_origin", "http://access:secret@"+strings.TrimPrefix(origin.URL, "http://"))
+	t.Setenv("MC_HOST_backup", "http://access:secret@"+strings.TrimPrefix(backup.URL, "http://"))
+	t.Setenv("MC_REGION", "us-east-1")
+	event := EventInfo{Type: notification.BucketRemovedAll, Time: "2026-12-01T00:00:00Z", Path: origin.URL + "/reports"}
+	preview := func(target string, summary bool, want string) {
+		t.Helper()
+		out := captureCommandJSON(t, func() {
+			res := runMirrorDeleteEvent(t.Context(), t, "origin", target, event, mirrorOptions{
+				isWatch: true, isRemove: true, isFake: true, isSummary: summary,
+			})
+			if res.Error != nil {
+				t.Fatal(res.Error)
+			}
+		})
+		if want == "" {
+			if out != "" {
+				t.Errorf("unexpected preview: %s", out)
+			}
+			return
+		}
+		var msg mirrorMessage
+		if json.Unmarshal([]byte(out), &msg) != nil || !msg.DryRun || msg.Action != "remove" ||
+			msg.Target != want || msg.EventTime != event.Time || msg.EventType != event.Type {
+			t.Errorf("expected a bucket removal preview for %q, got %s", want, out)
+		}
+	}
+	dest := t.TempDir()
+	bucket := filepath.Join(dest, "reports")
+	preview(dest, false, "") // no local directory
+	if err := os.Mkdir(bucket, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	preview(dest, false, filepath.ToSlash(bucket))
+	preview(dest, true, "")
+	recreated.Store(true)
+	preview(dest, false, "") // the notification is stale
+	recreated.Store(false)
+	key := filepath.Join(bucket, "keep")
+	if err := os.WriteFile(key, []byte("saved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preview(dest, false, "") // a nonempty directory survives the real removal
+	if data, err := os.ReadFile(key); err != nil || string(data) != "saved" {
+		t.Fatalf("dry run changed the target: %q, %v", data, err)
+	}
+	preview("backup", false, "backup/reports")
+	preview("backup/archive/", false, "") // reports maps to a prefix, not a bucket
 }
 
 func TestMirrorRemoveProtectsLocalPartialFiles(t *testing.T) {

@@ -112,13 +112,14 @@ func checkMirrorSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[st
 	return
 }
 
-// Destructive and continuous mirrors must check both directions.
-func mirrorRootsOverlap(src, dst ClientURL) (bool, error) {
-	if _, within, err := mirrorRootPrefix(src, dst); err != nil || within {
-		return within, err
+// Only a strictly nested target has a subtree a copy-only mirror can skip.
+// Copying in the reverse direction can write back into the source itself.
+func mirrorRootOverlap(src, dst ClientURL) (nestedTarget string, overlap bool, err error) {
+	if prefix, within, err := mirrorRootPrefix(src, dst); err != nil || within {
+		return prefix, within, err
 	}
 	_, within, err := mirrorRootPrefix(dst, src)
-	return within, err
+	return "", within, err
 }
 
 // mirrorRootPrefix returns the child's relative listing prefix if it lies

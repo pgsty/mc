@@ -55,8 +55,20 @@ func TestMirrorRejectsSourceInsideTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := runCLI(t, "", nil, "--json", "mirror", "--remove", "--overwrite", src+"/", dst+"/")
-	checkMirrorOverlapError(t, r)
+	// Copying sub/sub/z up one level would write sub/z into the source.
+	if err := os.Mkdir(filepath.Join(src, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "sub", "z"), []byte("saved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][]string{nil, {"--dry-run"}, {"--remove", "--overwrite"}} {
+		args := append([]string{"--json", "mirror"}, flags...)
+		checkMirrorOverlapError(t, runCLI(t, "", nil, append(args, src+"/", dst+"/")...))
+	}
+	if _, err := os.Stat(filepath.Join(src, "z")); !os.IsNotExist(err) {
+		t.Fatalf("mirror wrote back into the source: %v", err)
+	}
 	for name, want := range map[string]string{old: "old", newer: "new"} {
 		if got, err := os.ReadFile(name); err != nil || string(got) != want {
 			t.Errorf("%s = %q, %v; want %q", name, got, err, want)
@@ -160,6 +172,7 @@ func TestMirrorSymlinkedRootOverlap(t *testing.T) {
 		t.Skipf("directory symlinks unavailable: %v", err)
 	}
 	sub := filepath.Join(link, "sub")
+	checkMirrorOverlapError(t, runCLI(t, "", nil, "--json", "mirror", sub, root))
 	checkMirrorOverlapError(t, runCLI(t, "", nil, "--json", "mirror", "--remove", sub, root))
 	checkMirrorOverlapError(t, runCLI(t, "", nil, "--json", "mirror", "--overwrite", root, sub))
 	checkMirrorOverlapError(t, runCLI(t, "", nil, "--json", "mirror", "--remove", root, filepath.Join(sub, "new", "deep")))
@@ -172,6 +185,8 @@ func TestMirrorAliasRootOverlap(t *testing.T) {
 	server := mirrorObjectServer(t, []string{"sub/key", "key"})
 	env := []string{"MC_REGION=us-east-1", "MC_HOST_peer=http://other:password@" + strings.TrimPrefix(server.URL, "http://")}
 	for _, args := range [][]string{
+		{"b4/bucket/sub/", "peer/bucket/"},
+		{"--dry-run", "b4/bucket/sub/", "peer/bucket/"},
 		{"--remove", "--overwrite", "b4/bucket/sub/", "peer/bucket/"},
 		{"--remove", "b4/bucket", "peer/bucket/sub"},
 		{"--remove", "b4", "peer/bucket"},
@@ -211,7 +226,7 @@ func TestMirrorS3RootBoundaries(t *testing.T) {
 		{"https://store/bucket/a%2Fb", "https://store/bucket/a/b", false},
 		{"https://store/bucket/a//", "https://store/bucket/a//b", true},
 	} {
-		got, err := mirrorRootsOverlap(*newClientURL(tc.src), *newClientURL(tc.dst))
+		_, got, err := mirrorRootOverlap(*newClientURL(tc.src), *newClientURL(tc.dst))
 		if err != nil || got != tc.overlap {
 			t.Errorf("overlap(%q, %q) = %v, %v; want %v", tc.src, tc.dst, got, err, tc.overlap)
 		}

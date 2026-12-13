@@ -910,15 +910,19 @@ func deleteFile(basePath, deletePath string) error {
 	return err
 }
 
-// removalEntry preserves the distinction between a link and a directory.
-// Strip only trailing separators. Cleaning the whole path can change
-// which entry it denotes when a parent component is a symlink.
-func removalEntry(name string) (string, os.FileInfo, error) {
-	entry := name
+// Keep the separator of a filesystem or volume root. Cleaning the whole
+// path can change which entry it denotes when a parent is a symlink.
+func trimLocalSeparators(name string) string {
 	rootLen := len(filepath.VolumeName(name)) + 1
-	for len(entry) > rootLen && os.IsPathSeparator(entry[len(entry)-1]) {
-		entry = entry[:len(entry)-1]
+	for len(name) > rootLen && os.IsPathSeparator(name[len(name)-1]) {
+		name = name[:len(name)-1]
 	}
+	return name
+}
+
+// removalEntry preserves the distinction between a link and a directory.
+func removalEntry(name string) (string, os.FileInfo, error) {
+	entry := trimLocalSeparators(name)
 	info, err := os.Lstat(entry)
 	if err == nil && entry != name && !info.IsDir() {
 		err = &os.PathError{Op: "remove", Path: name, Err: syscall.ENOTDIR}
@@ -936,8 +940,8 @@ func (f *fsClient) statRemoval(name string) (*ClientContent, *probe.Error) {
 
 // A non-recursive preview can reject a non-empty directory by reading a
 // single name. Actual removal still uses the filesystem's atomic check.
-func checkEmptyRemovalDir(name string) error {
-	dir, err := os.Open(name)
+func checkEmptyRemovalDir(name string, open func(string) (*os.File, error)) error {
+	dir, err := open(name)
 	if err != nil {
 		return err
 	}
@@ -1085,7 +1089,7 @@ func (f *fsClient) List(ctx context.Context, opts ListOptions) <-chan *ClientCon
 		if opts.ShowDir == DirNone {
 			go f.listRecursiveInRoutine(ctx, contentCh, opts)
 		} else {
-			go f.listDirOpt(contentCh, opts.Incomplete, opts.WithMetadata, opts.ShowDir)
+			go f.listDirOpt(contentCh, opts.Incomplete, opts.ShowDir, readDir)
 		}
 	} else {
 		go f.listInRoutine(contentCh)
@@ -1274,16 +1278,11 @@ func (f *fsClient) listInRoutine(contentCh chan<- *ClientContent) {
 	}
 }
 
-// List files recursively using non-recursive mode.
-func (f *fsClient) listDirOpt(contentCh chan *ClientContent, isIncomplete, _ bool, dirOpt DirOpt) {
+// listDirOpt walks a local tree in directory-first or directory-last order.
+func (f *fsClient) listDirOpt(contentCh chan *ClientContent, isIncomplete bool, dirOpt DirOpt, readDir func(string) ([]os.FileInfo, error)) {
 	defer close(contentCh)
 
-	// Trim trailing / or \.
-	currentPath := f.PathURL.Path
-	currentPath = strings.TrimSuffix(currentPath, "/")
-	if runtime.GOOS == "windows" {
-		currentPath = strings.TrimSuffix(currentPath, `\`)
-	}
+	currentPath := trimLocalSeparators(f.PathURL.Path)
 
 	// Closure function reads currentPath and sends to contentCh. If a directory is found, it lists the directory content recursively.
 	var listDir func(currentPath string) bool

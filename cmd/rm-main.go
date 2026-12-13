@@ -390,7 +390,7 @@ func removeSingle(url string, opts removeOpts) error {
 
 		if opts.isFake {
 			if isDir && !opts.isIncomplete && content.URL.Type == fileSystem {
-				if err := checkEmptyRemovalDir(targetURL); err != nil {
+				if err := checkEmptyRemovalDir(targetURL, os.Open); err != nil {
 					reportRmError(probe.NewError(err), url, versionID)
 					return exitStatus(globalErrorExitStatus)
 				}

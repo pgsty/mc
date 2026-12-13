@@ -722,6 +722,122 @@ func TestFindLocalRootAttributes(t *testing.T) {
 	}
 }
 
+// Exercise the recursive walker used by find and du on a synthetic empty volume.
+type findRootListing struct {
+	*fsClient
+	child os.FileInfo
+}
+
+func (c findRootListing) List(_ context.Context, opts ListOptions) <-chan *ClientContent {
+	ch := make(chan *ClientContent)
+	go c.listDirOpt(ch, opts.Incomplete, opts.ShowDir, func(name string) ([]os.FileInfo, error) {
+		if name != c.PathURL.Path {
+			return nil, os.ErrNotExist
+		}
+		return []os.FileInfo{c.child}, nil
+	})
+	return ch
+}
+
+func TestFindVolumeRoot(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "child")
+	if err := os.WriteFile(file, []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	child, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{"/"}
+	if runtime.GOOS == "windows" {
+		roots = []string{`C:\`, `\\server\share\`}
+	}
+	for _, root := range roots {
+		dir := &ClientContent{URL: *newClientURL(root), Type: os.ModeDir, Time: time.Unix(123, 0), Size: 42}
+		ctx := &findContext{
+			clnt: findRootListing{&fsClient{PathURL: &dir.URL}, child}, localRoot: dir, matchPrefix: root,
+			regexPattern: regexp.MustCompile("^(child)?$"), maxDepth: 1,
+		}
+		out := captureCommandJSON(t, func() {
+			if err := doFind(t.Context(), ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+		rows, err := parseFindJSONOutput(out)
+		if err != nil || len(rows) != 2 || rows[0].Key != root || rows[0].Size != dir.Size || !rows[0].Time.Equal(dir.Time) ||
+			rows[1].Key != filepath.Join(root, "child") || rows[1].Size != child.Size() {
+			t.Errorf("find %q lost the root attributes or child: %s (%v)", root, out, err)
+		}
+		if ctx.limitDepth(&contentMessage{Key: strings.TrimSuffix(root, string(filepath.Separator))}) {
+			t.Errorf("find %q accepted a path stripped of its root separator", root)
+		}
+	}
+}
+
+func TestFindDirectSiteRequiresAlias(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("direct URL reached the server: %s %s", r.Method, r.URL)
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	for _, suffix := range []string{"", "/", "//"} {
+		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "find", server.URL+suffix)
+		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("alias set")) {
+			t.Errorf("direct root %q: exit=%d stdout=%s stderr=%s", suffix, r.exitCode, r.stdout, r.stderr)
+		}
+	}
+}
+
+func TestFindAliasRootSlashes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			_, _ = io.WriteString(w, "<ListAllMyBucketsResult><Buckets><Bucket><Name>files</Name></Bucket></Buckets></ListAllMyBucketsResult>")
+		case r.Method == http.MethodGet && r.URL.Path == "/files/":
+			contents := "<Contents><Key>/dir//item</Key><Size>3</Size></Contents>"
+			switch prefix := r.URL.Query().Get("prefix"); prefix {
+			case "":
+				contents += "<Contents><Key>dir/item</Key><Size>4</Size></Contents>"
+			case "/dir//":
+			default:
+				t.Errorf("unexpected prefix: %q", prefix)
+			}
+			_, _ = io.WriteString(w, "<ListBucketResult>"+contents+"</ListBucketResult>")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	env := []string{"MC_REGION=us-east-1"}
+	const key = "b4/files//dir//item"
+	site := []string{"b4/files", key, "b4/files/dir/item"}
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"b4"}, site},
+		{[]string{"b4/"}, site},
+		{[]string{"b4//"}, site},
+		{[]string{"b4//", "--maxdepth=1"}, []string{"b4/files"}},
+		{[]string{"b4//", "--regex=^files//dir//item$"}, []string{key}},
+		{[]string{"b4/files//dir//", "--regex=^item$"}, []string{key}},
+	} {
+		r := runCLI(t, server.URL, env, append([]string{"--json", "find"}, tc.args...)...)
+		rows, err := parseFindJSONOutput(string(r.stdout))
+		var keys []string
+		for _, row := range rows {
+			keys = append(keys, row.Key)
+		}
+		if r.exitCode != 0 || err != nil || !slices.Equal(keys, tc.want) {
+			t.Errorf("find %q: exit=%d err=%v got %q want %q", tc.args, r.exitCode, err, keys, tc.want)
+		}
+	}
+	if r := runCLI(t, server.URL, env, "--json", "find", "b4///"); r.exitCode == 0 {
+		t.Errorf("invalid site root listed: %s", r.stdout)
+	}
+}
+
 func TestFindS3RootBoundary(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

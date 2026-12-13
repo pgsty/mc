@@ -81,3 +81,15 @@ func TestDuDisplayS3(t *testing.T) {
 
 	checkDuDisplay(t, server.URL, "b4/bucket/"+prefix+"/", "bucket/"+prefix)
 }
+
+func TestDuDisplayVolumeRoot(t *testing.T) {
+	roots := []string{"/"}
+	if runtime.GOOS == "windows" {
+		roots = append(roots, `C:\`, "C:/", `\\server\share\`)
+	}
+	for _, root := range roots {
+		if got := duLocalPrefix(root + "/"); got != root {
+			t.Errorf("du root %q displayed as %q", root, got)
+		}
+	}
+}

@@ -21,7 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -122,6 +124,16 @@ func (r duMessage) JSON() string {
 	return string(msgBytes)
 }
 
+// Keep the separator of a local volume root. Other prefixes retain the
+// existing display format, including the empty prefix for an S3 alias.
+func duLocalPrefix(name string) string {
+	root := trimLocalSeparators(name)
+	if len(root) == len(filepath.VolumeName(root))+1 && os.IsPathSeparator(root[len(root)-1]) {
+		return root
+	}
+	return strings.Trim(name, "/")
+}
+
 func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool, depth int) (sz, objs int64, err error) {
 	targetAlias, targetURL, _ := mustExpandAlias(urlStr)
 
@@ -206,9 +218,11 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 
 	if depth != 0 {
 		// Keep the original local path since fsNew makes relative paths absolute.
-		prefix := targetURL
+		var prefix string
 		if target.Type == objectStorage {
-			prefix = target.Path
+			prefix = strings.Trim(target.Path, "/")
+		} else {
+			prefix = duLocalPrefix(targetURL)
 		}
 
 		status := "success"
@@ -216,7 +230,7 @@ func du(ctx context.Context, urlStr string, timeRef time.Time, withVersions bool
 			status = "partial"
 		}
 		printMsg(duMessage{
-			Prefix:     strings.Trim(prefix, "/"),
+			Prefix:     prefix,
 			Size:       size,
 			Objects:    objects,
 			Status:     status,

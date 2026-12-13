@@ -241,11 +241,19 @@ func getAliasedPath(ctx *findContext, path string) string {
 	return path
 }
 
+// Match the starting directory as emitted by the local directory walker.
+func (ctx *findContext) isLocalRoot(key string) bool {
+	return ctx.localRoot != nil && key == trimLocalSeparators(ctx.localRoot.URL.Path)
+}
+
 // limitDepth keeps the root and its descendants. A raw S3 prefix can
 // also return siblings such as "directory" when looking up "dir".
 func (ctx *findContext) limitDepth(item *contentMessage) bool {
 	sep := string(ctx.clnt.GetURL().Separator)
 	if !strings.HasPrefix(item.Key, ctx.matchPrefix) {
+		if ctx.localRoot != nil {
+			return ctx.isLocalRoot(item.Key)
+		}
 		return item.Key == strings.TrimSuffix(ctx.matchPrefix, sep)
 	}
 	if ctx.maxDepth == 0 {
@@ -317,8 +325,8 @@ func doFind(ctxCtx context.Context, ctx *findContext) error {
 		}
 
 		fileKeyName := getAliasedPath(ctx, content.URL.String())
-		if ctx.localRoot != nil && content.Type.IsDir() && fileKeyName == strings.TrimSuffix(ctx.matchPrefix, sep) {
-			// Keep the listed path (without a trailing separator).
+		if content.Type.IsDir() && ctx.isLocalRoot(fileKeyName) {
+			// Keep the listed path, but use the attributes from stat.
 			content = ctx.localRoot
 		}
 		fileContent := contentMessage{
@@ -417,9 +425,8 @@ func matchFind(ctx *findContext, fileContent contentMessage, isDir bool) (match 
 	match = true
 	// Only the pattern input is relative. Keep the original output key.
 	path := strings.TrimPrefix(fileContent.Key, ctx.matchPrefix)
-	// The filesystem lists the starting directory without a trailing
-	// separator. Its relative name is empty, not the absolute path.
-	if isDir && ctx.targetAlias == "" && fileContent.Key == strings.TrimSuffix(ctx.matchPrefix, string(filepath.Separator)) {
+	// The starting directory has an empty relative name.
+	if isDir && ctx.isLocalRoot(fileContent.Key) {
 		path = ""
 	}
 	if match && ctx.ignorePattern != "" {

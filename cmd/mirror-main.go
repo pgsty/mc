@@ -186,7 +186,7 @@ ENVIRONMENT VARIABLES:
 NOTES:
   Source and target must be different roots. In-place attribute updates are unsupported.
   When mirroring an S3 bucket or prefix to S3, include a bucket in the target path.
-  A copy-only mirror skips a target subtree inside the source.
+  The source cannot be inside the target. A copy-only mirror skips a target subtree inside the source.
   With --overwrite, --remove, --watch or --active-active, the roots must not overlap.
   Retrying a local download reclaims abandoned, marked staging files in visited directories and copies the object again.
   A .mcli-replace-<UUID> directory that is empty or contains only an empty restore-target marker is left in place.
@@ -436,8 +436,39 @@ func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *pro
 	return client.RemoveBucket(ctx, false)
 }
 
-func (mj *mirrorJob) doDeleteBucket(ctx context.Context, sURLs URLs) URLs {
+func (mj *mirrorJob) doDeleteBucket(ctx context.Context, sURLs URLs, event EventInfo, bucket string) URLs {
+	target := sURLs.TargetContent
+	if target.URL.Type == fileSystem {
+		parent, err := openMirrorRemoval(mj.opts.localRoot, mj.targetRoot.Path, bucket+"/", target, true)
+		if err != nil || parent == nil {
+			return sURLs.WithError(probe.NewError(err))
+		}
+		defer parent.Close()
+		if !mj.opts.isFake {
+			_, err = removeMirrorLocal(mj.opts.localRoot, parent, target)
+			return sURLs.WithError(probe.NewError(err))
+		}
+		// A real directory removal silently leaves a nonempty backup in place.
+		if err := checkEmptyRemovalDir(filepath.Base(target.URL.Path), parent.Open); err != nil {
+			if isSysErrNotEmpty(err) || os.IsNotExist(err) {
+				return sURLs.WithError(nil)
+			}
+			return sURLs.WithError(probe.NewError(err))
+		}
+	}
 	if mj.opts.isFake {
+		// Under a named S3 target the source bucket maps to a prefix,
+		// which the S3 client cannot remove as a bucket.
+		if target.URL.Type == objectStorage && mj.targetRoot.Path != "/" {
+			return sURLs.WithError(nil)
+		}
+		mj.preview("remove", mirrorMessage{
+			Target:     sURLs.TargetAlias + mirrorKey(target.URL, target.URL.Path),
+			TotalCount: mj.status.GetCounts(),
+			TotalSize:  mj.status.Get(),
+			EventTime:  event.Time,
+			EventType:  event.Type,
+		})
 		return sURLs.WithError(nil)
 	}
 
@@ -1173,19 +1204,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				if gone, err := mj.removalSourceGone(ctx, bucket, event.Path); !gone {
 					return mirrorURL.WithError(err)
 				}
-				if targetURL.Type == fileSystem {
-					target := mirrorURL.TargetContent
-					parent, err := openMirrorRemoval(mj.opts.localRoot, targetRoot.Path, bucket+"/", target, true)
-					if err != nil || parent == nil {
-						return mirrorURL.WithError(probe.NewError(err))
-					}
-					defer parent.Close()
-					if !mj.opts.isFake {
-						_, err = removeMirrorLocal(mj.opts.localRoot, parent, target)
-					}
-					return mirrorURL.WithError(probe.NewError(err))
-				}
-				return mj.doDeleteBucket(ctx, mirrorURL)
+				return mj.doDeleteBucket(ctx, mirrorURL, event, bucket)
 			}, 0)
 		}
 
@@ -1744,30 +1763,14 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 
 	// Check again on watch restarts, before bucket reconciliation or subscription.
 	srcRoot, dstRoot := srcClt.GetURL(), dstClt.GetURL()
-	var nestedTarget string
-	if isRemove || isOverwrite || isWatch || isActiveActive {
-		overlap, err := mirrorRootsOverlap(srcRoot, dstRoot)
-		if err != nil {
-			fatalIf(probe.NewError(err), "Unable to check mirror roots.")
-		}
-		if overlap {
-			fatalIf(errInvalidArgument(), "Mirror source and target roots must not overlap.")
-		}
-	} else {
-		prefix, within, err := mirrorRootPrefix(srcRoot, dstRoot)
-		if err != nil {
-			fatalIf(probe.NewError(err), "Unable to check mirror roots.")
-		}
-		if within && prefix == "" {
-			fatalIf(errInvalidArgument(), "Mirror source and target roots must not overlap at the same path. In-place mirroring is unsupported.")
-		}
-		if within && srcRoot.Type == fileSystem {
-			prefix, err = mirrorListedPrefix(srcRoot.Path, prefix)
-			if err != nil {
-				fatalIf(probe.NewError(err), "Unable to resolve nested mirror target.")
-			}
-		}
-		nestedTarget = prefix
+	nestedTarget, overlap, rootErr := mirrorRootOverlap(srcRoot, dstRoot)
+	fatalIf(probe.NewError(rootErr), "Unable to check mirror roots.")
+	if overlap && (nestedTarget == "" || isRemove || isOverwrite || isWatch || isActiveActive) {
+		fatalIf(errInvalidArgument(), "Mirror source and target roots must not overlap.")
+	}
+	if nestedTarget != "" && srcRoot.Type == fileSystem {
+		nestedTarget, rootErr = mirrorListedPrefix(srcRoot.Path, nestedTarget)
+		fatalIf(probe.NewError(rootErr), "Unable to resolve nested mirror target.")
 	}
 
 	// A named S3 source lists objects under that root, but ListBuckets

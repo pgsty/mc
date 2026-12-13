@@ -298,6 +298,11 @@ func mainFind(cliCtx *cli.Context) error {
 	matchPrefix := target.Path
 	if target.Type == objectStorage {
 		matchPrefix = filepath.ToSlash(args[0])
+		// newClient requires an alias for S3. A double slash with no
+		// bucket or object lists the site under alias/.
+		if target.Path == "//" {
+			matchPrefix = targetAlias + "/"
+		}
 	}
 	if sep := string(target.Separator); !strings.HasSuffix(matchPrefix, sep) {
 		matchPrefix += sep
