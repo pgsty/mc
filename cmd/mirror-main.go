@@ -311,6 +311,7 @@ type mirrorJob struct {
 	localSource            *os.Root // pinned for the lifetime of a filesystem watch
 	watchReady             chan struct{}
 	startup                mirrorInventory
+	watchTails             sync.Map // destination object path -> completion of the last queued task
 	watchNames             *mirrorNames
 	retainedBuckets        map[string]Client // populated before object workers start
 
@@ -964,6 +965,30 @@ func (mj *mirrorJob) sourceObjectGone(ctx context.Context, alias string, url Cli
 	return current == nil && err == nil, err
 }
 
+// queueWatchObject runs on the single watch reader. Register the previous
+// operation before dispatch: acquiring a mutex inside a worker would still
+// allow the later worker to win. The queue is unbuffered, so every predecessor
+// already has a worker and the chain is bounded by the number of workers.
+// Only an in-flight tail is retained for each exact path on this destination.
+func (mj *mirrorJob) queueWatchObject(target ClientURL, lock bool, fn func() URLs, size int64) {
+	if lock || target.Type == fileSystem {
+		// Lock changes must follow the data they protect. Local spellings
+		// may also alias one another, so preserve the existing full barrier.
+		mj.parallel.queueTaskWithBarrier(fn, size)
+		return
+	}
+	done := make(chan struct{})
+	prev, queued := mj.watchTails.Swap(target.Path, done)
+	mj.parallel.queueTask(func() URLs {
+		defer close(done)
+		defer mj.watchTails.CompareAndDelete(target.Path, done)
+		if queued {
+			<-prev.(chan struct{})
+		}
+		return fn()
+	}, size)
+}
+
 func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) {
 	targetAlias, _, _ := mustExpandAlias(mj.targetURL)
 	// Use the same root as the initial scan. A relative local argument
@@ -979,12 +1004,6 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 	var watchNorm mirrorNormNames
 	if mj.watchNames != nil {
 		watchNorm = mj.watchNames.remap
-	}
-	queue := mj.parallel.queueTask
-	if targetRoot.Type == fileSystem {
-		// Two event keys can resolve to one local entry. Check each spelling
-		// after the preceding local write has published its directory entry.
-		queue = mj.parallel.queueTaskWithBarrier
 	}
 	for _, event := range events {
 		lockEvent := isLockNotification(event.Type)
@@ -1190,14 +1209,11 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				}
 				mirrorURL.SourceContent.applyMetadataMtime()
 			}
-			enqueue := queue
 			size := mirrorURL.SourceContent.Size
 			if lockEvent {
-				// Complete the data copy before updating its lock, even with
-				// concurrent workers. Later versions must wait their turn too.
-				enqueue, size = mj.parallel.queueTaskWithBarrier, 0
+				size = 0
 			}
-			enqueue(func() URLs {
+			mj.queueWatchObject(*targetURL, lockEvent, func() URLs {
 				if err := guard(); err != nil {
 					mirrorURL.ErrorCond = differInLocalName
 					return mirrorURL.WithError(err)
@@ -1226,7 +1242,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			mirrorURL.TotalCount = mj.status.GetCounts()
 			mirrorURL.TotalSize = mj.status.Get()
 			if mirrorURL.TargetContent != nil && (mj.opts.isRemove || mj.opts.activeActive || mj.opts.isWatch) {
-				queue(func() URLs {
+				mj.queueWatchObject(*targetURL, false, func() URLs {
 					if err := guard(); err != nil {
 						mirrorURL.ErrorCond = differInLocalName
 						return mirrorURL.WithError(err)
