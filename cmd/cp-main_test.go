@@ -787,3 +787,26 @@ func TestCopyMoveReportsAllConflicts(t *testing.T) {
 		})
 	}
 }
+
+// A failed spelling comparison must not forget a conflict already reported.
+func TestCopyConflictAfterProbeFailure(t *testing.T) {
+	dst := t.TempDir()
+	// Exceed the filesystem component limit only when probing the pair.
+	name := strings.Repeat("x", 300)
+	var d copyDestinations
+	add := func(src, name string) (bool, error) {
+		return d.add(*newClientURL(filepath.Join(dst, src, name)), *newClientURL(filepath.Join(dst, name)))
+	}
+	if ok, err := add("a", name); !ok || err != nil {
+		t.Fatalf("first input: %t, %v", ok, err)
+	}
+	if ok, err := add("b", name); ok || err == nil {
+		t.Fatalf("missing first conflict: %t, %v", ok, err)
+	}
+	if ok, err := add("c", strings.ToUpper(name)); ok || err == nil || !strings.Contains(err.Error(), "cannot compare destinations") {
+		t.Fatalf("missing comparison failure: %t, %v", ok, err)
+	}
+	if ok, err := add("b", name); ok || err != nil {
+		t.Fatalf("repeated conflict: %t, %v", ok, err)
+	}
+}

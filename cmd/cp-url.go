@@ -398,7 +398,10 @@ func (d *copyDestinations) add(source, target ClientURL) (bool, error) {
 			same, err := probeLocalNames(key.parent, prev.name, name)
 			if err != nil {
 				for _, candidate := range d.seen[key] {
-					d.blocked[candidate.source] = nil
+					// Preserve the conflicts reported before this comparison failed.
+					if _, blocked := d.blocked[candidate.source]; !blocked {
+						d.blocked[candidate.source] = nil
+					}
 				}
 				return false, fmt.Errorf("cannot compare destinations %q and %q: %w", prev.name, target.Path, err)
 			}

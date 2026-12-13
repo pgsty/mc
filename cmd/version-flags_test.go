@@ -100,3 +100,37 @@ func TestVersionSourcePreflight(t *testing.T) {
 		}
 	}
 }
+
+// Some compatible stores accept literal empty segments in object names.
+func TestVersionDisplayTrailingSeparators(t *testing.T) {
+	for _, tc := range []struct{ key, want string }{
+		{"/bucket/sub/entry//", "entry//"},
+		{"/bucket//", "/"},
+		{"/bucket///", "//"},
+		{"/bucket//entry//", "entry//"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			key := tc.key
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Has("object-lock") {
+					_, _ = w.Write([]byte("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"))
+					return
+				}
+				if r.URL.Path != key || !r.URL.Query().Has("legal-hold") || r.URL.Query().Get("versionId") != "chosen" {
+					t.Errorf("unexpected object request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = w.Write([]byte("<LegalHold><Status>ON</Status></LegalHold>"))
+			}))
+			defer server.Close()
+			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "legalhold", "info", "--vid", "chosen", "b4"+key)
+			if r.exitCode != 0 || !bytes.Contains(r.stdout, []byte(`"key":"`+tc.want+`"`)) {
+				t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+			}
+		})
+	}
+	if got := versionDisplayKey("/bucket/sub/", "/bucket/sub/file"); got != "file" {
+		t.Fatalf("child: %q", got)
+	}
+}

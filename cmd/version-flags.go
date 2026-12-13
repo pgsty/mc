@@ -64,7 +64,13 @@ func objectListOptions(recursive, versions bool, at time.Time) ListOptions {
 // the target itself. Its children are still relative to the requested prefix.
 func versionDisplayKey(target, object string) string {
 	if target == object {
-		target = strings.TrimSuffix(target, "/")
+		// Split off the bucket first. The entire key may consist of slashes.
+		if strings.HasPrefix(object, "/") {
+			if _, key, ok := strings.Cut(object[1:], "/"); ok {
+				object = key
+			}
+		}
+		target = strings.TrimRight(object, "/")
 	}
 	prefix, _ := path.Split(target)
 	return strings.TrimPrefix(object, prefix)
