@@ -337,7 +337,7 @@ func runMirrorDeleteEvent(ctx context.Context, t *testing.T, source, target stri
 }
 
 func TestMirrorDeletePreservesExactKeyAndSSE(t *testing.T) {
-	for _, key := range []string{"prefix/", "object", "dir/space + 中文"} {
+	for _, key := range []string{"prefix/", "object", "dir/space + 中文", "literal%2Fpart+end"} {
 		for _, eventType := range []notification.EventType{notification.ObjectRemovedDelete, notification.ObjectRemovedDeleteMarkerCreated, notification.ILMDelMarkerExpirationDelete} {
 			t.Run(key+"/"+string(eventType), func(t *testing.T) {
 				var heads atomic.Int32
@@ -370,7 +370,7 @@ func TestMirrorDeletePreservesExactKeyAndSSE(t *testing.T) {
 				// The S3 listen API supplies raw keys. Use the real notification conversion.
 				var info notification.Info
 				raw, err := json.Marshal(map[string]any{"Records": []any{map[string]any{
-					"eventName": eventType, "s3": map[string]any{
+					"eventSource": "minio:s3", "eventName": eventType, "s3": map[string]any{
 						"bucket": map[string]string{"name": "bucket"}, "object": map[string]string{"key": key},
 					},
 				}}})
@@ -394,6 +394,61 @@ func TestMirrorDeletePreservesExactKeyAndSSE(t *testing.T) {
 					t.Fatalf("HEAD count=%d error=%v", heads.Load(), result.Error)
 				}
 			})
+		}
+	}
+}
+
+func TestMirrorWatchLiteralKey(t *testing.T) {
+	const key = "literal%2Fpart+end"
+	const body = "new data"
+	dir := t.TempDir()
+	decoy := filepath.Join(dir, "literal", "part end")
+	if err := os.Mkdir(filepath.Dir(decoy), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(decoy, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var deleted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bucket/"+key {
+			t.Errorf("wrong source key %q", r.URL.Path)
+		}
+		if deleted.Load() {
+			w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		if r.Method == http.MethodGet {
+			io.WriteString(w, body)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("MC_HOST_mirrortest", "http://access:secret@"+strings.TrimPrefix(server.URL, "http://"))
+	t.Setenv("MC_REGION", "us-east-1")
+	client := S3Client{targetURL: newClientURL(server.URL)}
+	var record notification.Event
+	record.EventSource = "minio:s3"
+	record.EventTime = time.Unix(1, 0).UTC().Format(time.RFC3339)
+	record.S3.Bucket.Name = "bucket"
+	record.S3.Object.Key = key
+	record.S3.Object.Size = int64(len(body))
+	for _, action := range []notification.EventType{notification.ObjectCreatedPut, notification.ObjectRemovedDelete} {
+		deleted.Store(action == notification.ObjectRemovedDelete)
+		record.EventName = string(action)
+		e := client.notificationToEventsInfo(notification.Info{Records: []notification.Event{record}})[0]
+		res := runMirrorDeleteEvent(t.Context(), t, "mirrortest/bucket", dir, e, mirrorOptions{isWatch: true, isOverwrite: true})
+		if res.Error != nil {
+			t.Fatal(res.Error)
+		}
+		if data, err := os.ReadFile(decoy); err != nil || string(data) != "keep" {
+			t.Fatalf("%s changed the unrelated file: %q %v", action, data, err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, key))
+		if deleted.Load() && !os.IsNotExist(err) || !deleted.Load() && (err != nil || string(data) != body) {
+			t.Fatalf("%s on literal key: %q %v", action, data, err)
 		}
 	}
 }
@@ -496,6 +551,7 @@ func TestMirrorFailureStatus(t *testing.T) {
 	}{
 		{name: "copy denied", err: PathInsufficientPermission{}, wantError: true},
 		{name: "remove denied", err: PathInsufficientPermission{}, remove: true, wantError: true},
+		{name: "replay denied", err: fmt.Errorf("%w: denied", errMirrorReplayAccess), remove: true, wantError: true},
 		{name: "listing denied cancels", err: PathInsufficientPermission{}, listing: true, wantCancel: true, wantError: true},
 		{name: "skip listing denial", err: PathInsufficientPermission{}, listing: true, skipErrors: true, wantError: true},
 		{name: "other failure cancels", err: errors.New("transfer failed"), wantCancel: true, wantError: true},

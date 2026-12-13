@@ -188,6 +188,9 @@ NOTES:
   When mirroring an S3 bucket or prefix to S3, include a bucket in the target path.
   The source cannot be inside the target. A copy-only mirror skips a target subtree inside the source.
   With --overwrite, --remove, --watch or --active-active, the roots must not overlap.
+  For reciprocal --active-active deletes, upgrade both mcli and SILO sites. Destination
+  credentials need s3:DeleteObject and s3:ReplicateDelete on the mirrored keys.
+  Older servers rely on the User-Agent reaching them intact. Use one pair of sites per key.
   Retrying a local download reclaims abandoned, marked staging files in visited directories and copies the object again.
   A .mcli-replace-<UUID> directory that is empty or contains only an empty restore-target marker is left in place.
   Older clients left unmarked UUID-named files. Confirm their origin before removing them manually.
@@ -594,9 +597,15 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 	}
 	// The factory keys SDK clients by app info. Select the removal identity
 	// before lookup so ordinary requests keep their own User-Agent.
+	replay := mj.opts.activeActive && mj.sourceRoot.Type == objectStorage
+	sourceAlias := sURLs.SourceAlias
+	if replay && sourceAlias == "" {
+		// Initial --remove inventory has no source entry for target-only keys.
+		sourceAlias, _, _ = mustExpandAlias(mj.sourceURL)
+	}
 	config.AppName = uaMirrorAppName
-	if sURLs.SourceAlias != "" {
-		config.AppName += ":" + sURLs.SourceAlias
+	if sourceAlias != "" {
+		config.AppName += ":" + sourceAlias
 	}
 	clnt, pErr := S3New(config)
 	if pErr != nil {
@@ -604,6 +613,17 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 	}
 	if err := mj.checkRetainedRemoval(ctx, &sURLs.TargetContent.URL); err != nil {
 		return sURLs.WithError(err)
+	}
+	if replay {
+		dst, ok := clnt.(*S3Client)
+		if !ok {
+			return sURLs.WithError(errInvalidArgument())
+		}
+		removed, err := dst.removeMirrorReplay(ctx, config.AppName)
+		if removed {
+			mj.status.PrintMsg(msg)
+		}
+		return sURLs.WithError(probe.NewError(err))
 	}
 	contentCh := make(chan *ClientContent, 1)
 	contentCh <- &ClientContent{URL: *newClientURL(sURLs.TargetContent.URL.Path)}
@@ -807,7 +827,9 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 
 		if sURLs.Error != nil {
 			var ignoreErr bool
-			_, permissionDenied := sURLs.Error.ToGoError().(PathInsufficientPermission)
+			cause := sURLs.Error.ToGoError()
+			_, permissionDenied := cause.(PathInsufficientPermission)
+			permissionDenied = permissionDenied || errors.Is(cause, errMirrorReplayAccess)
 			// Listing and watcher failures must retain cancellation/retry;
 			// only per-object permission errors can continue the current scan.
 			permissionDenied = permissionDenied && (sURLs.SourceContent != nil || sURLs.TargetContent != nil)
@@ -1164,8 +1186,12 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				return mj.doMirrorWatch(ctx, tgtSSE, mirrorURL, event)
 			}, size)
 		} else if deleteEvent {
-			if targetAlias != "" && strings.Contains(event.UserAgent, uaMirrorAppName+":"+targetAlias) {
-				// Ignore delete cascading delete events if cyclical.
+			skip, err := event.skipMirrorDelete(targetAlias, mj.opts.activeActive)
+			if err != nil {
+				mj.statusCh <- URLs{Error: probe.NewError(err)}
+				continue
+			}
+			if skip {
 				continue
 			}
 			mirrorURL := URLs{

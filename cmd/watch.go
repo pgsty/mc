@@ -29,6 +29,7 @@ import (
 // EventInfo contains the information of the event that occurred and the source
 // IP:PORT of the client which triggerred the event.
 type EventInfo struct {
+	mirrorReplay string    // live SILO delete provenance, never object metadata
 	objectTime   time.Time // timestamp of the data, distinct from notification time
 	VersionID    string
 	Time         string

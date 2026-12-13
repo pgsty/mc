@@ -21,6 +21,10 @@ import "testing"
 
 // Tests valid host URL functionality.
 func TestParseEnvURLStr(t *testing.T) {
+	// Parsing registers fixture values for output redaction. Keep them
+	// out of unrelated trace tests, including shuffled and focused runs.
+	t.Cleanup(resetSecretRegistryForTest)
+
 	testCases := []struct {
 		hostURL      string
 		accessKey    string

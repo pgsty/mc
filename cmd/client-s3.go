@@ -45,6 +45,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/env"
 
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio-go/v7/pkg/lifecycle"
 	"github.com/minio/minio-go/v7/pkg/notification"
@@ -64,6 +65,7 @@ type S3Client struct {
 	sync.Mutex
 	targetURL    *ClientURL
 	api          *minio.Client
+	creds        *credentials.Credentials
 	virtualStyle bool
 }
 
@@ -218,7 +220,13 @@ var useTrailingHeaders atomic.Bool
 
 // newFactory encloses New function with client cache.
 func newFactory() func(config *Config) (Client, *probe.Error) {
-	var cache clientCache[*minio.Client]
+	// Preserve the same refreshing provider for requests that need
+	// extra signed headers and the SDK calls that discover their region.
+	type session struct {
+		api   *minio.Client
+		creds *credentials.Credentials
+	}
+	var cache clientCache[session]
 
 	// Return New function.
 	return func(config *Config) (Client, *probe.Error) {
@@ -247,7 +255,7 @@ func newFactory() func(config *Config) (Client, *probe.Error) {
 		if err != nil {
 			return nil, err
 		}
-		api, err := cache.get(&settings, func() (*minio.Client, *probe.Error) {
+		shared, err := cache.get(&settings, func() (session, *probe.Error) {
 			transport, creds := settings.transportAndCredentials()
 
 			options := minio.Options{
@@ -261,7 +269,7 @@ func newFactory() func(config *Config) (Client, *probe.Error) {
 
 			api, e := minio.New(hostName, &options)
 			if e != nil {
-				return nil, probe.NewError(e)
+				return session{}, probe.NewError(e)
 			}
 
 			// If Amazon Accelerated URL is requested enable it.
@@ -271,14 +279,14 @@ func newFactory() func(config *Config) (Client, *probe.Error) {
 
 			// Set app info.
 			api.SetAppInfo(settings.key.appName, settings.key.appVersion)
-			return api, nil
+			return session{api: api, creds: creds}, nil
 		})
 		if err != nil {
 			return nil, err
 		}
 
 		// Store the new api object.
-		s3Clnt.api = api
+		s3Clnt.api, s3Clnt.creds = shared.api, shared.creds
 
 		return s3Clnt, nil
 	}
@@ -750,8 +758,9 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 	for i, record := range ninfo.Records {
 		bucketName := record.S3.Bucket.Name
 		var key string
-		// Unescape only if needed, look for URL encoded content.
-		if strings.Contains(record.S3.Object.Key, "%2F") {
+		// SILO live events carry literal keys. Decoding "%2F" a second
+		// time could turn a removal into a delete of a different object.
+		if record.EventSource != "minio:s3" && strings.Contains(record.S3.Object.Key, "%2F") {
 			var e error
 			key, e = url.QueryUnescape(record.S3.Object.Key)
 			if e != nil {
@@ -829,6 +838,7 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 		// ListObjects' millisecond precision, without changing watch output
 		// or assuming any time encoding for AWS's opaque sequencers.
 		if record.EventSource == "minio:s3" {
+			eventsInfo[i].mirrorReplay = record.ResponseElements[mirrorReplayHeader]
 			if ns, err := strconv.ParseInt(record.S3.Object.Sequencer, 16, 64); err == nil && ns > 0 {
 				eventsInfo[i].objectTime = time.Unix(0, ns).UTC().Truncate(time.Millisecond)
 			}
