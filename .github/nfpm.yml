@@ -24,32 +24,68 @@ contents:
     dst: /usr/share/licenses/mcli/LICENSE
     type: license
     packager: rpm
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: LICENSE
     dst: /usr/share/licenses/mcli/LICENSE
     packager: deb
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: LICENSE
     dst: /usr/share/licenses/mcli/LICENSE
     packager: apk
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: NOTICE
     dst: /usr/share/doc/mcli/NOTICE
     type: doc
     packager: rpm
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: NOTICE
     dst: /usr/share/doc/mcli/NOTICE
     packager: deb
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: NOTICE
     dst: /usr/share/doc/mcli/NOTICE
     packager: apk
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: CREDITS
     dst: /usr/share/doc/mcli/CREDITS
     type: doc
     packager: rpm
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: CREDITS
     dst: /usr/share/doc/mcli/CREDITS
     packager: deb
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: CREDITS
     dst: /usr/share/doc/mcli/CREDITS
     packager: apk
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
 
 rpm:
   group: Applications/File
