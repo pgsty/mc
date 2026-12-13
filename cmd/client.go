@@ -64,6 +64,7 @@ type GetOptions struct {
 
 // PutOptions holds options for PUT operation
 type PutOptions struct {
+	mirrorReplay          *mirrorWrite
 	mirrorLocal           *mirrorPublication
 	metadata              map[string]string
 	sse                   encrypt.ServerSide
@@ -125,6 +126,7 @@ type ListOptions struct {
 
 // CopyOptions holds options for copying operation
 type CopyOptions struct {
+	mirrorReplay     *mirrorWrite
 	mirrorLocal      *mirrorPublication
 	versionID        string
 	size             int64

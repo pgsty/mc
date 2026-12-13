@@ -839,6 +839,12 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 		// or assuming any time encoding for AWS's opaque sequencers.
 		if record.EventSource == "minio:s3" {
 			eventsInfo[i].mirrorReplay = record.ResponseElements[mirrorReplayHeader]
+			switch notification.EventType(record.EventName) {
+			case notification.ObjectCreatedPut, notification.ObjectCreatedCopy, notification.ObjectCreatedCompleteMultipartUpload, notification.ObjectCreatedPost:
+				if record.S3.Object.VersionID != "null" {
+					eventsInfo[i].dataVersion = record.S3.Object.VersionID
+				}
+			}
 			if ns, err := strconv.ParseInt(record.S3.Object.Sequencer, 16, 64); err == nil && ns > 0 {
 				eventsInfo[i].objectTime = time.Unix(0, ns).UTC().Truncate(time.Millisecond)
 			}
@@ -1055,20 +1061,26 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 	destOpts.UserMetadata = metadata
 	destOpts.ReplaceMetadata = len(metadata) > 0
 
-	var e error
+	api, e := c.writeAPI(ctx, dstBucket, opts.mirrorReplay)
+	if e != nil {
+		return probe.NewError(e)
+	}
 	if useMultipartCopy(opts.size, opts.disableMultipart) {
 		// ComposeObject's internal HEAD omits tag values and strips user
 		// header prefixes. Always use the complete set supplied by the caller.
 		destOpts.ReplaceMetadata = true
 		destOpts.ReplaceTags = true
-		_, e = c.api.ComposeObject(ctx, destOpts, srcOpts)
+		_, e = api.ComposeObject(ctx, destOpts, srcOpts)
 	} else {
-		_, e = c.api.CopyObject(ctx, destOpts, srcOpts)
+		_, e = api.CopyObject(ctx, destOpts, srcOpts)
 	}
 
 	if e != nil {
 		errResponse := minio.ToErrorResponse(e)
 		if errResponse.Code == "AccessDenied" {
+			if opts.mirrorReplay != nil {
+				return probe.NewError(fmt.Errorf("%w: %w", errMirrorWriteAccess, e))
+			}
 			return probe.NewError(PathInsufficientPermission{
 				Path: c.targetURL.String(),
 			})
@@ -1212,7 +1224,11 @@ func (c *S3Client) Put(ctx context.Context, reader io.Reader, size int64, progre
 		opts.SetMatchETagExcept("*")
 	}
 
-	ui, e := c.api.PutObject(ctx, bucket, object, reader, size, opts)
+	api, e := c.writeAPI(ctx, bucket, putOpts.mirrorReplay)
+	if e != nil {
+		return 0, probe.NewError(e)
+	}
+	ui, e := api.PutObject(ctx, bucket, object, reader, size, opts)
 	if e != nil {
 		errResponse := minio.ToErrorResponse(e)
 		if errResponse.Code == "UnexpectedEOF" || e == io.EOF {
@@ -1222,6 +1238,9 @@ func (c *S3Client) Put(ctx context.Context, reader io.Reader, size int64, progre
 			})
 		}
 		if errResponse.Code == "AccessDenied" {
+			if putOpts.mirrorReplay != nil {
+				return ui.Size, probe.NewError(fmt.Errorf("%w: %w", errMirrorWriteAccess, e))
+			}
 			return ui.Size, probe.NewError(PathInsufficientPermission{
 				Path: c.targetURL.String(),
 			})

@@ -188,9 +188,12 @@ NOTES:
   When mirroring an S3 bucket or prefix to S3, include a bucket in the target path.
   The source cannot be inside the target. A copy-only mirror skips a target subtree inside the source.
   With --overwrite, --remove, --watch or --active-active, the roots must not overlap.
-  For reciprocal --active-active deletes, upgrade both mcli and SILO sites. Destination
-  credentials need s3:DeleteObject and s3:ReplicateDelete on the mirrored keys.
-  Older servers rely on the User-Agent reaching them intact. Use one pair of sites per key.
+  For reciprocal --active-active mirrors, stop both jobs and upgrade both SILO sites
+  and both clients together. In addition to normal read/write/delete permissions,
+  grant s3:ReplicateObject and s3:ReplicateDelete on the destination keys.
+  Use one pair per key. Same-alias roots require SILO write origin support and
+  source HEAD Bucket access. Versioned server-side copies read a pinned source version.
+  Older servers may miss user copies or add versions, especially in mixed deployments.
   Retrying a local download reclaims abandoned, marked staging files in visited directories and copies the object again.
   A .mcli-replace-<UUID> directory that is empty or contains only an empty restore-target marker is left in place.
   Older clients left unmarked UUID-named files. Confirm their origin before removing them manually.
@@ -307,6 +310,7 @@ type mirrorJob struct {
 	sourceRoot, targetRoot ClientURL
 	localSource            *os.Root // pinned for the lifetime of a filesystem watch
 	watchReady             chan struct{}
+	startup                mirrorInventory
 	watchNames             *mirrorNames
 	retainedBuckets        map[string]Client // populated before object workers start
 
@@ -750,10 +754,21 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	sURLs.checksum = mj.opts.checksum
 	sURLs.DisableMultipart = mj.opts.disableMultipart
 
+	var replay *mirrorWrite
 	transfer := func() URLs {
+		// A retry must not acknowledge the source of a failed attempt.
+		if mj.opts.activeActive && sourceURL.Type == objectStorage && targetURL.Type == objectStorage {
+			replay = &mirrorWrite{}
+			if event.Type == "" {
+				replay.inventory = &mj.startup
+			}
+		}
 		start := time.Now()
-		result := uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
+		result := uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorReplay: replay, mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
 		if result.Error == nil {
+			if replay != nil && replay.receipt != nil {
+				replay.receipt.copied.Store(true)
+			}
 			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(length)}).Observe(float64(time.Since(start).Milliseconds()))
 			if !mj.opts.isSummary && globalJSON {
 				mj.status.PrintMsg(msg)
@@ -774,6 +789,11 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 			})
 		}
 		ret = transfer()
+		// Pre-commit errors (including failed parts) can be retried. A
+		// lost commit response must not create another protected version.
+		if replay != nil && replay.commitSent.Load() {
+			rm.cancelRetry()
+		}
 		return ret.Error
 	})
 
@@ -829,7 +849,7 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 			var ignoreErr bool
 			cause := sURLs.Error.ToGoError()
 			_, permissionDenied := cause.(PathInsufficientPermission)
-			permissionDenied = permissionDenied || errors.Is(cause, errMirrorReplayAccess)
+			permissionDenied = permissionDenied || errors.Is(cause, errMirrorReplayAccess) || errors.Is(cause, errMirrorWriteAccess)
 			// Listing and watcher failures must retain cancellation/retry;
 			// only per-object permission errors can continue the current scan.
 			permissionDenied = permissionDenied && (sURLs.SourceContent != nil || sURLs.TargetContent != nil)
@@ -1153,17 +1173,16 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				DisableMultipart: mj.opts.disableMultipart,
 				encKeyDB:         mj.opts.encKeyDB,
 			}
-			// A replica marker describes the data upload, not subsequent
-			// changes to this version's legal hold or retention.
-			if mj.opts.activeActive && !lockEvent &&
-				event.Type != notification.ObjectCreatedCopy &&
-				event.Type != notification.ObjectCreatedCompleteMultipartUpload &&
-				(getSourceModTimeKey(mirrorURL.SourceContent.Metadata) != "" ||
-					getSourceModTimeKey(mirrorURL.SourceContent.UserMetadata) != "") {
-				// If source has active-active attributes, it means that the
-				// object was uploaded by "mc mirror", hence ignore the event
-				// to avoid copying it.
-				continue
+			// Lock mutations are separate operations on a specific version.
+			if mj.opts.activeActive && !lockEvent && targetRoot.Type == objectStorage {
+				skip, err := event.skipMirrorWrite(mirrorURL.SourceContent)
+				if err != nil {
+					mj.statusCh <- URLs{Error: probe.NewError(err)}
+					continue
+				}
+				if skip {
+					continue
+				}
 			}
 			if mj.opts.activeActive && !lockEvent {
 				if !event.objectTime.IsZero() {
@@ -1256,15 +1275,40 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 	}
 }
 
-// this goroutine will watch for notifications, and add modified objects to the queue
+// Only retain pending notifications, never the entire bucket. Once the
+// bounded queue fills the normal watch channel provides backpressure.
+// Keep servicing watcher errors even while the baseline is in progress.
 func (mj *mirrorJob) watchMirror(ctx context.Context) {
 	defer mj.watcher.Stop()
-
+	var ready <-chan struct{}
+	if mj.opts.activeActive && mj.sourceRoot.Type == objectStorage && mj.targetRoot.Type == objectStorage {
+		ready = mj.watchReady
+	}
+	var pending []EventInfo
+	eventsCh := mj.watcher.Events()
 	for {
 		select {
-		case events, ok := <-mj.watcher.Events():
+		case <-ready:
+			ready = nil
+			eventsCh = mj.watcher.Events()
+			pending = mj.startup.remaining(pending)
+			if len(pending) != 0 {
+				mj.watchMirrorEvents(ctx, pending)
+				pending = nil
+			}
+		case events, ok := <-eventsCh:
 			if !ok {
 				return
+			}
+			if ready != nil {
+				for _, ev := range events {
+					mj.startup.track(ev)
+				}
+				pending = append(pending, events...)
+				if len(pending) >= 1024 {
+					eventsCh = nil
+				}
+				continue
 			}
 			mj.watchMirrorEvents(ctx, events)
 		case err, ok := <-mj.watcher.Errors():
@@ -1831,6 +1875,17 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 	// preserve is also expected to be overwritten if necessary
 	isMetadata := cli.Bool("a") || isWatch || len(userMetadata) > 0
 	isFake := cli.Bool("fake") || cli.Bool("dry-run")
+	if isActiveActive && !isFake && srcRoot.Type == objectStorage && dstRoot.Type == objectStorage {
+		srcAlias, _, _ := mustExpandAlias(srcURL)
+		dstAlias, _, _ := mustExpandAlias(dstURL)
+		if srcAlias == dstAlias {
+			s3, ok := srcClt.(*S3Client)
+			if !ok {
+				fatalIf(errInvalidArgument(), "Cannot verify active-active write origin.")
+			}
+			fatalIf(probe.NewError(s3.checkMirrorWriteOrigin(ctx)), "Same-alias active-active mirrors require SILO write origin support.")
+		}
+	}
 
 	mopts := mirrorOptions{
 		nestedTarget:          nestedTarget,
