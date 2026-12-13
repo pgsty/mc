@@ -43,22 +43,34 @@ func TestPublishWriteHeaders(t *testing.T) {
 		name                string
 		copy, multi, create bool
 		sse                 encrypt.ServerSide
+		replay              *mirrorWrite
 	}{
-		{"regular PUT", false, false, false, nil},
-		{"create PUT", false, false, true, nil},
-		{"create multipart", false, true, true, nil},
-		{"create encrypted multipart", false, true, true, customer},
-		{"regular copy", true, false, false, nil},
-		{"create copy", true, false, true, nil},
-		{"create multipart copy", true, true, true, nil},
-		{"create encrypted multipart copy", true, true, true, customer},
-		{"conflicting multipart copy", true, true, true, nil},
+		{"regular PUT", false, false, false, nil, nil},
+		{"create PUT", false, false, true, nil, nil},
+		{"create multipart", false, true, true, nil, nil},
+		{"create encrypted multipart", false, true, true, customer, nil},
+		{"regular copy", true, false, false, nil, nil},
+		{"create copy", true, false, true, nil, nil},
+		{"create multipart copy", true, true, true, nil, nil},
+		{"create encrypted multipart copy", true, true, true, customer, nil},
+		{"conflicting multipart copy", true, true, true, nil, nil},
+		{"active create PUT", false, false, true, nil, &mirrorWrite{}},
+		{"active create multipart", false, true, true, nil, &mirrorWrite{}},
+		{"active create copy", true, false, true, nil, &mirrorWrite{}},
+		{"active conflicting multipart copy", true, true, true, nil, &mirrorWrite{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conflict := tc.name == "conflicting multipart copy"
+			conflict := strings.HasSuffix(tc.name, "conflicting multipart copy")
 			var starts, parts, publishes, aborts atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
+				// A one-sided active-active inventory entry requires both
+				// the creation condition and the signed operation origin.
+				replay := tc.replay != nil && (r.Method == http.MethodPut || r.Method == http.MethodPost) && !q.Has("partNumber")
+				if (r.Header.Get(mirrorReplayHeader) == mirrorReplayActive) != replay ||
+					strings.Contains(r.Header.Get("Authorization"), mirrorReplayHeader) != replay {
+					t.Errorf("%s %s: wrong signed mirror origin", r.Method, r.URL)
+				}
 				if r.Method == http.MethodDelete {
 					if !conflict || r.URL.Path != "/archive/dst" || q.Get("uploadId") != "mine" {
 						t.Errorf("unexpected abort of %s", r.URL)
@@ -121,17 +133,20 @@ func TestPublishWriteHeaders(t *testing.T) {
 				if tc.multi {
 					size = 64 << 20
 				}
-				perr = c.Copy(t.Context(), "/source/src", CopyOptions{ifNotExists: tc.create, size: size, tgtSSE: tc.sse}, nil)
+				perr = c.Copy(t.Context(), "/source/src", CopyOptions{mirrorReplay: tc.replay, ifNotExists: tc.create, size: size, tgtSSE: tc.sse}, nil)
 			} else {
 				size := 32
 				if tc.multi {
 					size = 5<<20 + 1
 				}
 				body := bytes.NewReader(make([]byte, size))
-				_, perr = c.Put(t.Context(), body, int64(size), nil, PutOptions{ifNotExists: tc.create, sse: tc.sse, multipartSize: 5 << 20})
+				_, perr = c.Put(t.Context(), body, int64(size), nil, PutOptions{mirrorReplay: tc.replay, ifNotExists: tc.create, sse: tc.sse, multipartSize: 5 << 20})
 			}
 			if (perr != nil) != conflict || (aborts.Load() == 1) != conflict {
 				t.Fatalf("got error %v and %d aborts, conflict %t", perr, aborts.Load(), conflict)
+			}
+			if tc.replay != nil && !tc.replay.commitSent.Load() {
+				t.Error("attempted commit must prevent unconditional retries")
 			}
 			if publishes.Load() != 1 || (starts.Load() == 1) != tc.multi || (parts.Load() > 0) != tc.multi {
 				t.Errorf("starts %d, parts %d, publishes %d", starts.Load(), parts.Load(), publishes.Load())
