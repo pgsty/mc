@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 )
@@ -163,5 +164,65 @@ func TestMultipartCopySourceShrankToZero(t *testing.T) {
 	err = c.Copy(t.Context(), "/source/src", CopyOptions{ifNotExists: true, size: 64 << 20}, nil)
 	if err == nil || !strings.Contains(err.ToGoError().Error(), "source changed") || heads.Load() != 1 || writes.Load() != 0 {
 		t.Fatalf("got %v, %d source HEADs and %d unexpected writes", err, heads.Load(), writes.Load())
+	}
+}
+
+// The destination must affirm support on the HEAD miss for this transfer.
+// An unrecognized hint must not silently opt an older endpoint into COPY.
+func TestMirrorCreateOnlyCopyCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		hint     []string
+		wantCopy bool
+	}{
+		{"old", nil, false},
+		{"supported", []string{"*"}, true},
+		{"future", []string{"unknown"}, false},
+		{"ambiguous", []string{"*", "*"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var heads, reads, writes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodHead && (r.URL.Path == "/source/" || r.URL.Path == "/target/"):
+					w.WriteHeader(http.StatusOK)
+				case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+					contents := ""
+					if strings.HasPrefix(r.URL.Path, "/source") {
+						contents = "<Contents><Key>doc</Key><LastModified>2026-01-01T00:00:00Z</LastModified><Size>4</Size></Contents>"
+					}
+					fmt.Fprintf(w, "<ListBucketResult>%s</ListBucketResult>", contents)
+				case r.Method == http.MethodHead && r.URL.Path == "/target/doc":
+					heads.Add(1)
+					for _, v := range tc.hint {
+						w.Header().Add("X-Silo-Copy-If-None-Match", v)
+					}
+					w.Header().Set("X-Minio-Error-Code", "NoSuchKey")
+					w.WriteHeader(http.StatusNotFound)
+				case r.Method == http.MethodGet && r.URL.Path == "/source/doc":
+					reads.Add(1)
+					http.ServeContent(w, r, "doc", time.Unix(100, 0), strings.NewReader("body"))
+				case r.Method == http.MethodPut && r.URL.Path == "/target/doc":
+					writes.Add(1)
+					_, _ = io.Copy(io.Discard, r.Body)
+					copying := r.Header.Get("X-Amz-Copy-Source") != ""
+					if copying != tc.wantCopy || r.Header.Get("If-None-Match") != "*" {
+						t.Errorf("copy=%v, destination condition %q", copying, r.Header.Get("If-None-Match"))
+					}
+					w.Header().Set("ETag", "\"written\"")
+					if copying {
+						fmt.Fprint(w, "<CopyObjectResult><ETag>written</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>")
+					}
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			res := runCLI(t, srv.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "b4/source/", "b4/target/")
+			if res.exitCode != 0 || heads.Load() != 1 || (reads.Load() == 0) != tc.wantCopy || writes.Load() != 1 {
+				t.Fatalf("heads=%d reads=%d writes=%d exit=%d stdout=%s stderr=%s", heads.Load(), reads.Load(), writes.Load(), res.exitCode, res.stdout, res.stderr)
+			}
+		})
 	}
 }

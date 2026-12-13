@@ -742,6 +742,9 @@ func (mj *mirrorJob) doMirrorWatch(ctx context.Context, tgtSSE encrypt.ServerSid
 		return mj.mirrorLockEvent(ctx, sURLs, event)
 	}
 	if !mj.opts.isOverwrite && !mj.opts.activeActive {
+		if sURLs.TargetContent.URL.Type == objectStorage && sURLs.SourceAlias == sURLs.TargetAlias {
+			ctx = probeCopyCondition(ctx)
+		}
 		if err := mj.checkCreateTarget(ctx, sURLs, tgtSSE, true); err != nil {
 			return sURLs.WithError(err)
 		}
@@ -790,6 +793,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	// Keep the exact check for older servers that ignore COPY conditions
 	// and for previews that never issue a write. Watch already checked it.
 	if createOnly && event.Type == "" && (sourceAlias == targetAlias || mj.opts.isFake) {
+		ctx = probeCopyCondition(ctx)
 		sse := getSSE(targetAlias+targetURL.Path, mj.opts.encKeyDB[targetAlias])
 		if err := mj.checkCreateTarget(ctx, sURLs, sse, false); err != nil {
 			return sURLs.WithError(err)

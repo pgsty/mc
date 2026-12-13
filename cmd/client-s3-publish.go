@@ -58,6 +58,20 @@ func (h publishHeaders) Marshal(header http.Header) {
 	}
 }
 
+// A successful HEAD miss proves absence only at the instant of the check.
+// Keep the destination's COPY capability with that one transfer. A different
+// endpoint (or even a later job on the same alias) may be an older server.
+type copyConditionKey struct{}
+
+func probeCopyCondition(ctx context.Context) context.Context {
+	return context.WithValue(ctx, copyConditionKey{}, new(atomic.Bool))
+}
+
+func supportsConditionalCopy(ctx context.Context) bool {
+	supported, ok := ctx.Value(copyConditionKey{}).(*atomic.Bool)
+	return ok && supported.Load()
+}
+
 // ComposeObject does not return its upload ID on error or abort failed
 // copies. Remember only the ID used by this call's own part or completion
 // requests. Listing by key could abort another writer's concurrent upload.
@@ -71,6 +85,18 @@ type copyUpload struct {
 type copyUploadTransport struct{ http.RoundTripper }
 
 func (tr copyUploadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodHead {
+		if supported, ok := req.Context().Value(copyConditionKey{}).(*atomic.Bool); ok {
+			resp, err := tr.RoundTripper.RoundTrip(req)
+			known := false
+			if err == nil && resp.StatusCode == http.StatusNotFound {
+				values := resp.Header.Values("X-Silo-Copy-If-None-Match")
+				known = len(values) == 1 && values[0] == "*"
+			}
+			supported.Store(known)
+			return resp, err
+		}
+	}
 	if req.Method == http.MethodPut || req.Method == http.MethodPost {
 		if upload, ok := req.Context().Value(copyUploadKey{}).(*copyUpload); ok && upload.id.Load() == nil {
 			if id := req.URL.Query().Get("uploadId"); id != "" {
