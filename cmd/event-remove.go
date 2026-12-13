@@ -60,7 +60,8 @@ var eventRemoveCmd = cli.Command{
   {{.HelpName}} - {{.Usage}}
 
 USAGE:
-  {{.HelpName}} TARGET [ARN] [FLAGS]
+  {{.HelpName}} TARGET ARN [FLAGS]
+  {{.HelpName}} TARGET --force
 
 FLAGS:
   {{range .VisibleFlags}}{{.}}
@@ -74,14 +75,21 @@ EXAMPLES:
 `,
 }
 
-// checkEventRemoveSyntax - validate all the passed arguments
-func checkEventRemoveSyntax(ctx *cli.Context) {
-	if len(ctx.Args()) == 0 || len(ctx.Args()) > 2 {
-		showCommandHelpAndExit(ctx, 1) // last argument is exit code
+// A missing or empty selector must never broaden the removal to all rules.
+func validateEventRemoveScope(ctx *cli.Context) error {
+	if ctx.Bool("force") {
+		if ctx.NArg() != 1 || ctx.IsSet("event") || ctx.IsSet("prefix") || ctx.IsSet("suffix") {
+			return errors.New("--force removes all notifications and cannot be combined with an ARN or filters")
+		}
+		return nil
 	}
-	if len(ctx.Args()) == 1 && !ctx.Bool("force") {
-		fatalIf(probe.NewError(errors.New("")), "--force flag needs to be passed to remove all bucket notifications.")
+	if ctx.NArg() != 2 || ctx.Args().Get(1) == "" {
+		return errors.New("specify a non-empty ARN or use --force to remove all bucket notifications")
 	}
+	if ctx.IsSet("event") && ctx.String("event") == "" {
+		return errors.New("--event cannot be empty")
+	}
+	return nil
 }
 
 // eventRemoveMessage container
@@ -109,15 +117,13 @@ func mainEventRemove(cliCtx *cli.Context) error {
 
 	console.SetColor("Event", color.New(color.FgGreen, color.Bold))
 
-	checkEventRemoveSyntax(cliCtx)
-
-	args := cliCtx.Args()
-	path := args.Get(0)
-
-	arn := ""
-	if len(args) == 2 {
-		arn = args.Get(1)
+	if cliCtx.NArg() == 0 || cliCtx.NArg() > 2 {
+		showCommandHelpAndExit(cliCtx, 1)
 	}
+	if err := validateEventRemoveScope(cliCtx); err != nil {
+		fatalIf(probe.NewError(err), "Invalid notification removal options.")
+	}
+	path, arn := cliCtx.Args().Get(0), cliCtx.Args().Get(1)
 
 	client, err := newClient(path)
 	if err != nil {
@@ -129,12 +135,11 @@ func mainEventRemove(cliCtx *cli.Context) error {
 		fatalIf(errDummy().Trace(), "The provided url doesn't point to a S3 server.")
 	}
 
-	// flags for the attributes of the even
-	event := cliCtx.String("event")
-	prefix := cliCtx.String("prefix")
-	suffix := cliCtx.String("suffix")
-
-	err = s3Client.RemoveNotificationConfig(ctx, arn, event, prefix, suffix)
+	if cliCtx.Bool("force") {
+		err = s3Client.removeAllBucketNotifications(ctx)
+	} else {
+		err = s3Client.RemoveNotificationConfig(ctx, arn, cliCtx.String("event"), cliCtx.String("prefix"), cliCtx.String("suffix"))
+	}
 	if err != nil {
 		fatalIf(err, "Unable to disable notification on the specified bucket.")
 	}

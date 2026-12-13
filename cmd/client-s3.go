@@ -372,17 +372,20 @@ func (c *S3Client) AddNotificationConfig(ctx context.Context, arn string, events
 	return nil
 }
 
-// RemoveNotificationConfig - Remove bucket notification
-func (c *S3Client) RemoveNotificationConfig(ctx context.Context, arn, event, prefix, suffix string) *probe.Error {
+func (c *S3Client) removeAllBucketNotifications(ctx context.Context) *probe.Error {
 	bucket, _ := c.url2BucketAndObject()
-	// Remove all notification configs if arn is empty
-	if arn == "" {
-		if err := c.api.RemoveAllBucketNotification(ctx, bucket); err != nil {
-			return probe.NewError(err)
-		}
-		return nil
+	if err := c.api.RemoveAllBucketNotification(ctx, bucket); err != nil {
+		return probe.NewError(err)
 	}
+	return nil
+}
 
+// RemoveNotificationConfig removes notifications for the specified ARN.
+func (c *S3Client) RemoveNotificationConfig(ctx context.Context, arn, event, prefix, suffix string) *probe.Error {
+	if arn == "" {
+		return errInvalidArgument()
+	}
+	bucket, _ := c.url2BucketAndObject()
 	mb, e := c.api.GetBucketNotification(ctx, bucket)
 	if e != nil {
 		return probe.NewError(e)
