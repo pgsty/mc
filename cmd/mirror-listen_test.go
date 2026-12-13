@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/minio/minio-go/v7"
 )
 
 func TestMirrorListenTransport(t *testing.T) {
@@ -186,5 +189,30 @@ func TestMirrorProbeDenial(t *testing.T) {
 	r := runCLI(t, s.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--active-active", "b4/archive/", "b4/backup/")
 	if r.exitCode != globalErrorExitStatus || !strings.Contains(string(r.stdout)+string(r.stderr), "capability check returned HTTP 403") {
 		t.Fatalf("exit %d without the expected denial: %s %s", r.exitCode, r.stdout, r.stderr)
+	}
+}
+
+func TestMirrorListenRetry(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		retry bool
+	}{
+		{io.EOF, true},
+		{io.ErrUnexpectedEOF, true},
+		{errors.New("Connection closed by foreign host"), true},
+		{minio.ErrorResponse{Code: "SlowDown", StatusCode: 503}, true},
+		{minio.ErrorResponse{Code: "AccessDenied", StatusCode: 403}, false},
+		{minio.ErrorResponse{Code: "NoSuchBucket", StatusCode: 404}, false},
+		{minio.ErrorResponse{Code: "NotImplemented", StatusCode: 501}, false},
+		{context.Canceled, false},
+		{errors.New("invalid source"), false},
+		{nil, false},
+	} {
+		if retryMirrorListen(false, tc.err) {
+			t.Errorf("first preflight retried %v", tc.err)
+		}
+		if got := retryMirrorListen(true, tc.err); got != tc.retry {
+			t.Errorf("restart retry for %v = %v, want %v", tc.err, got, tc.retry)
+		}
 	}
 }

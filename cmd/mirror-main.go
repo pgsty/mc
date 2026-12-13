@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"os"
@@ -47,6 +48,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/pgsty/silo-pkg/v3/console"
+	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/wildcard"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -2038,7 +2040,25 @@ func checkMissingBucketDir(root, bucket string) error {
 	return err
 }
 
-func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, encKeyDB map[string][]prefixSSEPair) bool {
+// Retry a transient failure to re-subscribe after a running mirror lost
+// its stream. Keep the first preflight and permanent failures fatal.
+func retryMirrorListen(restarting bool, err error) bool {
+	if !restarting || err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		switch resp.StatusCode {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || xnet.IsNetworkOrHostDown(err, false)
+}
+
+func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, encKeyDB map[string][]prefixSSEPair, restarting bool) bool {
 	// Parse metadata.
 	userMetadata := make(map[string]string)
 	if cli.String("attr") != "" {
@@ -2172,8 +2192,8 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 			if ctx.Err() != nil {
 				return false
 			}
-			if mj.opts.activeActive {
-				errorIf(err, "Failed to start monitoring.. retrying")
+			if mj.opts.activeActive || (mj.sourceRoot.Type == objectStorage && retryMirrorListen(restarting, err.ToGoError())) {
+				errorIf(err, "Failed to start monitoring, retrying")
 				return true
 			}
 			fatalIf(err, "Failed to start monitoring.")
@@ -2315,13 +2335,15 @@ func mainMirror(cliCtx *cli.Context) (result error) {
 	}
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	restarting := false
 	for {
 		select {
 		case <-ctx.Done():
 			return exitStatus(globalErrorExitStatus)
 		default:
-			errorDetected := runMirror(ctx, srcURL, tgtURL, cliCtx, encKeyDB)
+			errorDetected := runMirror(ctx, srcURL, tgtURL, cliCtx, encKeyDB, restarting)
 			if cliCtx.Bool("watch") || cliCtx.Bool("multi-master") || cliCtx.Bool("active-active") {
+				restarting = true
 				mirrorRestarts.Inc()
 				select {
 				case <-ctx.Done():
