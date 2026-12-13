@@ -861,6 +861,11 @@ type listenReadyKey struct{}
 type listenTransport struct{ http.RoundTripper }
 
 func (tr listenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodGet && req.URL.Path == "/" && req.URL.RawQuery == "" {
+		if p, _ := req.Context().Value(mirrorBucketProbeKey{}).(*mirrorBucketProbe); p != nil {
+			return p.list(tr.RoundTripper, req)
+		}
+	}
 	notify, _ := req.Context().Value(listenReadyKey{}).(func())
 	if notify == nil || req.Method != http.MethodGet || !req.URL.Query().Has("events") {
 		return tr.RoundTripper.RoundTrip(req)

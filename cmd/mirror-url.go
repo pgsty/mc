@@ -510,6 +510,7 @@ type mirrorOptions struct {
 	normNames                                             mirrorNormNames
 	localBucketNames                                      set.StringSet
 	failedBuckets                                         set.StringSet
+	preserveBuckets                                       bool
 	isFake, isOverwrite, activeActive                     bool
 	isWatch, isRemove, isMetadata                         bool
 	isRetriable                                           bool

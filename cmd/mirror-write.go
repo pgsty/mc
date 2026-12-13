@@ -48,6 +48,11 @@ func (c *S3Client) writeAPI(ctx context.Context, bucket string, replay *mirrorWr
 	if err != nil {
 		return nil, err
 	}
+	return (mirrorWriteTransport{client: c, region: region, write: replay}).api()
+}
+
+func (tr mirrorWriteTransport) api() (*minio.Client, error) {
+	c := tr.client
 	endpoint := c.api.EndpointURL()
 	lookup := minio.BucketLookupPath
 	if c.virtualStyle {
@@ -56,11 +61,11 @@ func (c *S3Client) writeAPI(ctx context.Context, bucket string, replay *mirrorWr
 	api, err := minio.New(endpoint.Host, &minio.Options{
 		Creds:           credentials.NewStaticV4("", "", ""),
 		Secure:          endpoint.Scheme == "https",
-		Region:          region,
+		Region:          tr.region,
 		BucketLookup:    lookup,
 		TrailingHeaders: useTrailingHeaders.Load(),
 		MaxRetries:      1,
-		Transport:       mirrorWriteTransport{client: c, region: region, write: replay},
+		Transport:       tr,
 	})
 	if err != nil {
 		return nil, err
@@ -153,6 +158,7 @@ func (w *mirrorWrite) bind(listed, source, target *ClientContent) int64 {
 
 type mirrorWriteTransport struct {
 	write  *mirrorWrite
+	bucket bool // private client only used for MakeBucket and RemoveBucket
 	client *S3Client
 	region string
 }
@@ -167,6 +173,13 @@ func (tr mirrorWriteTransport) RoundTrip(req *http.Request) (*http.Response, err
 	r := req.Clone(req.Context())
 	q := r.URL.Query()
 	switch {
+	case tr.bucket && len(q) == 0 && (r.Method == http.MethodPut || r.Method == http.MethodDelete):
+		r.Header.Set(mirrorReplayHeader, mirrorReplayActive)
+	case tr.bucket:
+		if r.Body != nil {
+			r.Body.Close()
+		}
+		return nil, errors.New("unexpected mirror bucket request")
 	case r.Method == http.MethodPut && len(q) == 0,
 		r.Method == http.MethodPost && len(q) == 1 && (q.Has("uploads") || q.Get("uploadId") != ""):
 		r.Header.Set(mirrorReplayHeader, mirrorReplayActive)
@@ -217,10 +230,10 @@ func (tr mirrorWriteTransport) send(r *http.Request) (*http.Response, error) {
 		// declared headers and pass the original body through unchanged.
 	case r.ContentLength == 0:
 		r.Header.Set(payload, fmt.Sprintf("%x", sha256.Sum256(nil)))
-	case r.Method == http.MethodPost:
-		// Only the SDK-generated completion manifest, never object data.
+	case r.Method == http.MethodPost || tr.bucket:
+		// Only SDK-generated XML (completion or region), never object data.
 		if r.ContentLength < 0 || r.Body == nil {
-			return nil, errors.New("missing multipart completion manifest length")
+			return nil, errors.New("missing mirror XML payload length")
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, r.ContentLength))
 		if err != nil {

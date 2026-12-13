@@ -2697,3 +2697,80 @@ func TestMirrorDeferredCreateOnly(t *testing.T) {
 		})
 	}
 }
+
+// A scoped credential may get a successful, partial ListBuckets response.
+// The bucket pass can purge versions before the object pass even starts.
+func TestMirrorBucketRemovalProof(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after int
+		preview       bool
+	}{
+		{"present", http.StatusOK, http.StatusOK, false},
+		{"denied", http.StatusForbidden, http.StatusForbidden, false},
+		{"preview present", http.StatusOK, http.StatusOK, true},
+		{"preview denied", http.StatusForbidden, http.StatusForbidden, true},
+		{"recreated", http.StatusNotFound, http.StatusOK, false},
+		{"lost access", http.StatusNotFound, http.StatusForbidden, false},
+		{"gone", http.StatusNotFound, http.StatusNotFound, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var heads, lists, purges, removals atomic.Int32
+			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/":
+					io.WriteString(w, "<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>")
+				case r.Method == http.MethodHead && r.URL.Path == "/archive/":
+					heads.Add(1)
+					if lists.Load() > 0 {
+						w.WriteHeader(tc.after)
+					} else {
+						w.WriteHeader(tc.before)
+					}
+				default:
+					t.Errorf("unexpected source request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer src.Close()
+			dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/":
+					io.WriteString(w, "<ListAllMyBucketsResult><Buckets>")
+					if removals.Load() == 0 {
+						io.WriteString(w, "<Bucket><Name>archive</Name></Bucket>")
+					}
+					io.WriteString(w, "</Buckets></ListAllMyBucketsResult>")
+				case r.Method == http.MethodGet && r.URL.Path == "/archive/" && r.URL.Query().Has("versions"):
+					lists.Add(1)
+					io.WriteString(w, "<ListVersionsResult><Version><Key>old</Key><VersionId>v1</VersionId><Size>1</Size><IsLatest>true</IsLatest></Version></ListVersionsResult>")
+				case r.Method == http.MethodGet && r.URL.Path == "/archive/" && r.URL.Query().Has("list-type"):
+					io.WriteString(w, "<ListBucketResult/>")
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					purges.Add(1)
+					io.WriteString(w, "<DeleteResult><Deleted><Key>old</Key><VersionId>v1</VersionId></Deleted></DeleteResult>")
+				case r.Method == http.MethodDelete && r.URL.Path == "/archive/":
+					removals.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected target request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer dst.Close()
+			args := []string{"--json", "mirror", "--remove"}
+			if tc.preview {
+				args = append(args, "--dry-run")
+			}
+			env := []string{"MC_REGION=us-east-1", "MC_HOST_peer=http://other:password@" + strings.TrimPrefix(dst.URL, "http://")}
+			r := runCLI(t, src.URL, env, append(args, "b4/", "peer/")...)
+			var want int32
+			if tc.after == http.StatusNotFound {
+				want = 1
+			}
+			if heads.Load() == 0 || (tc.before == http.StatusNotFound) != (lists.Load() > 0) || purges.Load() != want || removals.Load() != want || r.exitCode != 1-int(want) || bytes.Contains(r.stdout, []byte(`"action":`)) {
+				t.Fatalf("exit=%d heads=%d lists=%d purges=%d removals=%d stdout=%s stderr=%s", r.exitCode, heads.Load(), lists.Load(), purges.Load(), removals.Load(), r.stdout, r.stderr)
+			}
+		})
+	}
+}
