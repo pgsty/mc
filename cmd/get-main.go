@@ -78,12 +78,13 @@ func mainGet(cliCtx *cli.Context) error {
 	}
 	fatalIf(err, "unable to parse encryption keys")
 
+	id, _, _, _ := parseSourceVersionFlags(cliCtx, args[:1])
 	urls := prepareGetURLs(ctx, prepareCopyURLsOpts{
 		sourceURLs:              args[:1],
 		targetURL:               args[1],
 		encKeyDB:                encryptionKeys,
 		ignoreBucketExistsCheck: true,
-		versionID:               versionIDFlag(cliCtx),
+		versionID:               id,
 	})
 	if urls.Error != nil {
 		printGetURLsError(&urls)

@@ -114,7 +114,7 @@ func parseAndCheckStatSyntax(ctx context.Context, cliCtx *cli.Context) ([]string
 		}
 	}
 
-	versionID, rewind, withVersions, recursive := parseVersionFlags(cliCtx)
+	versionID, rewind, withVersions, recursive := parseSourceVersionFlags(cliCtx, args)
 	headOnly := cliCtx.Bool("no-list")
 
 	// extract URLs.

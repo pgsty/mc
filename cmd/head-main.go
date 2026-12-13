@@ -201,7 +201,7 @@ func writeHeadLines(w io.Writer, r io.Reader, nlines int64) error {
 func parseHeadSyntax(ctx *cli.Context) (args []string, versionID string, timeRef time.Time) {
 	args = ctx.Args()
 
-	versionID, timeRef, _, _ = parseVersionFlags(ctx)
+	versionID, timeRef, _, _ = parseSourceVersionFlags(ctx, args)
 	if versionID != "" && len(args) != 1 {
 		fatalIf(errInvalidArgument().Trace(), "--version-id requires exactly one argument.")
 	}

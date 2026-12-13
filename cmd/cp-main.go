@@ -443,11 +443,9 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 	sourceURLs := cli.Args()[:len(cli.Args())-1]
 	targetURL := cli.Args()[len(cli.Args())-1] // Last one is target
 
-	isRecursive := cli.Bool("recursive")
+	versionID, timeRef, _, isRecursive := parseSourceVersionFlags(cli, sourceURLs)
 	olderThan := cli.String("older-than")
 	newerThan := cli.String("newer-than")
-	rewind := cli.String("rewind")
-	versionID := cli.String("version-id")
 	md5, checksum := parseChecksum(cli)
 	// Object lock needs an integrity check. Keep an explicit checksum
 	// and only probe for the MD5 default when none was requested.
@@ -464,7 +462,7 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 			encKeyDB:    encryptionKeys,
 			olderThan:   olderThan,
 			newerThan:   newerThan,
-			timeRef:     parseRewindFlag(rewind),
+			timeRef:     timeRef,
 			versionID:   versionID,
 			isZip:       cli.Bool("zip"),
 		}

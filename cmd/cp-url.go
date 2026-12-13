@@ -358,14 +358,14 @@ type copyName struct {
 type copyDestinations struct {
 	single  bool
 	seen    map[copyName][]copyDestination
-	blocked map[string]bool
+	blocked map[string]map[string]bool // first source -> conflicting sources already reported
 	dirs    localCopyDirs
 }
 
 func (d *copyDestinations) add(source, target ClientURL) (bool, error) {
 	if d.seen == nil {
 		d.seen = make(map[copyName][]copyDestination)
-		d.blocked = make(map[string]bool)
+		d.blocked = make(map[string]map[string]bool)
 	}
 	// One listing has a single endpoint. Reuse its key for diagnostics
 	// instead of constructing and retaining another URL for every object.
@@ -398,7 +398,7 @@ func (d *copyDestinations) add(source, target ClientURL) (bool, error) {
 			same, err := probeLocalNames(key.parent, prev.name, name)
 			if err != nil {
 				for _, candidate := range d.seen[key] {
-					d.blocked[candidate.source] = true
+					d.blocked[candidate.source] = nil
 				}
 				return false, fmt.Errorf("cannot compare destinations %q and %q: %w", prev.name, target.Path, err)
 			}
@@ -406,10 +406,15 @@ func (d *copyDestinations) add(source, target ClientURL) (bool, error) {
 				continue
 			}
 		}
-		if prev.source == src || d.blocked[prev.source] {
+		conflicts := d.blocked[prev.source]
+		if prev.source == src || conflicts[src] {
 			return false, nil
 		}
-		d.blocked[prev.source] = true
+		if conflicts == nil {
+			conflicts = make(map[string]bool)
+			d.blocked[prev.source] = conflicts
+		}
+		conflicts[src] = true
 		return false, fmt.Errorf("sources %q and %q have the same destination %q", prev.source, src, target.String())
 	}
 	d.seen[key] = append(d.seen[key], copyDestination{name: name, source: src})
@@ -489,7 +494,7 @@ func prepareCopyURLs(ctx context.Context, o prepareCopyURLsOpts) chan URLs {
 			finalCopyURLsCh <- cpURLs
 		}
 		for _, item := range pending {
-			if !destinations.blocked[item.SourceContent.URL.String()] {
+			if _, blocked := destinations.blocked[item.SourceContent.URL.String()]; !blocked {
 				finalCopyURLsCh <- item
 			}
 		}

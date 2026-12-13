@@ -173,13 +173,11 @@ type catOpts struct {
 
 // parseCatSyntax performs command-line input validation for cat command.
 func parseCatSyntax(ctx *cli.Context) catOpts {
-	// Validate command-line arguments.
-	checkCatSyntax(ctx)
-
 	var o catOpts
 	o.args = ctx.Args()
 
-	o.versionID, o.timeRef, _, _ = parseVersionFlags(ctx)
+	o.versionID, o.timeRef, _, _ = parseSourceVersionFlags(ctx, o.args)
+	checkCatSyntax(ctx)
 	if o.versionID != "" && len(o.args) != 1 {
 		fatalIf(errInvalidArgument().Trace(), "--version-id requires exactly one argument.")
 	}

@@ -18,6 +18,8 @@
 package cmd
 
 import (
+	"path"
+	"strings"
 	"time"
 
 	"github.com/minio/cli"
@@ -56,4 +58,40 @@ func objectListOptions(recursive, versions bool, at time.Time) ListOptions {
 		TimeRef:           at,
 		versionAction:     versions || !at.IsZero(),
 	}
+}
+
+// versionDisplayKey keeps the name of a slash-terminated object when it is
+// the target itself. Its children are still relative to the requested prefix.
+func versionDisplayKey(target, object string) string {
+	if target == object {
+		target = strings.TrimSuffix(target, "/")
+	}
+	prefix, _ := path.Split(target)
+	return strings.TrimPrefix(object, prefix)
+}
+
+// Validate every input before starting a transfer or printing any data. A
+// filesystem entry or stdin has no version history. Do not inspect targets.
+func parseSourceVersionFlags(ctx *cli.Context, sources []string) (id string, at time.Time, versions, recursive bool) {
+	id, at, versions, recursive = parseVersionFlags(ctx)
+	if id == "" && at.IsZero() && !versions {
+		return
+	}
+	if len(sources) == 0 {
+		fatalIf(errInvalidArgument(), "--rewind, --versions and --version-id require an S3 source.")
+	}
+	for _, src := range sources {
+		_, expanded, cfg, err := expandAlias(src)
+		fatalIf(err, "Invalid source `%s`.", src)
+		if cfg == nil {
+			fatalIf(errInvalidArgument().Trace(src), "--rewind, --versions and --version-id require an S3 source, got %s.", src)
+		}
+		if id != "" {
+			bucket, key := url2BucketAndObject(newClientURL(expanded))
+			if bucket == "" || key == "" {
+				fatalIf(errInvalidArgument().Trace(src), "--version-id requires an object key, got %s.", src)
+			}
+		}
+	}
+	return
 }

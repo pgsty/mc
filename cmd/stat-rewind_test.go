@@ -77,6 +77,7 @@ func TestStatRewindVersions(t *testing.T) {
 		{"rewind only", []string{at}, "key", latest + versions, []row{newer}},
 		{"exact rewind", []string{"--no-list", at}, "key", latest + versions, []row{newer}},
 		{"exact slash rewind", []string{"--no-list", at}, "sub/", slash, []row{folder}},
+		{"listed slash rewind", []string{at}, "sub/", slash, []row{folder}},
 		{"versions only", []string{"--versions"}, "key", versions, []row{newer, older}},
 		{"recursive", []string{"--recursive", at}, "", latest + versions + slash, []row{newer, folder}},
 		{"recursive versions", []string{"--recursive", "--versions", at}, "", latest + versions + slash, []row{newer, older, folder}},
@@ -345,5 +346,35 @@ func TestRewindCopySourceScope(t *testing.T) {
 		if r.exitCode == 0 || !bytes.Contains(r.stdout, []byte("--rewind")) {
 			t.Errorf("local %q exit=%d stdout=%s", args, r.exitCode, r.stdout)
 		}
+	}
+}
+
+func TestStatNoListSlashKey(t *testing.T) {
+	for _, marker := range []bool{true, false} {
+		t.Run(fmt.Sprintf("marker=%v", marker), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead || r.URL.Path != "/bucket/dir/sub/" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if !marker {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Length", "0")
+				w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+				w.Header().Set("X-Amz-Meta-Probe", "present")
+			}))
+			defer server.Close()
+			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "stat", "--no-list", "b4/bucket/dir/sub/")
+			if marker {
+				if r.exitCode != 0 || !bytes.Contains(r.stdout, []byte(`"name":"sub/"`)) || !bytes.Contains(r.stdout, []byte("present")) {
+					t.Errorf("marker: exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+				}
+			} else if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte(`"status":"error"`)) {
+				t.Errorf("missing: exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+			}
+		})
 	}
 }

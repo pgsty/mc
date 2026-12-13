@@ -1721,9 +1721,9 @@ func (c *S3Client) Stat(ctx context.Context, opts StatOptions) (*ClientContent, 
 	//     - /path/to/directory_marker
 	//     - /path/to/directory_marker/
 
-	// A version ID names an exact object even when the key ends in a slash.
-	// Without an ID, a trailing slash still requests a prefix lookup.
-	if opts.timeRef.IsZero() && (opts.versionID != "" || !strings.HasSuffix(path, string(c.targetURL.Separator))) {
+	// An exact lookup always needs the object itself, including slash
+	// keys. Ordinary directory browsing can still probe a prefix.
+	if opts.timeRef.IsZero() && (opts.headOnly || opts.versionID != "" || !strings.HasSuffix(path, string(c.targetURL.Separator))) {
 		o := minio.StatObjectOptions{ServerSideEncryption: opts.sse, VersionID: opts.versionID}
 		if opts.isZip {
 			o.Set("x-minio-extract", "true")

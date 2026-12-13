@@ -39,7 +39,7 @@ func checkCopySyntax(cliCtx *cli.Context) {
 	srcURLs := URLs[:len(URLs)-1]
 	tgtURL := URLs[len(URLs)-1]
 	isZip := cliCtx.Bool("zip")
-	if versionIDFlag(cliCtx) != "" && len(srcURLs) > 1 {
+	if cliCtx.String("version-id") != "" && len(srcURLs) > 1 {
 		fatalIf(errInvalidArgument(), "--version-id requires exactly one source.")
 	}
 

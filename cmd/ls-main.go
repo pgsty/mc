@@ -178,11 +178,9 @@ func checkListSyntax(cliCtx *cli.Context) ([]string, doListOptions) {
 
 	isRecursive := cliCtx.Bool("recursive")
 	isIncomplete := cliCtx.Bool("incomplete")
-	withVersions := cliCtx.Bool("versions")
+	_, timeRef, withVersions, _ := parseSourceVersionFlags(cliCtx, args)
 	isSummary := cliCtx.Bool("summarize")
 	listZip := cliCtx.Bool("zip")
-
-	timeRef := parseRewindFlag(cliCtx.String("rewind"))
 
 	sortBy := cliCtx.String("sort")
 	if sortBy != "" && sortBy != "size" {

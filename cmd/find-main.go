@@ -190,9 +190,10 @@ func checkFindSyntax(ctx context.Context, cliCtx *cli.Context, encKeyDB map[stri
 		}
 	}
 
+	_, _, withVersions, _ := parseSourceVersionFlags(cliCtx, args)
 	var localRoot *ClientContent
 	for i, url := range args {
-		_, content, err := url2Stat(ctx, url2StatOptions{urlStr: url, encKeyDB: encKeyDB, includeVersions: cliCtx.Bool("versions")})
+		_, content, err := url2Stat(ctx, url2StatOptions{urlStr: url, encKeyDB: encKeyDB, includeVersions: withVersions})
 		if err != nil {
 			// Bucket name empty is a valid error for 'find mysilo' unless we are using watch, treat it as such.
 			if _, ok := err.ToGoError().(BucketNameEmpty); ok && !cliCtx.Bool("watch") {

@@ -731,3 +731,37 @@ func TestCopyMoveSourceCollisions(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyMoveReportsAllConflicts(t *testing.T) {
+	for _, cmd := range []string{"cp", "mv"} {
+		t.Run(cmd, func(t *testing.T) {
+			dst := t.TempDir()
+			var src []string
+			for _, dir := range []string{"first-input", "second-input", "third-input"} {
+				p := filepath.Join(t.TempDir(), dir)
+				if err := os.Mkdir(p, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				name := filepath.Join(p, "same")
+				if err := os.WriteFile(name, []byte(dir), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				src = append(src, name)
+			}
+			r := runCLI(t, "", nil, "--json", cmd, src[0], src[1], src[2], src[1], src[0], dst)
+			if r.exitCode != 1 || bytes.Count(r.stdout, []byte("same destination")) != 2 {
+				t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+			}
+			for _, name := range src {
+				want := filepath.Base(filepath.Dir(name))
+				data, err := os.ReadFile(name)
+				if err != nil || string(data) != want || !bytes.Contains(r.stdout, []byte(want)) {
+					t.Errorf("source %s changed or not reported: %q %v, stdout=%s", name, data, err, r.stdout)
+				}
+			}
+			if files, err := os.ReadDir(dst); err != nil || len(files) != 0 {
+				t.Errorf("destination contains %v, err=%v", files, err)
+			}
+		})
+	}
+}

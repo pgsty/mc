@@ -22,7 +22,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -243,11 +242,12 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 		// Convert any os specific delimiters to "/".
 		contentURL := filepath.ToSlash(stat.URL.Path)
 
-		// A versioned slash key is an exact object too.
-		if hasTrailingSlash && stat.VersionID != "" {
-			prefixPath, _ = path.Split(strings.TrimSuffix(contentURL, "/"))
+		prefix := filepath.ToSlash(prefixPath)
+		if _, key := url2BucketAndObject(&stat.URL); stat.URL.Type == objectStorage && key != "" {
+			stat.URL.Path = versionDisplayKey(prefix, contentURL)
+		} else {
+			stat.URL.Path = strings.TrimPrefix(contentURL, prefix)
 		}
-		stat.URL.Path = strings.TrimPrefix(contentURL, filepath.ToSlash(prefixPath))
 
 		printMsg(parseStat(stat))
 		return nil
@@ -354,11 +354,11 @@ func statURL(ctx context.Context, targetURL, versionID string, timeRef time.Time
 
 		contentURL := filepath.ToSlash(stat.URL.Path)
 		prefix := filepath.ToSlash(prefixPath)
-		if includeOlderVersions && contentURL == prefix {
-			// Keep the same name for every version of the prefix itself.
-			prefix, _ = path.Split(strings.TrimSuffix(prefix, "/"))
+		if includeOlderVersions || !timeRef.IsZero() {
+			stat.URL.Path = versionDisplayKey(prefix, contentURL)
+		} else {
+			stat.URL.Path = strings.TrimPrefix(contentURL, prefix)
 		}
-		stat.URL.Path = strings.TrimPrefix(contentURL, prefix)
 
 		printMsg(parseStat(stat))
 	}

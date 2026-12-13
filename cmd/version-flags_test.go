@@ -21,6 +21,8 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 )
@@ -46,12 +48,55 @@ func TestEmptyVersionSelectors(t *testing.T) {
 		{"--rewind", []string{"cat", "--rewind=", src}},
 		{"--version-id", []string{"stat", "--vid=", src}},
 		{"--rewind", []string{"stat", "--rewind=", src}},
+		{"--rewind", []string{"ls", "--rewind=", "b4/bucket/"}},
+		{"--rewind", []string{"du", "--rewind=", "b4/bucket/"}},
+		{"--rewind", []string{"tree", "--rewind=", "b4/bucket/"}},
 		{"--version-id", []string{"ilm", "restore", "--vid=", src}},
 	} {
 		args := append([]string{"--json"}, tc.args...)
 		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, args...)
 		if seen := requests.Swap(0); r.exitCode != 1 || !bytes.Contains(r.stdout, []byte(tc.flag)) || seen != 0 {
 			t.Errorf("%q exit=%d requests=%d stdout=%s stderr=%s", tc.args, r.exitCode, seen, r.stdout, r.stderr)
+		}
+	}
+}
+
+func TestVersionSourcePreflight(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	root := t.TempDir()
+	file := filepath.Join(root, "current")
+	if err := os.WriteFile(file, []byte("current data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const remote = "b4/bucket/key"
+	for _, args := range [][]string{
+		{"cp", "--vid=null", file, remote},
+		{"cp", "--rewind=1h", remote, file, "b4/dst/"},
+		{"cat", "--version-id=v1", file},
+		{"cat", "--rewind=1h", remote, "-"},
+		{"cat", "--rewind=1h"},
+		{"head", "--vid=v1", file},
+		{"head", "--rewind=1h"},
+		{"stat", "--vid=v1", file},
+		{"stat", "--versions", remote, file},
+		{"ls", "--versions", "b4/bucket/", root},
+		{"ls", "--rewind=1h"},
+		{"find", "--versions", root},
+		{"du", "--versions", root},
+		{"tree", "--rewind=1h", root},
+		{"stat", "--vid=v1", "b4/bucket/"},
+		{"stat", "--vid=v1", "b4"},
+		{"cp", "--vid=v1", "b4/bucket", root},
+	} {
+		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append([]string{"--json"}, args...)...)
+		if n := requests.Swap(0); r.exitCode != 1 || n != 0 || !bytes.Contains(r.stdout, []byte("--")) ||
+			bytes.Contains(r.stdout, []byte("current data")) || bytes.Contains(r.stdout, []byte(`"status":"success"`)) {
+			t.Errorf("%q exit=%d requests=%d stdout=%s stderr=%s", args, r.exitCode, n, r.stdout, r.stderr)
 		}
 	}
 }

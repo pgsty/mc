@@ -118,8 +118,7 @@ func parseTreeSyntax(ctx context.Context, cliCtx *cli.Context) (args []string, d
 	depth = cliCtx.Int("depth")
 	files = cliCtx.Bool("files")
 
-	rewind := cliCtx.String("rewind")
-	timeRef = parseRewindFlag(rewind)
+	_, timeRef, _, _ = parseSourceVersionFlags(cliCtx, args)
 
 	if depth < -1 || cliCtx.Int("depth") == 0 {
 		fatalIf(errInvalidArgument().Trace(args...),

@@ -137,6 +137,10 @@ func TestILMRestoreResults(t *testing.T) {
 			wantPosts: []string{"item@v2", "item@null"}, wantHeads: []string{"item@v2", "item@null"}, wantRestored: 1,
 		},
 		{
+			name: "current slash key", args: []string{"b4/bucket/item/"},
+			wantPosts: []string{"item/"}, wantHeads: []string{"item/"}, wantRestored: 1,
+		},
+		{
 			name: "trailing slash", args: []string{"--versions", "b4/bucket/item/"},
 			keys:      []string{"item/@old", "item/child@v2"},
 			wantPosts: []string{"item/@old"}, wantHeads: []string{"item/@old"}, wantRestored: 1,

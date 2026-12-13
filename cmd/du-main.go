@@ -278,8 +278,7 @@ func mainDu(cliCtx *cli.Context) error {
 		}
 	}
 
-	withVersions := cliCtx.Bool("versions")
-	timeRef := parseRewindFlag(cliCtx.String("rewind"))
+	_, timeRef, withVersions, _ := parseSourceVersionFlags(cliCtx, cliCtx.Args())
 
 	var duErr error
 	for _, urlStr := range cliCtx.Args() {
