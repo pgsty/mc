@@ -1072,12 +1072,15 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 
 	tokens := splitStr(source, string(c.targetURL.Separator), 3)
 
-	// Source object
 	srcOpts := minio.CopySrcOptions{
-		Bucket:     tokens[1],
-		Object:     tokens[2],
-		Encryption: opts.srcSSE,
-		VersionID:  opts.versionID,
+		Bucket:    tokens[1],
+		Object:    tokens[2],
+		VersionID: opts.versionID,
+	}
+	// Only SSE-C needs source headers. The SDK would otherwise marshal
+	// SSE-S3 or KMS as destination headers, even on UploadPartCopy.
+	if opts.srcSSE != nil && opts.srcSSE.Type() == encrypt.SSEC {
+		srcOpts.Encryption = opts.srcSSE
 	}
 
 	destOpts := minio.CopyDestOptions{

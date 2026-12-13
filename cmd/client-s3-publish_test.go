@@ -241,3 +241,91 @@ func TestMirrorCreateOnlyCopyCapability(t *testing.T) {
 		})
 	}
 }
+
+// Only SSE-C has source-side copy headers. A source KMS or SSE-S3
+// setting must never override the destination or reach UploadPartCopy.
+func TestCopySourceEncryption(t *testing.T) {
+	t.Setenv("MC_REGION", "us-east-1")
+	kms, err := encrypt.NewSSEKMS("source-key", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := encrypt.NewSSEKMS("destination-key", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	customer, err := encrypt.NewSSEC(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name           string
+		src, dst       encrypt.ServerSide
+		algorithm, key string
+	}{
+		{"KMS to default", kms, nil, "", ""},
+		{"KMS to S3", kms, encrypt.NewSSE(), "AES256", ""},
+		{"S3 to KMS", encrypt.NewSSE(), dest, "aws:kms", "destination-key"},
+		{"KMS to KMS", kms, dest, "aws:kms", "destination-key"},
+		{"SSE-C to KMS", customer, dest, "aws:kms", "destination-key"},
+	} {
+		for _, multi := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/multipart=%t", tc.name, multi), func(t *testing.T) {
+				var copies atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					h := r.Header
+					q := r.URL.Query()
+					if r.Method == http.MethodHead {
+						w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+						w.Header().Set("Content-Length", "67108864")
+						w.Header().Set("ETag", "\"source\"")
+						return
+					}
+					_, _ = io.Copy(io.Discard, r.Body)
+					algo, key := tc.algorithm, tc.key
+					if q.Has("partNumber") {
+						algo, key = "", ""
+					}
+					if h.Get("X-Amz-Server-Side-Encryption") != algo || h.Get("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id") != key {
+						t.Errorf("%s %s: unexpected destination encryption %q, key %q", r.Method, r.URL, h.Get("X-Amz-Server-Side-Encryption"), h.Get("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id"))
+					}
+					copyRequest := r.Method == http.MethodPut
+					if (h.Get("X-Amz-Copy-Source-Server-Side-Encryption-Customer-Algorithm") == "AES256") != (copyRequest && tc.src.Type() == encrypt.SSEC) {
+						t.Errorf("%s %s: unexpected SSE-C source headers", r.Method, r.URL)
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					switch {
+					case q.Has("uploads"):
+						fmt.Fprint(w, "<InitiateMultipartUploadResult><UploadId>mine</UploadId></InitiateMultipartUploadResult>")
+					case copyRequest:
+						copies.Add(1)
+						kind := "CopyObjectResult"
+						if q.Has("partNumber") {
+							kind = "CopyPartResult"
+						}
+						fmt.Fprintf(w, "<%s><ETag>part</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></%s>", kind, kind)
+					case r.Method == http.MethodPost && q.Get("uploadId") == "mine":
+						fmt.Fprint(w, "<CompleteMultipartUploadResult><Bucket>archive</Bucket><Key>dst</Key><ETag>done</ETag></CompleteMultipartUploadResult>")
+					default:
+						t.Errorf("unexpected %s %s", r.Method, r.URL)
+					}
+				}))
+				defer srv.Close()
+				c, perr := newFactory()(&Config{HostURL: srv.URL + "/archive/dst", AccessKey: "access", SecretKey: "secret"})
+				if perr != nil {
+					t.Fatal(perr)
+				}
+				size := int64(32)
+				if multi {
+					size = 64 << 20
+				}
+				if perr = c.Copy(t.Context(), "/source/src", CopyOptions{srcSSE: tc.src, tgtSSE: tc.dst, size: size, ifNotExists: true}, nil); perr != nil {
+					t.Fatal(perr)
+				}
+				if copies.Load() == 0 {
+					t.Fatal("missing copy request")
+				}
+			})
+		}
+	}
+}
