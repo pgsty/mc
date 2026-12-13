@@ -37,6 +37,15 @@ func TestMirrorLockEvent(t *testing.T) {
 		fail       bool
 	}{
 		{"hold", false, 1, false},
+		{"same hold", false, 0, false},
+		{"hidden hold", false, 0, false},
+		{"denied target hold", false, 0, true},
+		{"same retention", true, 0, false},
+		{"hidden retention", true, 0, false},
+		{"clear", true, 1, false},
+		{"both clear", true, 0, false},
+		{"denied target retention", true, 0, true},
+		{"invalid target retention", true, 0, true},
 		{"retention", true, 1, false},
 		{"stale", false, 0, false},
 		{"unversioned event", false, 0, true},
@@ -69,24 +78,47 @@ func TestMirrorLockEvent(t *testing.T) {
 						w.Header().Set("X-Amz-Version-Id", "current")
 					} else if tc.name != "no target version" {
 						w.Header().Set("X-Amz-Version-Id", "destination")
-						if tc.name == "different content" {
+						switch tc.name {
+						case "same hold":
+							w.Header().Set(AmzObjectLockLegalHold, "ON")
+						case "same retention":
+							w.Header().Set(AmzObjectLockMode, "GOVERNANCE")
+							w.Header().Set(AmzObjectLockRetainUntilDate, "2039-01-01T00:00:00.000Z")
+						case "different content":
 							w.Header().Set("ETag", `"11234567890123456789012345678901"`)
 						}
 					}
-				case r.Method == http.MethodGet && src && q.Has(field) && q.Get("versionId") == "current":
-					if tc.name == "denied" {
+				case r.Method == http.MethodGet && q.Has(field):
+					if src && q.Get("versionId") != "current" || !src && q.Get("versionId") != "destination" {
+						t.Errorf("unpinned lock read %s", r.URL)
+					}
+					if !src && strings.HasPrefix(tc.name, "same ") {
+						t.Errorf("unnecessary policy request %s", r.URL)
+					}
+					switch {
+					case tc.name == "denied" || !src && strings.HasPrefix(tc.name, "denied target"):
 						w.WriteHeader(http.StatusForbidden)
 						_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
-					} else if tc.retention {
+					case tc.name == "both clear" || src && tc.name == "clear" || !src && (tc.name == "hold" || tc.name == "retention" || tc.name == "dry run" || tc.name == "different content"):
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, "<Error><Code>NoSuchObjectLockConfiguration</Code></Error>")
+					case !src && tc.name == "invalid target retention":
+						_, _ = io.WriteString(w, "<Retention/>")
+					case tc.retention:
 						_, _ = io.WriteString(w, "<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2039-01-01T00:00:00Z</RetainUntilDate></Retention>")
-					} else {
+					default:
 						_, _ = io.WriteString(w, "<LegalHold><Status>ON</Status></LegalHold>")
 					}
 				case r.Method == http.MethodPut && !src && q.Has(field) && q.Get("versionId") == "destination":
 					writes.Add(1)
 					body, err := io.ReadAll(r.Body)
 					want := "<Status>ON</Status>"
-					if tc.retention {
+					if tc.name == "clear" {
+						want = "</Retention>"
+						if strings.Contains(string(body), "<Mode>") || strings.Contains(string(body), "<RetainUntilDate>") {
+							t.Errorf("non-empty clear %q", body)
+						}
+					} else if tc.retention {
 						want = "<Mode>GOVERNANCE</Mode>"
 					}
 					if err != nil || !strings.Contains(string(body), want) || r.Header.Get("X-Amz-Bypass-Governance-Retention") != "" {
@@ -155,6 +187,7 @@ func TestMirrorLockMultipartEvent(t *testing.T) {
 		reads, writes            int32
 	}{
 		{"server copy", two, plain, 1, 1},
+		{"hex case", strings.ToUpper(plain), plain, 0, 1},
 		{"stream", plain, two, 1, 1},
 		{"one part", four, one, 1, 1},
 		{"different layouts", four, two, 2, 1},
@@ -180,6 +213,8 @@ func TestMirrorLockMultipartEvent(t *testing.T) {
 					t.Errorf("unpinned %s %s", r.Method, r.URL)
 				}
 				switch {
+				case r.Method == http.MethodGet && !source && q.Has("legal-hold"):
+					_, _ = io.WriteString(w, "<LegalHold><Status>OFF</Status></LegalHold>")
 				case r.Method == http.MethodGet && source && q.Has("legal-hold"):
 					_, _ = io.WriteString(w, "<LegalHold><Status>ON</Status></LegalHold>")
 				case r.Method == http.MethodHead || r.Method == http.MethodGet:
@@ -232,5 +267,57 @@ func TestMirrorLockMultipartEvent(t *testing.T) {
 				t.Fatalf("error=%v reads=%d writes=%d", got.Error, reads.Load(), writes.Load())
 			}
 		})
+	}
+}
+
+// A replica marker only describes the data. Subsequent lock changes must
+// reach the version checks, and no such event can affect a local path.
+func TestMirrorLockWatchRouting(t *testing.T) {
+	const endpoint = "http://127.0.0.1:1"
+	withRegionTestAliases(t, endpoint, map[string]string{"b4": "us-east-1"}, "us-east-1", "")
+	for _, local := range []bool{false, true} {
+		target := "b4/target/"
+		if local {
+			target = t.TempDir()
+		}
+		_, expanded, _ := mustExpandAlias(target)
+		results := make(chan URLs, 3)
+		job := &mirrorJob{
+			sourceURL: "b4/source/", targetURL: target,
+			sourceRoot: *newClientURL(endpoint + "/source/"), targetRoot: *newClientURL(expanded),
+			opts:       mirrorOptions{activeActive: !local, isSummary: true},
+			parallel:   newParallelManager(results, 1),
+			watchNames: &mirrorNames{blocked: map[string]error{"item": fmt.Errorf("protected local name")}},
+		}
+		// Missing version IDs are rejected before any request.
+		var batch []EventInfo
+		for _, kind := range []notification.EventType{notification.ObjectCreatedPut, notification.ObjectCreatedPutLegalHold, notification.ObjectCreatedPutRetention} {
+			batch = append(batch, EventInfo{Type: kind, Path: endpoint + "/source/item", UserMetadata: map[string]string{activeActiveSourceModTimeKey: "2026-01-01T00:00:00Z"}})
+		}
+		job.parallel.startWorkers()
+		job.watchMirrorEvents(t.Context(), batch)
+		job.parallel.stopAndWait()
+		want, reason := 2, "missing source version ID"
+		if local {
+			want, reason = 1, "protected local name"
+		}
+		if len(results) != want {
+			t.Fatalf("local=%t: queued %d events, want %d", local, len(results), want)
+		}
+		for range want {
+			got := <-results
+			if got.Error == nil || !strings.Contains(got.Error.ToGoError().Error(), reason) {
+				t.Errorf("local=%t: unexpected task: %v", local, got.Error)
+			}
+		}
+	}
+}
+
+func TestMirrorLockPreviewMessage(t *testing.T) {
+	for _, action := range []string{"retention", "legal-hold"} {
+		msg := mirrorMessage{Action: action, DryRun: true, Target: "dst/archive/item"}
+		if got := msg.String(); !strings.Contains(got, "DRYRUN: Updating "+action+" on ") || !strings.Contains(got, msg.Target) {
+			t.Errorf("unexpected preview %q", got)
+		}
 	}
 }

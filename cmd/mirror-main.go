@@ -945,6 +945,11 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 		queue = mj.parallel.queueTaskWithBarrier
 	}
 	for _, event := range events {
+		lockEvent := isLockNotification(event.Type)
+		if lockEvent && targetRoot.Type != objectStorage {
+			// A policy notification cannot change a local name or its contents.
+			continue
+		}
 		// It will change the expanded alias back to the alias
 		// again, by replacing the sourceUrlFull with the sourceAlias.
 		// This url will be used to mirror.
@@ -1126,7 +1131,9 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				DisableMultipart: mj.opts.disableMultipart,
 				encKeyDB:         mj.opts.encKeyDB,
 			}
-			if mj.opts.activeActive &&
+			// A replica marker describes the data upload, not subsequent
+			// changes to this version's legal hold or retention.
+			if mj.opts.activeActive && !lockEvent &&
 				event.Type != notification.ObjectCreatedCopy &&
 				event.Type != notification.ObjectCreatedCompleteMultipartUpload &&
 				(getSourceModTimeKey(mirrorURL.SourceContent.Metadata) != "" ||
@@ -1138,7 +1145,7 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			}
 			enqueue := queue
 			size := mirrorURL.SourceContent.Size
-			if isLockNotification(event.Type) {
+			if lockEvent {
 				// Complete the data copy before updating its lock, even with
 				// concurrent workers. Later versions must wait their turn too.
 				enqueue, size = mj.parallel.queueTaskWithBarrier, 0

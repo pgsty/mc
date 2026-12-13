@@ -109,7 +109,11 @@ func verifyLockObjects(ctx context.Context, a, b lockObject) error {
 	if want == nil || otherPart && !part {
 		want, got, part, b = got, want, otherPart, a
 	} else if got != nil && part == otherPart {
-		return errLockObjectMismatch // comparable ETags already differed
+		// Hexadecimal case does not change a known plaintext digest.
+		if bytes.Equal(want, got) {
+			return nil
+		}
+		return errLockObjectMismatch
 	}
 	h := md5.New()
 	if got == nil {
@@ -174,6 +178,22 @@ func isLockNotification(kind notification.EventType) bool {
 	return kind == notification.ObjectCreatedPutRetention || kind == notification.ObjectCreatedPutLegalHold
 }
 
+// An absent lock header can also mean that HEAD was not authorized to
+// return it. Only an explicit no-configuration result means no retention.
+func (o lockObject) retention(ctx context.Context) (minio.RetentionMode, time.Time, *probe.Error) {
+	mode, until, err := o.cl.GetObjectRetention(ctx, o.VersionID)
+	if err != nil {
+		if minio.ToErrorResponse(err.ToGoError()).Code == "NoSuchObjectLockConfiguration" {
+			return "", time.Time{}, nil
+		}
+		return "", time.Time{}, err
+	}
+	if !mode.IsValid() || until.IsZero() {
+		return "", time.Time{}, probe.NewError(errors.New("invalid object retention state"))
+	}
+	return mode, until, nil
+}
+
 // A notification changes one lock field on the existing mirror. Never infer a
 // clear from omitted HEAD metadata (e.g. the caller lacks permission to read it).
 func (mj *mirrorJob) mirrorLockEvent(ctx context.Context, urls URLs, event EventInfo) URLs {
@@ -205,13 +225,9 @@ func (mj *mirrorJob) mirrorLockEvent(ctx context.Context, urls URLs, event Event
 	if err != nil {
 		return urls.WithError(err)
 	}
-	if err := verifyLockObjects(ctx, from, to); err != nil {
-		return urls.WithError(probe.NewError(err).Trace(dst.String()))
-	}
-	if mj.opts.isFake {
-		mj.preview(msg.Action, msg)
-		return urls
-	}
+	// Compare the pinned policies first. A reflected notification must not
+	// produce another write or force a second download of a large object.
+	var apply func() *probe.Error
 	if event.Type == notification.ObjectCreatedPutLegalHold {
 		hold, err := from.cl.GetObjectLegalHold(ctx, from.VersionID)
 		if err != nil {
@@ -220,30 +236,48 @@ func (mj *mirrorJob) mirrorLockEvent(ctx context.Context, urls URLs, event Event
 		if !hold.IsValid() {
 			return urls.WithError(probe.NewError(errors.New("missing legal hold state")))
 		}
-		if string(hold) == to.Metadata[AmzObjectLockLegalHold] {
-			return urls
-		}
-		if err := to.cl.PutObjectLegalHold(ctx, to.VersionID, hold); err != nil {
-			return urls.WithError(err)
-		}
-	} else {
-		mode, until, err := from.cl.GetObjectRetention(ctx, from.VersionID)
-		if err != nil {
-			if minio.ToErrorResponse(err.ToGoError()).Code != "NoSuchObjectLockConfiguration" {
+		current := minio.LegalHoldStatus(to.Metadata[AmzObjectLockLegalHold])
+		if !current.IsValid() {
+			current, err = to.cl.GetObjectLegalHold(ctx, to.VersionID)
+			if err != nil {
 				return urls.WithError(err)
 			}
-			mode, until = "", time.Time{}
-		} else if !mode.IsValid() || until.IsZero() {
-			return urls.WithError(probe.NewError(errors.New("invalid source retention state")))
+			if current != "" && !current.IsValid() {
+				return urls.WithError(probe.NewError(errors.New("invalid destination legal hold state")))
+			}
 		}
-		t, _ := time.Parse(time.RFC3339, to.Metadata[AmzObjectLockRetainUntilDate])
-		if mode != "" && string(mode) == to.Metadata[AmzObjectLockMode] && t.Equal(until) {
+		if hold == current {
+			return urls
+		}
+		apply = func() *probe.Error { return to.cl.PutObjectLegalHold(ctx, to.VersionID, hold) }
+	} else {
+		mode, until, err := from.retention(ctx)
+		if err != nil {
+			return urls.WithError(err)
+		}
+		current := minio.RetentionMode(to.Metadata[AmzObjectLockMode])
+		expiry, _ := time.Parse(time.RFC3339, to.Metadata[AmzObjectLockRetainUntilDate])
+		if !current.IsValid() || expiry.IsZero() {
+			current, expiry, err = to.retention(ctx)
+			if err != nil {
+				return urls.WithError(err)
+			}
+		}
+		if mode == current && until.Equal(expiry) {
 			return urls
 		}
 		// A watch must never bypass a destination governance policy.
-		if err := to.cl.PutObjectRetention(ctx, to.VersionID, mode, until, false); err != nil {
-			return urls.WithError(err)
-		}
+		apply = func() *probe.Error { return to.cl.PutObjectRetention(ctx, to.VersionID, mode, until, false) }
+	}
+	if err := verifyLockObjects(ctx, from, to); err != nil {
+		return urls.WithError(probe.NewError(err).Trace(dst.String()))
+	}
+	if mj.opts.isFake {
+		mj.preview(msg.Action, msg)
+		return urls
+	}
+	if err := apply(); err != nil {
+		return urls.WithError(err)
 	}
 	if !mj.opts.isSummary {
 		mj.status.PrintMsg(msg)
