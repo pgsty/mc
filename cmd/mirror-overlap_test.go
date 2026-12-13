@@ -332,6 +332,8 @@ func TestMirrorNestedS3Target(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodHead && r.URL.Path == "/bucket/":
+		case r.Method == http.MethodHead && (r.URL.Path == "/bucket/a//b?/a//bx/sibling" || r.URL.Path == "/bucket/a//b?/a/b?/other"):
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
 			switch r.URL.Query().Get("prefix") {
 			case "":
@@ -365,6 +367,8 @@ func TestMirrorNestedS3Target(t *testing.T) {
 func TestMirrorNestedBucketAtAliasRoot(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/archive/archive-2/doc":
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodGet && r.URL.Path == "/":
 			_, _ = io.WriteString(w, `<ListAllMyBucketsResult><Buckets>
 				<Bucket><Name>archive</Name></Bucket><Bucket><Name>archive-2</Name></Bucket>
@@ -413,6 +417,8 @@ func TestMirrorAcrossAliasRoots(t *testing.T) {
 	endpoint := func(contents string) *httptest.Server {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
+			case r.Method == http.MethodHead && contents == "" && r.URL.Path == "/bucket/a//doc":
+				w.WriteHeader(http.StatusNotFound)
 			case r.Method == http.MethodGet && r.URL.Path == "/":
 				_, _ = io.WriteString(w, "<ListAllMyBucketsResult><Buckets><Bucket><Name>bucket</Name></Bucket></Buckets></ListAllMyBucketsResult>")
 			case r.Method == http.MethodGet && r.URL.Path == "/bucket/" && r.URL.Query().Has("list-type"):

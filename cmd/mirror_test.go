@@ -892,8 +892,15 @@ func TestMirrorAliasRootEmptyBucket(t *testing.T) {
 	const bucket = "app"
 	const sibling = bucket + "-1"
 	var exists, reversed atomic.Bool
+	var denied atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodHead && (r.URL.Path == "/app/x" || r.URL.Path == "/app/"):
+			denied.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		case r.Method == http.MethodHead && r.URL.Path == "/orphan/":
+			w.Header().Set("X-Minio-Error-Code", "NoSuchBucket")
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodGet && r.URL.Path == "/":
 			buckets := "<Bucket><Name>" + sibling + "</Name></Bucket>"
 			if exists.Load() {
@@ -994,6 +1001,74 @@ func TestMirrorAliasRootEmptyBucket(t *testing.T) {
 		}
 		if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
 			t.Fatalf("file in place of local bucket directory: %q, %v", data, err)
+		}
+	})
+	t.Run("target-only entries outside the bucket namespace", func(t *testing.T) {
+		exists.Store(true)
+		target := t.TempDir()
+		dir := filepath.Join(target, "local_only")
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		paths := []string{filepath.Join(target, "x"), filepath.Join(dir, "child")}
+		for _, path := range paths {
+			if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mirror(t, "--remove", "--dry-run", "b4", target)
+		for _, path := range paths {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mirror(t, "--remove", "b4", target)
+		for _, path := range []string{paths[0], dir} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("unexpected target entry %s after --remove: %v", path, err)
+			}
+		}
+	})
+	t.Run("object under a valid bucket still needs an exact check", func(t *testing.T) {
+		exists.Store(true)
+		target := t.TempDir()
+		if err := os.Mkdir(filepath.Join(target, bucket), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(target, bucket, "x")
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, extra := range [][]string{{"--dry-run"}, nil} {
+			args := append([]string{"--json", "mirror", "--remove"}, extra...)
+			before := denied.Load()
+			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4", target)...)
+			if result.exitCode != 1 || denied.Load() == before {
+				t.Fatalf("expected failed source check: exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+				t.Fatalf("changed local file on failed source check: %q, %v", data, err)
+			}
+		}
+	})
+	t.Run("unlisted bucket shares a directory spelling", func(t *testing.T) {
+		exists.Store(false)
+		target := t.TempDir()
+		dir := filepath.Join(target, "APP")
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(target, bucket)); os.IsNotExist(err) {
+			t.Skip("requires a case-insensitive volume")
+		}
+		child := filepath.Join(dir, "x")
+		if err := os.WriteFile(child, []byte("hidden"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := denied.Load()
+		result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "b4", target)
+		if data, err := os.ReadFile(child); err != nil || string(data) != "hidden" || result.exitCode != 1 || denied.Load() == before {
+			t.Fatalf("unlisted source access should fail closed: %v exit=%d probes=%d", err, result.exitCode, denied.Load()-before)
 		}
 	})
 	t.Run("bucket spelling on the target volume", func(t *testing.T) {
@@ -2396,5 +2471,229 @@ func TestMirrorRemoveRepeatedPage(t *testing.T) {
 		if result.exitCode == 0 || !bytes.Contains(result.stdout, []byte("target listing")) || bytes.Contains(result.stdout, []byte(`"action":"remove"`)) {
 			t.Fatalf("preview=%t: exit=%d stdout=%s stderr=%s", preview, result.exitCode, result.stdout, result.stderr)
 		}
+	}
+}
+
+// The same child may be returned by only one of two successful inventories.
+// A HEAD on the exact key can still find it on both servers.
+func TestMirrorOneSidedListing(t *testing.T) {
+	for _, tc := range []struct {
+		name, missing string
+		status        int
+	}{
+		{"keep-target", "source", http.StatusOK},
+		{"no-clobber", "target", http.StatusOK},
+		{"unknown-source", "source", http.StatusForbidden},
+		{"unknown-target", "target", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var heads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodHead && r.URL.Path == "/source/":
+				case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+					io.WriteString(w, "<ListBucketResult><Contents><Key>reports</Key><Size>1</Size></Contents>")
+					if r.URL.Path != "/"+tc.missing+"/" {
+						io.WriteString(w, "<Contents><Key>reports/2025.csv</Key><Size>4</Size></Contents>")
+					}
+					io.WriteString(w, "</ListBucketResult>")
+				case r.Method == http.MethodHead && r.URL.Path == "/"+tc.missing+"/reports/2025.csv":
+					heads.Add(1)
+					w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+					w.WriteHeader(tc.status)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			for _, dry := range []bool{false, true} {
+				args := []string{"--json", "mirror"}
+				if tc.missing == "source" {
+					args = append(args, "--remove")
+				}
+				if dry {
+					args = append(args, "--dry-run")
+				}
+				r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/source/", "b4/target/")...)
+				if n := heads.Swap(0); n != 1 || r.exitCode != 1 || bytes.Contains(r.stdout, []byte(`"action":`)) {
+					t.Fatalf("dry=%v heads=%d exit=%d: %s %s", dry, n, r.exitCode, r.stdout, r.stderr)
+				}
+			}
+		})
+	}
+}
+
+func TestMirrorConditionalUpload(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "new"), []byte("body"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, overwrite := range []bool{false, true} {
+		var puts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+				io.WriteString(w, "<ListBucketResult/>")
+			case r.Method == http.MethodPut && r.URL.Path == "/target/new":
+				puts.Add(1)
+				if got := r.Header.Get("If-None-Match"); got != map[bool]string{true: "", false: "*"}[overwrite] {
+					t.Errorf("overwrite=%v If-None-Match=%q", overwrite, got)
+				}
+				if !overwrite {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
+				}
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		args := []string{"--json", "mirror"}
+		if overwrite {
+			args = append(args, "--overwrite")
+		}
+		r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, dir, "b4/target/")...)
+		server.Close()
+		if puts.Load() != 1 || (r.exitCode == 0) != overwrite {
+			t.Fatalf("overwrite=%v puts=%d exit=%d: %s %s", overwrite, puts.Load(), r.exitCode, r.stdout, r.stderr)
+		}
+	}
+}
+
+func TestMirrorCreateTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, root, code       string
+		watch, overwrite, fail bool
+	}{
+		{"site preview", "/", "NoSuchBucket", false, false, false},
+		{"site watch preview", "/", "NoSuchBucket", true, false, false},
+		{"named bucket", "/target/", "NoSuchBucket", false, false, true},
+		{"watch denied", "/", "AccessDenied", true, false, true},
+		{"watch delete marker", "/target/", "NoSuchKey", true, false, false},
+		{"explicit overwrite", "/target/", "", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var heads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead || r.URL.Path != "/target/key" || tc.overwrite {
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+				}
+				heads.Add(1)
+				w.Header().Set("X-Minio-Error-Code", tc.code)
+				if tc.code == "NoSuchKey" {
+					w.Header().Set("X-Amz-Delete-Marker", "true")
+				}
+				if tc.code == "AccessDenied" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer server.Close()
+			withRegionTestAliases(t, server.URL, map[string]string{"pair": "us-east-1"}, "us-east-1", "")
+			job := mirrorJob{
+				opts:       mirrorOptions{isWatch: tc.watch, isOverwrite: tc.overwrite, isFake: true, isSummary: true},
+				targetRoot: *newClientURL(server.URL + tc.root), status: NewQuietStatus(http.NoBody),
+			}
+			u := URLs{
+				SourceAlias: "pair", SourceContent: &ClientContent{URL: *newClientURL(server.URL + "/source/key"), Size: 1},
+				TargetAlias: "pair", TargetContent: &ClientContent{URL: *newClientURL(server.URL + "/target/key")},
+			}
+			var result URLs
+			if tc.watch {
+				result = job.doMirrorWatch(t.Context(), nil, u, EventInfo{Type: notification.ObjectCreatedPut})
+			} else {
+				result = job.doMirror(t.Context(), u, EventInfo{}, "/target/key", nil)
+			}
+			if (result.Error != nil) != tc.fail || result.Error != nil && isErrIgnored(result.Error) ||
+				!tc.overwrite && heads.Load() != 1 {
+				t.Fatalf("heads=%d error=%v", heads.Load(), result.Error)
+			}
+		})
+	}
+}
+
+// One-sided active-active inventory entries are deferred. Preserve the
+// create-only intent through the spill file and the signed write request.
+func TestMirrorDeferredCreateOnly(t *testing.T) {
+	t.Setenv("MC_UPLOAD_MULTIPART_SIZE", "")
+	for _, tc := range []struct {
+		name, dst, method string
+		size              int
+	}{
+		{"copy", "sender", "HEAD", 1},
+		{"put", "peer", "PUT", 1},
+		{"multipart", "peer", "POST", 64<<20 + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checked atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Query().Has("list-type"):
+					io.WriteString(w, "<ListBucketResult>")
+					if r.URL.Path == "/source/" {
+						fmt.Fprintf(w, "<Contents><Key>key</Key><Size>%d</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>", tc.size)
+					}
+					io.WriteString(w, "</ListBucketResult>")
+				case r.Method == "GET" && r.URL.Path == "/source/key":
+					w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+					w.Header().Set("Content-Length", fmt.Sprint(tc.size))
+					buf := make([]byte, 32<<10)
+					for left := tc.size; left > 0; left -= len(buf) {
+						if _, err := w.Write(buf[:min(left, len(buf))]); err != nil {
+							return
+						}
+					}
+				case r.Method == tc.method && r.URL.Path == "/target/key":
+					checked.Add(1)
+					if tc.method == "HEAD" {
+						w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+						return
+					}
+					sig := r.Header.Get("Authorization")
+					if r.URL.Query().Has("uploads") != (tc.method == "POST") || r.Header.Get("If-None-Match") != "*" ||
+						r.Header.Get(mirrorReplayHeader) != mirrorReplayActive || !strings.Contains(sig, "if-none-match") || !strings.Contains(sig, mirrorReplayHeader) {
+						t.Error("missing signed create-only or replay condition")
+					}
+					w.WriteHeader(http.StatusPreconditionFailed)
+					io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			withRegionTestAliases(t, server.URL, map[string]string{"sender": "us-east-1", "peer": "us-east-1"}, "us-east-1", "")
+			job := mirrorJob{opts: mirrorOptions{activeActive: true, isOverwrite: true, isSummary: true}, status: NewQuietStatus(http.NoBody)}
+			ch := make(chan URLs)
+			go deltaSourceTarget(t.Context(), "sender/source/", tc.dst+"/target/", job.opts, ch)
+			var q mirrorQueue
+			defer q.close()
+			for u := range ch {
+				if u.Error != nil || !u.MirrorCreateOnly {
+					t.Fatalf("expected a deferred create: %v", u.Error)
+				}
+				u.SourceContent.ETag = strings.Repeat("a", mirrorQueueMemory)
+				if err := q.add(u); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := q.flush(); err != nil || q.file == nil {
+				t.Fatalf("spill: %v", err)
+			}
+			err := q.replay(t.Context(), func(u URLs) {
+				if !u.MirrorCreateOnly {
+					t.Fatal("lost create-only in deferred plan")
+				}
+				if result := job.doMirror(t.Context(), u, EventInfo{}, u.TargetContent.URL.Path, nil); result.Error == nil ||
+					isErrIgnored(result.Error) {
+					t.Fatalf("unreported conflict: %v", result.Error)
+				}
+			})
+			if err != nil || checked.Load() != 1 {
+				t.Fatalf("checks=%d replay=%v", checked.Load(), err)
+			}
+		})
 	}
 }

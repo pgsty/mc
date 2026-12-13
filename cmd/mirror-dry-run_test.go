@@ -103,6 +103,8 @@ func TestMirrorDryRunRemote(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodHead && r.URL.Path == "/source/":
+		case r.Method == http.MethodHead && r.URL.Path == "/source/old//item":
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
 			key := "new//item"
 			if r.URL.Path == "/target/" {
@@ -183,6 +185,8 @@ func TestMirrorDryRunRespectsOverwrite(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodHead && r.URL.Path == "/source/":
+		case r.Method == http.MethodHead && r.URL.Path == "/target/new":
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
 			if r.URL.Path == "/source/" {
 				_, _ = io.WriteString(w, `<ListBucketResult>

@@ -476,10 +476,11 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 			}
 
 			URLsCh <- URLs{
-				SourceAlias:   sourceAlias,
-				SourceContent: sourceContent,
-				TargetAlias:   targetAlias,
-				TargetContent: targetContent,
+				SourceAlias:      sourceAlias,
+				SourceContent:    sourceContent,
+				TargetAlias:      targetAlias,
+				TargetContent:    targetContent,
+				MirrorCreateOnly: opts.activeActive,
 			}
 		case differInSecond:
 			if !opts.isRemove {

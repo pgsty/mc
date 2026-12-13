@@ -144,7 +144,9 @@ func mirrorObjectServer(t *testing.T, keys []string) *httptest.Server {
 		case r.Method == http.MethodGet || r.Method == http.MethodHead:
 			k := strings.TrimPrefix(r.URL.Path, "/bucket/")
 			if !slices.Contains(keys, k) {
-				t.Errorf("unexpected key: %s", k)
+				if r.Method != http.MethodHead || !strings.HasPrefix(r.URL.Path, "/bucket/") {
+					t.Errorf("unexpected key: %s", k)
+				}
 				w.WriteHeader(404)
 				return
 			}
