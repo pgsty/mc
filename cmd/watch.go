@@ -45,10 +45,11 @@ type EventInfo struct {
 
 // WatchOptions contains watch configuration options
 type WatchOptions struct {
-	Prefix    string
-	Suffix    string
-	Events    []string
-	Recursive bool
+	Prefix        string
+	Suffix        string
+	Events        []string
+	Recursive     bool
+	waitForListen bool
 }
 
 // WatchObject captures watch channels to read and listen on.
@@ -129,8 +130,9 @@ func (w *Watcher) Stop() {
 // Join the watcher with client
 func (w *Watcher) Join(ctx context.Context, client Client, recursive bool) *probe.Error {
 	wo, err := client.Watch(ctx, WatchOptions{
-		Recursive: recursive,
-		Events:    []string{"put", "delete", "bucket-creation", "bucket-removal"},
+		Recursive:     recursive,
+		waitForListen: true,
+		Events:        []string{"put", "delete", "bucket-creation", "bucket-removal"},
 	})
 	if err != nil {
 		return err

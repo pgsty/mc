@@ -263,7 +263,7 @@ func newFactory() func(config *Config) (Client, *probe.Error) {
 				Secure:          settings.key.secure,
 				Region:          settings.key.region,
 				BucketLookup:    settings.key.lookup,
-				Transport:       transport,
+				Transport:       listenTransport{transport},
 				TrailingHeaders: settings.key.trailingHeaders,
 			}
 
@@ -853,6 +853,33 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 	return eventsInfo
 }
 
+// The SDK filters empty notification heartbeats before returning records.
+// Observe success on the actual event stream, never a region lookup or a
+// different request using the same cached client.
+type listenReadyKey struct{}
+
+type listenTransport struct{ http.RoundTripper }
+
+func (tr listenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	notify, _ := req.Context().Value(listenReadyKey{}).(func())
+	if notify == nil || req.Method != http.MethodGet || !req.URL.Query().Has("events") {
+		return tr.RoundTripper.RoundTrip(req)
+	}
+	// This optional hint asks SILO to flush its first heartbeat as soon
+	// as it has subscribed. It grants no permissions. Older servers send
+	// their first response with a notification or the next regular ping.
+	req = req.Clone(req.Context())
+	req.Header.Set("X-Silo-Mirror-Listen", "ready-v1")
+	resp, err := tr.RoundTripper.RoundTrip(req)
+	if err == nil && resp.StatusCode == http.StatusOK {
+		media, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+		if strings.EqualFold(strings.TrimSpace(media), "text/event-stream") {
+			notify()
+		}
+	}
+	return resp, err
+}
+
 // Watch - Start watching on all bucket events for a given account ID.
 func (c *S3Client) Watch(ctx context.Context, options WatchOptions) (*WatchObject, *probe.Error) {
 	// Extract bucket and object.
@@ -898,6 +925,11 @@ func (c *S3Client) Watch(ctx context.Context, options WatchOptions) (*WatchObjec
 	}
 
 	listenCtx, listenCancel := context.WithCancel(ctx)
+	var ready chan struct{}
+	if options.waitForListen {
+		ready = make(chan struct{})
+		listenCtx = context.WithValue(listenCtx, listenReadyKey{}, sync.OnceFunc(func() { close(ready) }))
+	}
 
 	var eventsCh <-chan notification.Info
 	if bucket != "" {
@@ -945,6 +977,25 @@ func (c *S3Client) Watch(ctx context.Context, options WatchOptions) (*WatchObjec
 		}
 	}()
 
+	if ready != nil {
+		// The SDK starts its HTTP request on another goroutine. Do not
+		// consume the first real event here: it belongs to the watcher.
+		select {
+		case <-ready:
+		case err, ok := <-wo.ErrorChan:
+			listenCancel()
+			if !ok {
+				return nil, probe.NewError(errors.New("notification stream closed before subscription"))
+			}
+			return nil, err
+		case <-ctx.Done():
+			listenCancel()
+			return nil, probe.NewError(ctx.Err())
+		case <-time.After(30 * time.Second):
+			listenCancel()
+			return nil, probe.NewError(errors.New("timed out waiting for the source notification stream"))
+		}
+	}
 	return wo, nil
 }
 

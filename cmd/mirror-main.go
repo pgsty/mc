@@ -1993,7 +1993,11 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 			if !ok {
 				fatalIf(errInvalidArgument(), "Cannot verify active-active write origin.")
 			}
-			fatalIf(probe.NewError(s3.checkMirrorWriteOrigin(ctx)), "Same-alias active-active mirrors require SILO write origin support.")
+			originErr := s3.checkMirrorWriteOrigin(ctx)
+			if ctx.Err() != nil {
+				return false
+			}
+			fatalIf(probe.NewError(originErr), "Same-alias active-active mirrors require SILO write origin support.")
 		}
 	}
 
@@ -2043,6 +2047,28 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 		mj.opts.localBucketNames = set.NewStringSet()
 	}
 
+	// Subscribe before either inventory. Even the bucket pass can
+	// modify the destination. mirror takes ownership after preflight.
+	started := false
+	if mj.opts.isWatch || mj.opts.activeActive {
+		if err := mj.watchURL(ctx, srcClt); err != nil {
+			// Let mainMirror return the signal's exit status, without
+			// treating an intentional shutdown as a subscription failure.
+			if ctx.Err() != nil {
+				return false
+			}
+			if mj.opts.activeActive {
+				errorIf(err, "Failed to start monitoring.. retrying")
+				return true
+			}
+			fatalIf(err, "Failed to start monitoring.")
+		}
+		defer func() {
+			if !started {
+				mj.watcher.Stop()
+			}
+		}()
+	}
 	if mirrorSrcBuckets || createDstBuckets {
 		mj.opts.failedBuckets = set.NewStringSet()
 		mj.retainedBuckets = make(map[string]Client)
@@ -2166,18 +2192,7 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 		mj.initStatus()
 		return mj.monitorMirrorStatus(func() {})
 	}
-	if mj.opts.isWatch || mj.opts.activeActive {
-		// monitor mode will watch the source folders for changes,
-		// and queue them for copying.
-		if err := mj.watchURL(ctx, srcClt); err != nil {
-			if mj.opts.activeActive {
-				errorIf(err, "Failed to start monitoring.. retrying")
-				return true
-			}
-			fatalIf(err, "Failed to start monitoring.")
-		}
-	}
-
+	started = true
 	return mj.mirror(ctx)
 }
 
