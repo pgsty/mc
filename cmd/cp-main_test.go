@@ -606,22 +606,30 @@ func TestCopyRejectsConflictingVersionSelectors(t *testing.T) {
 }
 
 func TestCopyPreserveSelectedVersion(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("--preserve is not supported on Windows")
-	}
-	for _, tc := range []struct{ attr, want string }{
-		{"", "v1"},
-		{"rev=override", "override"},
-		{"X-Amz-Meta-Rev=override", "override"},
-		{"rev=short;X-Amz-Meta-Rev=explicit", "explicit"},
+	for _, tc := range []struct{ attr, class, want string }{
+		{"", "", "v1"},
+		{"note=added", "", "v1"},
+		{"", "STANDARD", "v1"},
+		{"rev=override", "", "override"},
+		{"X-Amz-Meta-Rev=override", "", "override"},
+		{"rev=short;X-Amz-Meta-Rev=explicit", "", "explicit"},
 	} {
-		t.Run("attr="+tc.attr, func(t *testing.T) {
+		t.Run("attr="+tc.attr+"/class="+tc.class, func(t *testing.T) {
+			rewind := tc.attr == "note=added" || tc.class != ""
+			if !rewind && runtime.GOOS == "windows" {
+				t.Skip("--preserve is not supported on Windows")
+			}
 			var copies atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/xml")
 				switch {
 				case r.URL.Query().Has("object-lock"):
 					_, _ = io.WriteString(w, "<ObjectLockConfiguration/>")
+				case r.URL.Query().Has("versions"):
+					_, _ = io.WriteString(w, `<ListVersionsResult>
+						<Version><Key>source</Key><VersionId>new</VersionId><LastModified>2026-01-05T00:00:00Z</LastModified><Size>7</Size></Version>
+						<Version><Key>source</Key><VersionId>old</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified><Size>5</Size></Version>
+					</ListVersionsResult>`)
 				case r.URL.Query().Has("list-type"):
 					_, _ = io.WriteString(w, "<ListBucketResult/>")
 				case r.Method == http.MethodHead && r.URL.Path == "/bucket/source":
@@ -629,6 +637,8 @@ func TestCopyPreserveSelectedVersion(t *testing.T) {
 					w.Header().Set("Content-Length", "5")
 					w.Header().Set("ETag", `"etag"`)
 					w.Header().Set("X-Amz-Meta-Rev", "v1")
+					w.Header().Set("Content-Type", "image/png")
+					w.Header().Set(AmzObjectLockLegalHold, "ON")
 					if r.URL.Query().Get("versionId") != "old" {
 						t.Errorf("metadata lookup lost version ID: %s", r.URL)
 						w.Header().Set("X-Amz-Meta-Rev", "v2")
@@ -639,6 +649,12 @@ func TestCopyPreserveSelectedVersion(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 				case r.Method == http.MethodPut && r.URL.Path == "/bucket/target":
 					copies.Add(1)
+					checkCopyLock(t, r.Header, "")
+					if rewind && (r.Header.Get("Content-Type") != "image/png" ||
+						r.Header.Get("X-Amz-Storage-Class") != tc.class ||
+						tc.attr != "" && r.Header.Get("X-Amz-Meta-Note") != "added") {
+						t.Error("as-of copy did not merge the selected version's headers")
+					}
 					src := r.Header.Get("X-Amz-Copy-Source")
 					if !strings.HasSuffix(src, "bucket/source?versionId=old") || r.Header.Get("X-Amz-Meta-Rev") != tc.want || r.Header.Get("X-Amz-Meta-Onlynew") != "" {
 						t.Errorf("copy source=%q rev=%q onlynew=%q", src, r.Header.Get("X-Amz-Meta-Rev"), r.Header.Get("X-Amz-Meta-Onlynew"))
@@ -651,8 +667,14 @@ func TestCopyPreserveSelectedVersion(t *testing.T) {
 			}))
 			defer server.Close()
 			args := []string{"--json", "cp", "-a", "--version-id", "old"}
+			if rewind {
+				args = []string{"--json", "cp", "--rewind=2026-01-04T00:00:00Z"}
+			}
 			if tc.attr != "" {
 				args = append(args, "--attr", tc.attr)
+			}
+			if tc.class != "" {
+				args = append(args, "--storage-class", tc.class)
 			}
 			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/source", "b4/bucket/target")...)
 			if r.exitCode != 0 || copies.Load() != 1 {

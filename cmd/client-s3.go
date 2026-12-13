@@ -782,7 +782,8 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 					Size:         record.S3.Object.Size,
 					UserMetadata: record.S3.Object.UserMetadata,
 					Path:         u.String(),
-					Type:         notification.EventType("s3:ObjectCreated:PutRetention"),
+					Type:         notification.ObjectCreatedPutRetention,
+					VersionID:    record.S3.Object.VersionID,
 					Host:         record.Source.Host,
 					Port:         record.Source.Port,
 					UserAgent:    record.Source.UserAgent,
@@ -793,7 +794,8 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 					Size:         record.S3.Object.Size,
 					UserMetadata: record.S3.Object.UserMetadata,
 					Path:         u.String(),
-					Type:         notification.EventType("s3:ObjectCreated:PutLegalHold"),
+					Type:         notification.ObjectCreatedPutLegalHold,
+					VersionID:    record.S3.Object.VersionID,
 					Host:         record.Source.Host,
 					Port:         record.Source.Port,
 					UserAgent:    record.Source.UserAgent,
@@ -1027,7 +1029,7 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 	}
 
 	if lh, ok := metadata[AmzObjectLockLegalHold]; ok {
-		destOpts.LegalHold = minio.LegalHoldStatus(lh)
+		destOpts.LegalHold = minio.LegalHoldStatus(strings.ToUpper(lh))
 		delete(metadata, AmzObjectLockLegalHold)
 	}
 
@@ -1176,12 +1178,13 @@ func (c *S3Client) Put(ctx context.Context, reader io.Reader, size int64, progre
 
 	if lockModeStr != "" {
 		opts.Mode = lockMode
-		opts.SendContentMd5 = true
 	}
 
 	if lh, ok := metadata[AmzObjectLockLegalHold]; ok {
 		delete(metadata, AmzObjectLockLegalHold)
 		opts.LegalHold = minio.LegalHoldStatus(strings.ToUpper(lh))
+	}
+	if (opts.Mode != "" || opts.LegalHold != "") && !opts.Checksum.IsSet() {
 		opts.SendContentMd5 = true
 	}
 

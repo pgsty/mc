@@ -36,6 +36,7 @@ import (
 	"github.com/minio/cli"
 	json "github.com/minio/colorjson"
 	"github.com/minio/mc/pkg/probe"
+	"github.com/minio/minio-go/v7"
 	"github.com/pgsty/silo-pkg/v3/console"
 )
 
@@ -414,6 +415,35 @@ func printCopyURLsError(cpURLs *URLs) {
 	}
 }
 
+// Set only the requested fields. Leaving one unset lets the destination
+// apply its policy, regardless of how the bytes are transferred.
+func setCopyLockHeaders(headers map[string]string, mode, duration, hold string) *probe.Error {
+	if mode != "" {
+		m := minio.RetentionMode(strings.ToUpper(mode))
+		if !m.IsValid() {
+			return probe.NewError(errors.New("invalid retention mode"))
+		}
+		validity, unit, err := parseRetentionValidity(duration)
+		if err != nil {
+			return err
+		}
+		until, err := getRetainUntilDate(validity, unit)
+		if err != nil {
+			return err
+		}
+		headers[AmzObjectLockMode] = string(m)
+		headers[AmzObjectLockRetainUntilDate] = until
+	}
+	if hold != "" {
+		status := minio.LegalHoldStatus(strings.ToUpper(hold))
+		if !status.IsValid() {
+			return errInvalidArgument().Trace(hold)
+		}
+		headers[AmzObjectLockLegalHold] = string(status)
+	}
+	return nil
+}
+
 func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.Context, encryptionKeys map[string][]prefixSSEPair, isMvCmd bool) error {
 	var userMetadata map[string]string
 	if attr := cli.String("attr"); attr != "" {
@@ -538,16 +568,9 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 					cpURLs.TargetContent.StorageClass = storageClass
 				}
 
-				if rm := cli.String(rmFlag); rm != "" {
-					cpURLs.TargetContent.RetentionMode = rm
-					cpURLs.TargetContent.RetentionEnabled = true
-				}
-				if rd := cli.String(rdFlag); rd != "" {
-					cpURLs.TargetContent.RetentionDuration = rd
-				}
-				if lh := cli.String(lhFlag); lh != "" {
-					cpURLs.TargetContent.LegalHold = strings.ToUpper(lh)
-					cpURLs.TargetContent.LegalHoldEnabled = true
+				if err := setCopyLockHeaders(cpURLs.TargetContent.Metadata, cli.String(rmFlag), cli.String(rdFlag), cli.String(lhFlag)); err != nil {
+					statusCh <- cpURLs.WithError(err)
+					continue
 				}
 
 				if tags := cli.String("tags"); tags != "" || cli.IsSet("tags") {

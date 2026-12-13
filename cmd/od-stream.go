@@ -325,8 +325,7 @@ func odDownload(ctx context.Context, odURLs URLs, args argKVS) (odMessage, error
 	pg := newAccounter(-1)
 
 	// Upload the file.
-	total, err := putTargetStream(ctx, "", targetPath, "", "", "",
-		reader, -1, pg, PutOptions{})
+	total, err := putTargetStream(ctx, "", targetPath, reader, -1, pg, PutOptions{})
 	if err != nil {
 		return odMessage{}, err.Trace(targetPath).ToGoError()
 	}

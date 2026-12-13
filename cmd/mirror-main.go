@@ -330,6 +330,12 @@ func (m mirrorMessage) String() string {
 	if m.EventTime != "" {
 		msg = console.Colorize("Time", fmt.Sprintf("[%s] ", m.EventTime))
 	}
+	if m.Action == "retention" || m.Action == "legal-hold" {
+		if m.DryRun {
+			msg += "DRYRUN: "
+		}
+		return msg + "Updating " + m.Action + " on " + console.Colorize("Mirror", fmt.Sprintf("`%s`", m.Target))
+	}
 	if m.DryRun {
 		if m.Action == "remove" {
 			return msg + "DRYRUN: Removing " + console.Colorize("Removed", fmt.Sprintf("`%s`", m.Target))
@@ -616,7 +622,10 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 
 // doMirror - Mirror an object to multiple destination. URLs status contains a copy of sURLs and error if any.
 func (mj *mirrorJob) doMirrorWatch(ctx context.Context, tgtSSE encrypt.ServerSide, sURLs URLs, event EventInfo) URLs {
-	shouldQueue := false
+	// Lock changes are version-specific control operations, never data copies.
+	if isLockNotification(event.Type) {
+		return mj.mirrorLockEvent(ctx, sURLs, event)
+	}
 	if !mj.opts.isOverwrite && !mj.opts.activeActive {
 		targetClient, err := newClientFromAlias(sURLs.TargetAlias, sURLs.TargetContent.URL.String())
 		if err != nil {
@@ -625,23 +634,15 @@ func (mj *mirrorJob) doMirrorWatch(ctx context.Context, tgtSSE encrypt.ServerSid
 		}
 		_, err = targetClient.Stat(ctx, StatOptions{sse: tgtSSE})
 		if err == nil {
-			if !sURLs.SourceContent.RetentionEnabled && !sURLs.SourceContent.LegalHoldEnabled {
-				return sURLs.WithError(probe.NewError(ObjectAlreadyExists{}))
-			}
-		} // doesn't exist
-		shouldQueue = true
+			return sURLs.WithError(probe.NewError(ObjectAlreadyExists{}))
+		}
 	}
-	if shouldQueue || mj.opts.isOverwrite || mj.opts.activeActive {
-		// adjust total, because we want to show progress of
-		// the item still queued to be copied.
-		mj.status.Add(sURLs.SourceContent.Size)
-		mj.status.SetTotal(mj.status.Get()).Update()
-		mj.status.AddCounts(1)
-		sURLs.TotalSize = mj.status.Get()
-		sURLs.TotalCount = mj.status.GetCounts()
-		return mj.doMirror(ctx, sURLs, event, sURLs.TargetContent.URL.Path, mj.opts.localRoot)
-	}
-	return sURLs.WithError(probe.NewError(ObjectAlreadyExists{}))
+	mj.status.Add(sURLs.SourceContent.Size)
+	mj.status.SetTotal(mj.status.Get()).Update()
+	mj.status.AddCounts(1)
+	sURLs.TotalSize = mj.status.Get()
+	sURLs.TotalCount = mj.status.GetCounts()
+	return mj.doMirror(ctx, sURLs, event, sURLs.TargetContent.URL.Path, mj.opts.localRoot)
 }
 
 func convertSizeToTag(size int64) string {
@@ -1113,12 +1114,10 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 			mirrorURL := URLs{
 				SourceAlias: sourceAlias,
 				SourceContent: &ClientContent{
-					URL:              *sourceURL,
-					RetentionEnabled: event.Type == notification.EventType("s3:ObjectCreated:PutRetention"),
-					LegalHoldEnabled: event.Type == notification.EventType("s3:ObjectCreated:PutLegalHold"),
-					Size:             event.Size,
-					Time:             sourceModTime,
-					Metadata:         event.UserMetadata,
+					URL:      *sourceURL,
+					Size:     event.Size,
+					Time:     sourceModTime,
+					Metadata: event.UserMetadata,
 				},
 				TargetAlias:      targetAlias,
 				TargetContent:    &ClientContent{URL: *targetURL},
@@ -1137,13 +1136,20 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				// to avoid copying it.
 				continue
 			}
-			queue(func() URLs {
+			enqueue := queue
+			size := mirrorURL.SourceContent.Size
+			if isLockNotification(event.Type) {
+				// Complete the data copy before updating its lock, even with
+				// concurrent workers. Later versions must wait their turn too.
+				enqueue, size = mj.parallel.queueTaskWithBarrier, 0
+			}
+			enqueue(func() URLs {
 				if err := guard(); err != nil {
 					mirrorURL.ErrorCond = differInLocalName
 					return mirrorURL.WithError(err)
 				}
 				return mj.doMirrorWatch(ctx, tgtSSE, mirrorURL, event)
-			}, mirrorURL.SourceContent.Size)
+			}, size)
 		} else if deleteEvent {
 			if targetAlias != "" && strings.Contains(event.UserAgent, uaMirrorAppName+":"+targetAlias) {
 				// Ignore delete cascading delete events if cyclical.

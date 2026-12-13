@@ -29,6 +29,7 @@ import (
 // EventInfo contains the information of the event that occurred and the source
 // IP:PORT of the client which triggerred the event.
 type EventInfo struct {
+	VersionID    string
 	Time         string
 	Size         int64
 	UserMetadata map[string]string

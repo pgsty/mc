@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestCopyMetadataStream(t *testing.T) {
@@ -40,6 +41,9 @@ func TestCopyMetadataStream(t *testing.T) {
 		wantTags string
 	}{
 		{"move", []string{"mv"}, "env=blue"},
+		{"checksum", []string{"cp", "--checksum=SHA256"}, "env=blue"},
+		{"hold override", []string{"cp", "--legal-hold=off"}, "env=blue"},
+		{"retention override", []string{"cp", "--retention-mode=compliance", "--retention-duration=7d"}, "env=blue"},
 		{"attribute", []string{"mv", "--attr=X-Amz-Meta-Content-Type=note"}, "env=blue"},
 		{"override", []string{"cp", "-a", "--tags=env=green"}, "env=green"},
 		{"clear", []string{"mv", "--tags="}, ""},
@@ -84,8 +88,11 @@ func TestCopyMetadataStream(t *testing.T) {
 					w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
 					w.Header().Set("Content-Length", "5")
 					w.Header().Set("Content-Type", "image/png")
+					w.Header().Set(AmzObjectLockLegalHold, "ON")
+					w.Header().Set(AmzObjectLockMode, "GOVERNANCE")
+					w.Header().Set(AmzObjectLockRetainUntilDate, "2039-01-01T00:00:00Z")
 					w.Header().Set("X-Amz-Tagging-Count", "1")
-					if tc.name != "attribute" {
+					if tc.name != "attribute" && tc.name != "checksum" {
 						w.Header().Set("X-Amz-Meta-Content-Type", "note")
 					}
 					if r.Method == http.MethodHead {
@@ -106,6 +113,7 @@ func TestCopyMetadataStream(t *testing.T) {
 					_, _ = io.WriteString(w, "bytes")
 				case r.Method == http.MethodPut && r.URL.Path == "/target/doc":
 					writes++
+					checkCopyLock(t, r.Header, tc.name)
 					if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
 						if tc.name != "plain recursive" {
 							t.Errorf("unexpected COPY from %s", src)
@@ -120,8 +128,15 @@ func TestCopyMetadataStream(t *testing.T) {
 					if data, err := io.ReadAll(body); err != nil || string(data) != "bytes" {
 						t.Errorf("body = %q, %v", data, err)
 					}
+					custom := "note"
+					if tc.name == "checksum" {
+						custom = ""
+						if !strings.EqualFold(r.Header.Get("X-Amz-Trailer"), "X-Amz-Checksum-Sha256") && r.Header.Get("X-Amz-Checksum-Sha256") == "" {
+							t.Error("missing SHA256 checksum")
+						}
+					}
 					for key, want := range map[string]string{
-						"Content-Type": "image/png", "X-Amz-Meta-Content-Type": "note",
+						"Content-Type": "image/png", "X-Amz-Meta-Content-Type": custom,
 						"X-Amz-Tagging": tc.wantTags, "X-Amz-Meta-X-Amz-Tagging-Count": "",
 					} {
 						if got := r.Header.Get(key); got != want {
@@ -309,6 +324,9 @@ func TestCopyMultipartMetadata(t *testing.T) {
 					if !move {
 						w.Header().Set("X-Amz-Meta-Content-Type", "personal")
 					}
+					w.Header().Set(AmzObjectLockLegalHold, "ON")
+					w.Header().Set(AmzObjectLockMode, "GOVERNANCE")
+					w.Header().Set(AmzObjectLockRetainUntilDate, "2039-01-01T00:00:00Z")
 					w.Header().Set("X-Amz-Meta-Team", "original")
 					if tc.name != "untagged single" && (!missing || heads == 1) {
 						w.Header().Set("X-Amz-Tagging-Count", "1")
@@ -321,6 +339,7 @@ func TestCopyMultipartMetadata(t *testing.T) {
 					}
 				case r.Method == http.MethodPost && q.Has("uploads"):
 					uploads++
+					checkCopyLock(t, r.Header, "")
 					want := map[string]string{
 						"Content-Type": "image/png", "Cache-Control": "private", "X-Amz-Meta-Content-Type": "personal",
 						"X-Amz-Meta-Team": "original", "X-Amz-Tagging": tc.wantTags, "X-Amz-Meta-X-Amz-Tagging-Count": "",
@@ -395,5 +414,67 @@ func TestCopyMultipartMetadata(t *testing.T) {
 				t.Errorf("unexpected source reads: heads=%d access=%d", heads, access)
 			}
 		})
+	}
+}
+
+func checkCopyLock(t *testing.T, headers http.Header, name string) {
+	t.Helper()
+	mode, hold := "", ""
+	if name == "hold override" {
+		hold = "OFF"
+	}
+	if name == "retention override" {
+		mode = "COMPLIANCE"
+	}
+	for key, want := range map[string]string{AmzObjectLockMode: mode, AmzObjectLockLegalHold: hold} {
+		if got := headers.Get(key); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+	until := headers.Get(AmzObjectLockRetainUntilDate)
+	if mode == "" {
+		if until != "" {
+			t.Errorf("unexpected retention deadline %q", until)
+		}
+		return
+	}
+	end, err := time.Parse(time.RFC3339, until)
+	if err != nil || time.Until(end) < 6*24*time.Hour || time.Until(end) > 8*24*time.Hour {
+		t.Errorf("expected 7 days of retention, got %q", until)
+	}
+}
+
+func TestCopyLockHeaders(t *testing.T) {
+	for _, kind := range []ClientURLType{fileSystem, objectStorage} {
+		source := &ClientContent{URL: ClientURL{Type: kind}, Metadata: map[string]string{
+			"x-amz-object-lock-legal-hold": "ON", AmzObjectLockMode: "GOVERNANCE",
+			AmzObjectLockRetainUntilDate:       "2039-01-01T00:00:00Z",
+			copyMetaPrefix + AmzObjectLockMode: "user value",
+		}}
+		m := copyMetadata(source, &ClientContent{})
+		if len(m) != 1 || m[copyMetaPrefix+AmzObjectLockMode] != "user value" {
+			t.Errorf("source lock mixed with user data: %v", m)
+		}
+	}
+}
+
+func TestCopyReplacementHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		target  ClientContent
+		replace bool
+	}{
+		{"plain", ClientContent{}, false},
+		{"policy and tags", ClientContent{Metadata: map[string]string{
+			AmzObjectLockMode: "GOVERNANCE", AmzObjectLockRetainUntilDate: "2031-01-01T00:00:00Z",
+			AmzObjectLockLegalHold: "ON", "X-Amz-Tagging": "a=b",
+		}}, false},
+		{"attribute", ClientContent{UserMetadata: map[string]string{"note": "ok"}}, true},
+		{"storage class", ClientContent{StorageClass: "STANDARD"}, true},
+		{"mirror time", ClientContent{Metadata: map[string]string{activeActiveSourceModTimeKey: "now"}}, true},
+	} {
+		if replacesCopyMetadata(&tc.target) != tc.replace {
+			t.Errorf("%s: wrong metadata replacement decision", tc.name)
+		}
 	}
 }

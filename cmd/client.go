@@ -244,12 +244,6 @@ type ClientContent struct {
 	Expiration       time.Time
 	ExpirationRuleID string
 
-	RetentionEnabled  bool
-	RetentionMode     string
-	RetentionDuration string
-	BypassGovernance  bool
-	LegalHoldEnabled  bool
-	LegalHold         string
 	VersionID         string
 	IsDeleteMarker    bool
 	IsLatest          bool

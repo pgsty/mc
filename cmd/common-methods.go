@@ -162,48 +162,11 @@ func getSourceStream(ctx context.Context, alias, urlStr string, opts getSourceOp
 	return reader, content, nil
 }
 
-// putTargetRetention sets retention headers if any
-func putTargetRetention(ctx context.Context, alias, urlStr string, metadata map[string]string) *probe.Error {
-	targetClnt, err := newClientFromAlias(alias, urlStr)
-	if err != nil {
-		return err.Trace(alias, urlStr)
-	}
-	lockModeStr, ok := metadata[AmzObjectLockMode]
-	lockMode := minio.RetentionMode("")
-	if ok {
-		lockMode = minio.RetentionMode(lockModeStr)
-		delete(metadata, AmzObjectLockMode)
-	}
-
-	retainUntilDateStr, ok := metadata[AmzObjectLockRetainUntilDate]
-	retainUntilDate := timeSentinel
-	if ok {
-		delete(metadata, AmzObjectLockRetainUntilDate)
-		if t, e := time.Parse(time.RFC3339, retainUntilDateStr); e == nil {
-			retainUntilDate = t.UTC()
-		}
-	}
-	if err := targetClnt.PutObjectRetention(ctx, "", lockMode, retainUntilDate, false); err != nil {
-		return err.Trace(alias, urlStr)
-	}
-	return nil
-}
-
 // putTargetStream writes to URL from Reader.
-func putTargetStream(ctx context.Context, alias, urlStr, mode, until, legalHold string, reader io.Reader, size int64, progress io.Reader, opts PutOptions) (int64, *probe.Error) {
+func putTargetStream(ctx context.Context, alias, urlStr string, reader io.Reader, size int64, progress io.Reader, opts PutOptions) (int64, *probe.Error) {
 	targetClnt, err := newClientFromAlias(alias, urlStr)
 	if err != nil {
 		return 0, err.Trace(alias, urlStr)
-	}
-
-	if mode != "" {
-		opts.metadata[AmzObjectLockMode] = mode
-	}
-	if until != "" {
-		opts.metadata[AmzObjectLockRetainUntilDate] = until
-	}
-	if legalHold != "" {
-		opts.metadata[AmzObjectLockLegalHold] = legalHold
 	}
 
 	n, err := targetClnt.Put(ctx, reader, size, progress, opts)
@@ -224,11 +187,11 @@ func putTargetStreamWithURL(urlStr string, reader io.Reader, size int64, opts Pu
 		opts.metadata = map[string]string{}
 	}
 	opts.metadata["Content-Type"] = contentType
-	return putTargetStream(context.Background(), alias, urlStrFull, "", "", "", reader, size, nil, opts)
+	return putTargetStream(context.Background(), alias, urlStrFull, reader, size, nil, opts)
 }
 
 // copySourceToTargetURL copies to targetURL from source.
-func copySourceToTargetURL(ctx context.Context, alias, urlStr, source, sourceVersionID, mode, until, legalHold string, size int64, progress io.Reader, opts CopyOptions) *probe.Error {
+func copySourceToTargetURL(ctx context.Context, alias, urlStr, source, sourceVersionID string, size int64, progress io.Reader, opts CopyOptions) *probe.Error {
 	targetClnt, err := newClientFromAlias(alias, urlStr)
 	if err != nil {
 		return err.Trace(alias, urlStr)
@@ -236,10 +199,6 @@ func copySourceToTargetURL(ctx context.Context, alias, urlStr, source, sourceVer
 
 	opts.versionID = sourceVersionID
 	opts.size = size
-	opts.metadata[AmzObjectLockMode] = mode
-	opts.metadata[AmzObjectLockRetainUntilDate] = until
-	opts.metadata[AmzObjectLockLegalHold] = legalHold
-
 	err = targetClnt.Copy(ctx, source, opts, progress)
 	if err != nil {
 		return err.Trace(alias, urlStr)
@@ -277,10 +236,16 @@ func copySourceHeaders(c *ClientContent) map[string]string {
 func collectCopyMetadata(m map[string]string, c *ClientContent) {
 	for k, v := range copySourceHeaders(c) {
 		key := http.CanonicalHeaderKey(k)
+		// A new version takes its lock from the destination options or bucket.
+		// Only an actual lock notification updates an existing version.
+		switch key {
+		case AmzObjectLockMode, AmzObjectLockRetainUntilDate, AmzObjectLockLegalHold:
+			continue
+		}
 		if c.URL.Type == objectStorage {
 			switch key {
 			case "Content-Type", "Content-Disposition", "Content-Encoding", "Content-Language", "Cache-Control",
-				"Expires", "X-Amz-Website-Redirect-Location", AmzObjectLockLegalHold, AmzObjectLockMode, AmzObjectLockRetainUntilDate:
+				"Expires", "X-Amz-Website-Redirect-Location":
 			default:
 				if !strings.HasPrefix(key, copyMetaPrefix) && !strings.HasPrefix(key, "X-Minio-Meta-") {
 					continue
@@ -294,10 +259,11 @@ func collectCopyMetadata(m map[string]string, c *ClientContent) {
 func copyMetadata(source, target *ClientContent) map[string]string {
 	m := make(map[string]string, len(copySourceHeaders(source))+len(target.UserMetadata))
 	collectCopyMetadata(m, source)
+	mergeCopyAttributes(m, target.UserMetadata)
+	// Explicit destination flags take precedence over generic attributes.
 	for k, v := range target.Metadata {
 		m[http.CanonicalHeaderKey(k)] = v
 	}
-	mergeCopyAttributes(m, target.UserMetadata)
 	return m
 }
 
@@ -356,6 +322,22 @@ func mergeCopyAttributes(metadata, attrs map[string]string) {
 	}
 }
 
+// CopyObject replaces the header set as a whole. Lock and tag options
+// have their own directives and do not require metadata replacement.
+func replacesCopyMetadata(target *ClientContent) bool {
+	if target.StorageClass != "" || len(target.UserMetadata) != 0 {
+		return true
+	}
+	for k := range target.Metadata {
+		switch http.CanonicalHeaderKey(k) {
+		case AmzObjectLockMode, AmzObjectLockRetainUntilDate, AmzObjectLockLegalHold, "X-Amz-Tagging":
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // Transfer metadata belongs to an exact object, including when the key
 // ends in '/'. A prefix lookup cannot supply its headers or tags.
 func statCopySource(ctx context.Context, alias string, source *ClientContent, sse encrypt.ServerSide, withTags bool) (*ClientContent, *probe.Error) {
@@ -409,45 +391,6 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	tgtSSE := getSSE(targetPath, uploadOpts.encKeyDB[targetAlias])
 
 	var err *probe.Error
-	var mode, until, legalHold string
-
-	// add object retention fields in metadata for target, if target wants
-	// to override defaults from source, usually happens in `cp` command.
-	// for the most part source metadata is copied over.
-	if uploadOpts.urls.TargetContent.RetentionEnabled {
-		m := minio.RetentionMode(strings.ToUpper(uploadOpts.urls.TargetContent.RetentionMode))
-		if !m.IsValid() {
-			return uploadOpts.urls.WithError(probe.NewError(errors.New("invalid retention mode")).Trace(targetURL.String()))
-		}
-
-		var dur uint64
-		var unit minio.ValidityUnit
-		dur, unit, err = parseRetentionValidity(uploadOpts.urls.TargetContent.RetentionDuration)
-		if err != nil {
-			return uploadOpts.urls.WithError(err.Trace(targetURL.String()))
-		}
-
-		mode = uploadOpts.urls.TargetContent.RetentionMode
-
-		until, err = getRetainUntilDate(dur, unit)
-		if err != nil {
-			return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
-		}
-	}
-
-	// add object legal hold fields in metadata for target, if target wants
-	// to override defaults from source, usually happens in `cp` command.
-	// for the most part source metadata is copied over.
-	if uploadOpts.urls.TargetContent.LegalHoldEnabled {
-		switch minio.LegalHoldStatus(uploadOpts.urls.TargetContent.LegalHold) {
-		case minio.LegalHoldDisabled:
-		case minio.LegalHoldEnabled:
-		default:
-			return uploadOpts.urls.WithError(errInvalidArgument().Trace(uploadOpts.urls.TargetContent.LegalHold))
-		}
-		legalHold = uploadOpts.urls.TargetContent.LegalHold
-	}
-
 	source, target := uploadOpts.urls.SourceContent, uploadOpts.urls.TargetContent
 	// A local empty directory represents a zero-byte marker. A remote key
 	// ending in '/' can carry both object data and metadata.
@@ -465,15 +408,17 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 
 	// Only single-part CopyObject strips X-Amz-Meta- from user headers.
 	// A known collision can go straight to GET without a preliminary HEAD.
-	multipart := canCopy && sourceURL.Type == objectStorage && !source.RetentionEnabled &&
+	multipart := canCopy && sourceURL.Type == objectStorage &&
 		useMultipartCopy(length, uploadOpts.urls.DisableMultipart)
 	if canCopy && !multipart && (needsMetadataStream(copySourceHeaders(source)) || needsMetadataStream(target.UserMetadata)) {
 		canCopy = false
 	}
 
-	// A LIST or watch event may lack headers. An existing HEAD is sufficient
-	// unless multipart copy also needs the values of the reported tags.
-	needMetadata := multipart || uploadOpts.preserve && (canCopy || localDirMarker || source.RetentionEnabled)
+	// Plain COPY inherits metadata. A LIST or a watch event may lack the
+	// headers needed for a replacement. Fetch them on the selected version
+	// only when necessary, including for storage-class changes.
+	needMetadata := multipart || uploadOpts.preserve && (canCopy || localDirMarker) ||
+		canCopy && sourceURL.Type == objectStorage && replacesCopyMetadata(target)
 	haveMetadata := sourceURL.Type == objectStorage && len(source.Metadata) != 0 && source.UserMetadata != nil
 	needTags := multipart && copyTags && knownCount != "" && knownCount != "0"
 	if needMetadata && !haveMetadata || needTags {
@@ -487,11 +432,6 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		if canCopy && !multipart && needsMetadataStream(copySourceHeaders(source)) {
 			canCopy = false
 		}
-	}
-
-	if uploadOpts.urls.SourceContent.RetentionEnabled {
-		err = putTargetRetention(ctx, targetAlias, targetURL.String(), copyMetadata(source, target))
-		return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
 	}
 
 	if canCopy {
@@ -512,8 +452,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			storageClass:     uploadOpts.urls.TargetContent.StorageClass,
 		}
 
-		err = copySourceToTargetURL(ctx, targetAlias, targetURL.String(), sourcePath, sourceVersion, mode, until,
-			legalHold, length, uploadOpts.progress, opts)
+		err = copySourceToTargetURL(ctx, targetAlias, targetURL.String(), sourcePath, sourceVersion, length, uploadOpts.progress, opts)
 	} else {
 		// Proceed with regular stream copy.
 		var (
@@ -593,11 +532,9 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		}
 
 		if isReadAt(reader) || length == 0 {
-			_, err = putTargetStream(ctx, targetAlias, targetURL.String(), mode, until,
-				legalHold, reader, length, uploadOpts.progress, putOpts)
+			_, err = putTargetStream(ctx, targetAlias, targetURL.String(), reader, length, uploadOpts.progress, putOpts)
 		} else {
-			_, err = putTargetStream(ctx, targetAlias, targetURL.String(), mode, until,
-				legalHold, io.LimitReader(reader, length), length, uploadOpts.progress, putOpts)
+			_, err = putTargetStream(ctx, targetAlias, targetURL.String(), io.LimitReader(reader, length), length, uploadOpts.progress, putOpts)
 		}
 	}
 	if err != nil {

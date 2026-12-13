@@ -1,0 +1,235 @@
+// Copyright (c) 2026 PGSTY
+//
+// This file is part of PGSTY SILO mcli
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/minio/minio-go/v7/pkg/notification"
+)
+
+func TestMirrorLockEvent(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		retention  bool
+		wantWrites int32
+		fail       bool
+	}{
+		{"hold", false, 1, false},
+		{"retention", true, 1, false},
+		{"stale", false, 0, false},
+		{"unversioned event", false, 0, true},
+		{"different content", false, 0, true},
+		{"no target version", true, 0, true},
+		{"denied", true, 0, true},
+		{"dry run", false, 0, false},
+		{"local", false, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes atomic.Int32
+			field, kind := "legal-hold", notification.ObjectCreatedPutLegalHold
+			if tc.retention {
+				field, kind = "retention", notification.ObjectCreatedPutRetention
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				src := r.URL.Path == "/source/item"
+				if tc.name == "local" || !src && r.URL.Path != "/target/item" {
+					t.Errorf("unexpected lock request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch {
+				case r.Method == http.MethodHead:
+					w.Header().Set("Content-Length", "5")
+					w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+					w.Header().Set("ETag", `"01234567890123456789012345678901"`)
+					if src {
+						w.Header().Set("X-Amz-Version-Id", "current")
+					} else if tc.name != "no target version" {
+						w.Header().Set("X-Amz-Version-Id", "destination")
+						if tc.name == "different content" {
+							w.Header().Set("ETag", `"11234567890123456789012345678901"`)
+						}
+					}
+				case r.Method == http.MethodGet && src && q.Has(field) && q.Get("versionId") == "current":
+					if tc.name == "denied" {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
+					} else if tc.retention {
+						_, _ = io.WriteString(w, "<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2039-01-01T00:00:00Z</RetainUntilDate></Retention>")
+					} else {
+						_, _ = io.WriteString(w, "<LegalHold><Status>ON</Status></LegalHold>")
+					}
+				case r.Method == http.MethodPut && !src && q.Has(field) && q.Get("versionId") == "destination":
+					writes.Add(1)
+					body, err := io.ReadAll(r.Body)
+					want := "<Status>ON</Status>"
+					if tc.retention {
+						want = "<Mode>GOVERNANCE</Mode>"
+					}
+					if err != nil || !strings.Contains(string(body), want) || r.Header.Get("X-Amz-Bypass-Governance-Retention") != "" {
+						t.Errorf("unexpected %s update %q, err %v", field, body, err)
+					}
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			withRegionTestAliases(t, server.URL, map[string]string{"b4": "us-east-1"}, "us-east-1", "")
+			job := &mirrorJob{opts: mirrorOptions{isSummary: true, isFake: tc.name == "dry run"}}
+			urls := URLs{
+				SourceAlias: "b4", SourceContent: &ClientContent{URL: *newClientURL(server.URL + "/source/item")},
+				TargetAlias: "b4", TargetContent: &ClientContent{URL: *newClientURL(server.URL + "/target/item")},
+			}
+			if tc.name == "local" {
+				urls.TargetAlias = ""
+				urls.TargetContent.URL = *newClientURL(t.TempDir())
+			}
+			ev := EventInfo{VersionID: "current", Type: kind}
+			if tc.name == "stale" {
+				ev.VersionID = "previous"
+			} else if tc.name == "unversioned event" {
+				ev.VersionID = ""
+			}
+			got := job.doMirrorWatch(t.Context(), nil, urls, ev)
+			if (got.Error != nil) != tc.fail || writes.Load() != tc.wantWrites {
+				t.Fatalf("error=%v writes=%d", got.Error, writes.Load())
+			}
+		})
+	}
+}
+
+func TestMirrorLockObjectIdentity(t *testing.T) {
+	a := lockObject{ClientContent: &ClientContent{ETag: "2f5d8070fbeb37fcc3432b8c04914dfc", Size: 12}}
+	b := lockObject{ClientContent: &ClientContent{ETag: "64030200fe0abe05aef905d395579577-1", Size: 12}}
+	if verifyLockObjects(t.Context(), a, b) != nil || verifyLockObjects(t.Context(), b, a) != nil {
+		t.Fatal("single PUT and one-part upload of the same content did not match")
+	}
+	b.ETag = fmt.Sprintf("%032x-1", 1)
+	if verifyLockObjects(t.Context(), a, b) == nil {
+		t.Fatal("different multipart ETags matched")
+	}
+	a.Checksum, b.Checksum = map[string]string{"SHA256": "digest"}, map[string]string{"SHA256": "digest"}
+	if verifyLockObjects(t.Context(), a, b) != nil {
+		t.Fatal("same SHA-256 did not match")
+	}
+	b.Size++
+	if verifyLockObjects(t.Context(), a, b) == nil {
+		t.Fatal("different sizes matched")
+	}
+}
+
+func TestMirrorLockMultipartEvent(t *testing.T) {
+	const (
+		plain = "ab56b4d92b40713acc5af89985d4b786" // MD5 of abcde
+		one   = "d4600bfd5be6d65a1d7158b29d2908db-1"
+		two   = "01234567890123456789012345678901-2"
+		four  = "23456789012345678901234567890123-4"
+	)
+	for _, tc := range []struct {
+		name, sourceTag, destTag string
+		reads, writes            int32
+	}{
+		{"server copy", two, plain, 1, 1},
+		{"stream", plain, two, 1, 1},
+		{"one part", four, one, 1, 1},
+		{"different layouts", four, two, 2, 1},
+		{"different payload", two, plain, 1, 0},
+		{"different multipart", four, two, 2, 0},
+		{"wrong version", two, plain, 1, 0},
+		{"truncated", four, two, 2, 0},
+		{"denied", two, plain, 1, 0},
+		{"encrypted", plain, "fbc249e49c68a71c13165cfaa92bd04d", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads, writes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				source := r.URL.Path == "/source/object"
+				tag, version := tc.destTag, "dest-id"
+				if source {
+					tag, version = tc.sourceTag, "source-id"
+				} else if r.URL.Path != "/dest/object" {
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+				if r.Method != http.MethodHead && q.Get("versionId") != version {
+					t.Errorf("unpinned %s %s", r.Method, r.URL)
+				}
+				switch {
+				case r.Method == http.MethodGet && source && q.Has("legal-hold"):
+					_, _ = io.WriteString(w, "<LegalHold><Status>ON</Status></LegalHold>")
+				case r.Method == http.MethodHead || r.Method == http.MethodGet:
+					w.Header().Set("ETag", fmt.Sprintf("%q", tag))
+					w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+					w.Header().Set("Content-Length", "5")
+					w.Header().Set("X-Amz-Version-Id", version)
+					if tc.name == "encrypted" {
+						w.Header().Set("X-Amz-Server-Side-Encryption", "aws:kms")
+					}
+					if r.Method == http.MethodHead {
+						return
+					}
+					reads.Add(1)
+					if source {
+						switch tc.name {
+						case "different payload", "different multipart":
+							_, _ = io.WriteString(w, "abcdF")
+							return
+						case "wrong version":
+							w.Header().Set("X-Amz-Version-Id", "unexpected")
+						case "truncated":
+							_, _ = io.WriteString(w, "abcd")
+							return
+						case "denied":
+							w.Header().Del("Content-Length")
+							w.WriteHeader(http.StatusForbidden)
+							_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
+							return
+						}
+					}
+					_, _ = io.WriteString(w, "abcde")
+				case r.Method == http.MethodPut && !source && q.Has("legal-hold"):
+					writes.Add(1)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			withRegionTestAliases(t, server.URL, map[string]string{"b4": "us-east-1"}, "us-east-1", "")
+			job := &mirrorJob{opts: mirrorOptions{isSummary: true}}
+			urls := URLs{
+				SourceAlias: "b4", SourceContent: &ClientContent{URL: *newClientURL(server.URL + "/source/object")},
+				TargetAlias: "b4", TargetContent: &ClientContent{URL: *newClientURL(server.URL + "/dest/object")},
+			}
+			ev := EventInfo{Type: notification.ObjectCreatedPutLegalHold, VersionID: "source-id"}
+			got := job.doMirrorWatch(t.Context(), nil, urls, ev)
+			if (got.Error == nil) != (tc.writes > 0) || reads.Load() != tc.reads || writes.Load() != tc.writes {
+				t.Fatalf("error=%v reads=%d writes=%d", got.Error, reads.Load(), writes.Load())
+			}
+		})
+	}
+}
