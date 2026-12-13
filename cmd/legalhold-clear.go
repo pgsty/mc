@@ -19,7 +19,6 @@ package cmd
 
 import (
 	"context"
-	"time"
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
@@ -85,9 +84,6 @@ func mainLegalHoldClear(cliCtx *cli.Context) error {
 	console.SetColor("LegalHoldMessageFailure", color.New(color.FgYellow))
 
 	targetURL, versionID, timeRef, recursive, withVersions := parseLegalHoldArgs(cliCtx)
-	if timeRef.IsZero() && withVersions {
-		timeRef = time.Now().UTC()
-	}
 
 	ctx, cancelCopy := context.WithCancel(globalContext)
 	defer cancelCopy()

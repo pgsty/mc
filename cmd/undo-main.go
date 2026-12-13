@@ -20,8 +20,8 @@ package cmd
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
@@ -149,12 +149,18 @@ func parseUndoSyntax(ctx *cli.Context) (targetAliasedURL string, last int, recur
 
 // undoVersions handles one batch of versions for a single key.
 func undoVersions(ctx context.Context, clnt Client, versions []*ClientContent, dryRun bool) (exitErr error) {
-	prefixPath := filepath.ToSlash(clnt.GetURL().Path)
-	prefixPath = strings.TrimPrefix(prefixPath[:strings.LastIndex(prefixPath, "/")+1], "./")
+	bucket, key := url2BucketAndObject(&versions[0].URL)
+	for _, v := range versions {
+		if v.VersionID == "" {
+			errorIf(probe.NewError(errors.New("missing version ID")), "Unable to undo `%s`.", key)
+			return exitStatus(globalErrorExitStatus)
+		}
+	}
+
+	displayKey := versionDisplayKey(clnt.GetURL().Path, versions[0].URL.Path)
 	printVersion := func(v *ClientContent) {
-		key := strings.TrimPrefix(filepath.ToSlash(v.URL.Path), prefixPath)
 		printMsg(undoMessage{
-			Key:            getOSDependantKey(key, v.Type.IsDir()),
+			Key:            displayKey,
 			URL:            v.URL.String(),
 			VersionID:      v.VersionID,
 			IsDeleteMarker: v.IsDeleteMarker,
@@ -170,14 +176,9 @@ func undoVersions(ctx context.Context, clnt Client, versions []*ClientContent, d
 
 	// The SDK can return successes before errors, regardless of request order.
 	// Close the bounded input up front so cancellation cannot strand a sender.
-	bucket, key := url2BucketAndObject(&versions[0].URL)
 	pending := make(map[string]*ClientContent, len(versions))
 	input := make(chan *ClientContent, len(versions))
 	for _, v := range versions {
-		if v.VersionID == "" {
-			errorIf(probe.NewError(errors.New("missing version ID")), "Unable to undo `%s`.", key)
-			return exitStatus(globalErrorExitStatus)
-		}
 		pending[v.VersionID] = v
 		input <- v
 	}
@@ -222,8 +223,6 @@ func undoURL(ctx context.Context, aliasedURL string, last int, recursive, dryRun
 	clnt, err := newClient(aliasedURL)
 	fatalIf(err.Trace(aliasedURL), "Unable to initialize target `"+aliasedURL+"`.")
 
-	alias, _, _ := mustExpandAlias(aliasedURL)
-
 	// S3 lists each key newest first. Keep at most one DeleteObjects request
 	// in memory, even for a key with a long version history.
 	const maxDeleteObjects = 1000
@@ -242,12 +241,9 @@ func undoURL(ctx context.Context, aliasedURL string, last int, recursive, dryRun
 		}
 		versions = versions[:0]
 	}
-	for content := range clnt.List(ctx, ListOptions{
-		Recursive:         recursive,
-		WithOlderVersions: true,
-		WithDeleteMarkers: true,
-		ShowDir:           DirNone,
-	}) {
+	opts := objectListOptions(recursive, true, time.Time{})
+	opts.WithDeleteMarkers = true
+	for content := range clnt.List(ctx, opts) {
 		if content.Err != nil {
 			fatalIf(content.Err.Trace(clnt.GetURL().String()), "Unable to list folder.")
 		}
@@ -256,11 +252,6 @@ func undoURL(ctx context.Context, aliasedURL string, last int, recursive, dryRun
 			continue
 		}
 
-		if !recursive {
-			if getStandardizedURL(alias+getKey(content)) != getStandardizedURL(aliasedURL) {
-				break
-			}
-		}
 		if lastObjectPath != content.URL.Path {
 			flush()
 			lastObjectPath = content.URL.Path

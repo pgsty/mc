@@ -81,6 +81,28 @@ func (l legalHoldCmdMessage) JSON() string {
 	return string(msgBytes)
 }
 
+// Distinguish failures on different versions of the same key while keeping
+// the standard error output and redaction used by object operations.
+func legalHoldItemError(err *probe.Error, content *ClientContent, op string) error {
+	target := "`" + content.URL.Path + "`"
+	if content.VersionID != "" {
+		target += " (version-id=" + content.VersionID + ")"
+	}
+	errorIf(err.Trace(content.URL.Path), "Failed to %s legal hold on %s.", op, target)
+	return exitStatus(globalErrorExitStatus)
+}
+
+func legalHoldNoMatches(target string, recursive bool, msg string) error {
+	if !recursive {
+		errorIf(errTargetNotFound(target), "No object versions found for %s.", target)
+		return exitStatus(globalErrorExitStatus)
+	}
+	if !globalJSON {
+		console.Print(console.Colorize("LegalHoldMessageFailure", fmt.Sprintf(msg, target)))
+	}
+	return nil
+}
+
 var (
 	errObjectLockConfigNotFound = errors.New("object locking is not configured")
 	errObjectLockNotSupported   = errors.New("object locking is not supported")

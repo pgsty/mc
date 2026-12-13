@@ -135,9 +135,5 @@ func mainRetentionClear(cliCtx *cli.Context) error {
 		return clearBucketLock(target)
 	}
 
-	if withVersions && rewind.IsZero() {
-		rewind = time.Now().UTC()
-	}
-
 	return clearRetention(ctx, target, versionID, rewind, withVersions, recursive)
 }

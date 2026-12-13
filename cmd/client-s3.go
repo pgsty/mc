@@ -1939,6 +1939,11 @@ func (c *S3Client) selectedVersions(ctx context.Context, bucket, prefix string, 
 				yield(v)
 				return
 			}
+			if opts.versionAction && !strings.HasPrefix(v.Key, prefix) {
+				v.Err = fmt.Errorf("version key %q outside requested prefix %q", v.Key, prefix)
+				yield(v)
+				return
+			}
 			if exact && v.Key != prefix {
 				return
 			}
@@ -2065,6 +2070,9 @@ func (c *S3Client) versionedList(ctx context.Context, contentCh chan *ClientCont
 				return
 			}
 			content := c.objectInfo2ClientContent(b.Name, v)
+			if opts.versionAction && v.LastModified.IsZero() {
+				content.Time = time.Time{}
+			}
 			content.Err = probe.NewError(v.Err)
 			if !send(content) {
 				return

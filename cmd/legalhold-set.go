@@ -19,9 +19,6 @@ package cmd
 
 import (
 	"context"
-	"fmt"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/fatih/color"
@@ -88,13 +85,11 @@ func setLegalHold(ctx context.Context, urlStr, versionID string, timeRef time.Ti
 		fatalIf(err.Trace(), "Unable to parse the provided url.")
 	}
 
-	prefixPath := clnt.GetURL().Path
-	prefixPath = filepath.ToSlash(prefixPath)
-	if !strings.HasSuffix(prefixPath, "/") {
-		prefixPath = prefixPath[:strings.LastIndex(prefixPath, "/")+1]
+	op := "set"
+	if lhold == minio.LegalHoldDisabled {
+		op = "clear"
 	}
-	prefixPath = strings.TrimPrefix(prefixPath, "./")
-
+	target := clnt.GetURL()
 	if !recursive && !withVersions {
 		if !timeRef.IsZero() {
 			content, err := rewindObject(ctx, clnt, timeRef)
@@ -103,17 +98,14 @@ func setLegalHold(ctx context.Context, urlStr, versionID string, timeRef time.Ti
 		}
 		err = clnt.PutObjectLegalHold(ctx, versionID, lhold)
 		if err != nil {
-			errorIf(err.Trace(urlStr), "Failed to set legal hold on `%s` successfully", urlStr)
+			errorIf(err.Trace(urlStr), "Failed to %s legal hold on `%s`.", op, urlStr)
 			return exitStatus(globalErrorExitStatus)
 		}
-		contentURL := filepath.ToSlash(clnt.GetURL().Path)
-		key := strings.TrimPrefix(contentURL, prefixPath)
-
 		printMsg(legalHoldCmdMessage{
 			LegalHold: lhold,
 			Status:    "success",
-			URLPath:   clnt.GetURL().String(),
-			Key:       key,
+			URLPath:   target.String(),
+			Key:       versionDisplayKey(target.Path, target.Path),
 			VersionID: versionID,
 		})
 		return nil
@@ -134,36 +126,27 @@ func setLegalHold(ctx context.Context, urlStr, versionID string, timeRef time.Ti
 
 		newClnt, perr := newClientFromAlias(alias, content.URL.String())
 		if perr != nil {
-			errorIf(perr.Trace(content.URL.String()), "Invalid URL")
-			cErr = exitStatus(globalErrorExitStatus)
+			cErr = legalHoldItemError(perr, content, op)
 			continue
 		}
 
 		probeErr := newClnt.PutObjectLegalHold(ctx, content.VersionID, lhold)
 		if probeErr != nil {
-			errorIf(probeErr.Trace(content.URL.Path), "Failed to set legal hold on `%s` successfully", content.URL.Path)
-			cErr = exitStatus(globalErrorExitStatus)
-		} else {
-			if !globalJSON {
-				contentURL := filepath.ToSlash(content.URL.Path)
-				key := strings.TrimPrefix(contentURL, prefixPath)
-
-				printMsg(legalHoldCmdMessage{
-					LegalHold: lhold,
-					Status:    "success",
-					URLPath:   content.URL.String(),
-					Key:       key,
-					VersionID: content.VersionID,
-				})
-			}
+			cErr = legalHoldItemError(probeErr, content, op)
+			continue
 		}
+
+		printMsg(legalHoldCmdMessage{
+			LegalHold: lhold,
+			Status:    "success",
+			URLPath:   content.URL.String(),
+			Key:       versionDisplayKey(target.Path, content.URL.Path),
+			VersionID: content.VersionID,
+		})
 	}
 
-	if cErr == nil && !globalJSON {
-		if !objectsFound {
-			console.Print(console.Colorize("LegalHoldMessageFailure",
-				fmt.Sprintf("No objects/versions found while setting legal hold on `%s`. \n", urlStr)))
-		}
+	if cErr == nil && !objectsFound {
+		return legalHoldNoMatches(urlStr, recursive, "No objects/versions found for `%s`. \n")
 	}
 	return cErr
 }
@@ -192,9 +175,6 @@ func mainLegalHoldSet(cliCtx *cli.Context) error {
 	console.SetColor("LegalHoldMessageFailure", color.New(color.FgYellow))
 
 	targetURL, versionID, timeRef, recursive, withVersions := parseLegalHoldArgs(cliCtx)
-	if timeRef.IsZero() && withVersions {
-		timeRef = time.Now().UTC()
-	}
 
 	ctx, cancelLegalHold := context.WithCancel(globalContext)
 	defer cancelLegalHold()

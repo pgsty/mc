@@ -150,9 +150,5 @@ func mainRetentionSet(cliCtx *cli.Context) error {
 	}
 	fatalIfBucketLockNotSupported(ctx, target)
 
-	if withVersions && rewind.IsZero() {
-		rewind = time.Now().UTC()
-	}
-
 	return setRetention(ctx, target, versionID, rewind, withVersions, recursive, mode, validity, unit, bypass)
 }

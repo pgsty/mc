@@ -56,6 +56,9 @@ func runUndoCLI(t *testing.T, listing string, batches []undoBatch, args ...strin
 		case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
 			io.WriteString(w, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
 		case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
+			if r.URL.Query().Get("delimiter") != "" {
+				t.Errorf("version actions must list actual object keys: %s", r.URL)
+			}
 			fmt.Fprintf(w, "<ListVersionsResult>%s</ListVersionsResult>", listing)
 		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
 			i := int(posts.Add(1)) - 1
@@ -133,6 +136,19 @@ func TestUndoResultsCLI(t *testing.T) {
 			0,
 			[]string{"success a marker delete preview", "success a old preview"},
 		},
+		{
+			"exact slash key", strings.ReplaceAll(undoOld, "mixed/a", "mixed/a/") + strings.ReplaceAll(undoFree, "mixed/z", "mixed/a/child"), nil,
+			[]string{"--dry-run", "b4/bucket/mixed/a/"},
+			0,
+			[]string{"success a/ old preview"},
+		},
+		{
+			"slash delete marker", strings.ReplaceAll(undoMarker, "mixed/a", "mixed/a/"),
+			[]undoBatch{{"mixed/a/", []string{"marker"}, strings.ReplaceAll(undoDeletedMarker, "mixed/a", "mixed/a/")}},
+			[]string{"b4/bucket/mixed/a/"},
+			0,
+			[]string{"success a/ marker delete"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := runUndoCLI(t, tc.listing, tc.batches, append([]string{"--json", "undo"}, tc.args...)...)
@@ -194,16 +210,31 @@ func TestUndoMissingVersionCLI(t *testing.T) {
 	const target = "b4/bucket/mixed/a"
 	// A versionless DELETE would create a new marker instead of undoing a PUT.
 	listing := strings.Replace(undoOld, "<VersionId>old</VersionId>", "", 1)
-	r := runUndoCLI(t, listing, nil, "--json", "undo", target)
-	if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("missing version ID")) {
-		t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+	for _, args := range [][]string{{target}, {"--dry-run", target}} {
+		r := runUndoCLI(t, listing, nil, append([]string{"--json", "undo"}, args...)...)
+		if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("missing version ID")) || bytes.Contains(r.stdout, []byte(`"success"`)) {
+			t.Fatalf("%v: exit=%d stdout=%s stderr=%s", args, r.exitCode, r.stdout, r.stderr)
+		}
 	}
 
 	batches := []undoBatch{{"mixed/a", []string{"marker", "old"}, undoDeletedOld}}
-	r = runUndoCLI(t, undoMarker+undoOld, batches, "--json", "undo", "--last", "2", target)
+	r := runUndoCLI(t, undoMarker+undoOld, batches, "--json", "undo", "--last", "2", target)
 	if r.exitCode != 1 || bytes.Count(r.stdout, []byte(`"success"`)) != 1 ||
 		!bytes.Contains(r.stdout, []byte(`"versionId":"old"`)) || !bytes.Contains(r.stdout, []byte("versionId=marker")) {
 		t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+	}
+}
+
+func TestUndoSlashPrefixCLI(t *testing.T) {
+	child := strings.ReplaceAll(undoFree, "mixed/z", "mixed/a/child")
+	listing := strings.ReplaceAll(undoOld, "mixed/a", "mixed/a/") + child
+	r := runUndoCLI(t, listing, nil, "--json", "undo", "--recursive", "--force", "--dry-run", "b4/bucket/mixed/a/")
+	if r.exitCode != 0 || !bytes.Contains(r.stdout, []byte(`"key":"a/"`)) || !bytes.Contains(r.stdout, []byte(`"key":"child"`)) {
+		t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+	}
+	r = runUndoCLI(t, child, nil, "--json", "undo", "b4/bucket/mixed/a/")
+	if r.exitCode != 1 || bytes.Contains(r.stdout, []byte(`"status":"success"`)) {
+		t.Fatalf("child matched exact key: exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
 	}
 }
 

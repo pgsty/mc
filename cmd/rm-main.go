@@ -273,9 +273,6 @@ func parseRmSyntax(cliCtx *cli.Context) removeOpts {
 		fatalIf(errDummy().Trace(),
 			"Removal requires --force flag. This operation is *IRREVERSIBLE*. Please review carefully before performing this *DANGEROUS* operation.")
 	}
-	if isVersions && rewind.IsZero() {
-		rewind = time.Now().UTC()
-	}
 	return removeOpts{
 		versionID:         versionID,
 		timeRef:           rewind,
@@ -470,7 +467,7 @@ func printDryRunMsg(targetAlias string, content *ClientContent, printModTime boo
 		DeleteMarker:        content.IsDeleteMarker,
 		RemovedDeleteMarker: content.IsDeleteMarker,
 	}
-	if printModTime {
+	if printModTime && !content.Time.IsZero() {
 		msg.ModTime = &content.Time
 	}
 	printMsg(msg)
@@ -608,7 +605,19 @@ listing:
 		if opts.nonCurrentVersion && content.IsLatest && !content.IsDeleteMarker {
 			continue
 		}
-		if content.Time.IsZero() || !opts.matchesAge(content.Time) {
+		if content.Time.IsZero() {
+			if !opts.withVersions {
+				continue
+			}
+			// An ID is sufficient for --versions alone, but a missing date
+			// must never qualify a version for an age-filtered deletion.
+			if opts.olderThan != "" || opts.newerThan != "" {
+				err := probe.NewError(fmt.Errorf("missing modification time for %q (versionId=%s)", targetAlias+getKey(content), content.VersionID))
+				errorIf(err, "Unable to apply the age filter.")
+				return exitStatus(globalErrorExitStatus)
+			}
+		}
+		if !opts.matchesAge(content.Time) {
 			continue
 		}
 

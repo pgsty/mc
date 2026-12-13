@@ -1044,6 +1044,8 @@ func TestRmVersionSelectionAndReceipts(t *testing.T) {
 	const other = "<Version><Key>doc.old</Key><VersionId>null</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified><IsLatest>true</IsLatest></Version>"
 	const rewind = "--rewind=2026-01-04T00:00:00Z"
 	const history = marker + older + other
+	const future = "<Version><Key>doc</Key><VersionId>new</VersionId><LastModified>2099-01-01T00:00:00Z</LastModified><IsLatest>true</IsLatest></Version>"
+	const undated = "<Version><Key>doc</Key><VersionId>null</VersionId></Version>"
 	type version struct{ key, id string }
 	removed := version{"doc", "gone"}
 	body := version{"doc", "earlier"}
@@ -1057,6 +1059,15 @@ func TestRmVersionSelectionAndReceipts(t *testing.T) {
 		{"snapshot", history, []string{"-r", rewind}, map[version]bool{sibling: false}, false},
 		{"hidden", marker + older, []string{"-r", rewind}, nil, false},
 		{"exact history", history, []string{"--versions"}, map[version]bool{removed: true, body: false}, false},
+		{"sibling only", other, []string{"--versions"}, nil, false},
+		{"no implicit cutoff", future + older + other, []string{"--versions"}, map[version]bool{{"doc", "new"}: false, body: false}, false},
+		{"delayed stdin", future + older + other, []string{"--versions", "--stdin"}, map[version]bool{{"doc", "new"}: false, body: false}, false},
+		{"undated", undated, []string{"--versions"}, map[version]bool{{"doc", "null"}: false}, false},
+		{"explicit cutoff", future + older, []string{"--versions", rewind}, map[version]bool{body: false}, false},
+		{"undated rewind", undated, []string{"--versions", rewind}, nil, true},
+		{"undated older", undated, []string{"--versions", "--older-than=1d"}, nil, true},
+		{"undated newer", undated, []string{"--versions", "--newer-than=1d"}, nil, true},
+		{"missing version ID", "<Version><Key>doc</Key></Version>", []string{"--versions"}, nil, true},
 		{"explicit marker", "", []string{"--vid=gone"}, map[version]bool{removed: true}, false},
 		{"all", history, []string{"-r", rewind, "--versions"}, map[version]bool{removed: true, body: false, sibling: false}, false},
 		{"non-current", history, []string{"-r", "--versions", "--non-current"}, map[version]bool{removed: true, body: false}, false},
@@ -1066,11 +1077,17 @@ func TestRmVersionSelectionAndReceipts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
+			ready := make(chan struct{}, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/xml")
 				q := r.URL.Query()
 				switch {
 				case r.Method == http.MethodGet && q.Has("versions"):
+					if q.Get("prefix") == "ready" {
+						ready <- struct{}{}
+						fmt.Fprint(w, "<ListVersionsResult/>")
+						return
+					}
 					if tc.listing == "unsupported" {
 						w.WriteHeader(http.StatusNotImplemented)
 						fmt.Fprint(w, "<Error><Code>NotImplemented</Code></Error>")
@@ -1115,7 +1132,34 @@ func TestRmVersionSelectionAndReceipts(t *testing.T) {
 				if preview {
 					args = append(args, "--dry-run")
 				}
-				r := runCLI(t, srv.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/bucket/doc")...)
+				var r cliResult
+				env := []string{"MC_REGION=us-east-1"}
+				if tc.name == "delayed stdin" {
+					// Release the second line only after the process has parsed
+					// its flags and listed the first. Do not rely on a sleep.
+					cmd := cliCommand(t, srv.URL, env, args...)
+					in, err := cmd.StdinPipe()
+					if err != nil {
+						t.Fatal(err)
+					}
+					go func() {
+						defer in.Close()
+						if _, err := io.WriteString(in, "b4/bucket/ready\n"); err != nil {
+							return
+						}
+						select {
+						case <-ready:
+							_, _ = io.WriteString(in, "b4/bucket/doc\n")
+						case <-t.Context().Done():
+						}
+					}()
+					var out, stderr bytes.Buffer
+					cmd.Stdout, cmd.Stderr = &out, &stderr
+					r.exitCode = cliExitCode(t, cmd)
+					r.stdout, r.stderr = out.Bytes(), stderr.Bytes()
+				} else {
+					r = runCLI(t, srv.URL, env, append(args, "b4/bucket/doc")...)
+				}
 				wantPosts := int32(0)
 				if !preview && len(tc.want) > 0 {
 					wantPosts = 1
@@ -1124,18 +1168,25 @@ func TestRmVersionSelectionAndReceipts(t *testing.T) {
 					t.Fatalf("preview=%t exit=%d posts=%d output=%s %s", preview, r.exitCode, posts.Load(), r.stdout, r.stderr)
 				}
 				if tc.fail {
+					if tc.listing == undated && !bytes.Contains(r.stdout, []byte("missing modification time")) {
+						t.Fatalf("missing time diagnostic: %s", r.stdout)
+					}
 					continue
 				}
 				seen := make(map[version]bool)
 				for line := range bytes.Lines(r.stdout) {
 					var msg struct {
 						Status, Key, VersionID                    string
+						ModTime                                   *time.Time
 						DryRun, DeleteMarker, RemovedDeleteMarker bool
 					}
 					if err := json.Unmarshal(line, &msg); err != nil {
 						t.Fatal(err)
 					}
 					v := version{strings.TrimPrefix(msg.Key, "b4/bucket/"), msg.VersionID}
+					if preview && tc.listing == undated && msg.ModTime != nil {
+						t.Errorf("incorrect modification time for %q: %v", msg.VersionID, msg.ModTime)
+					}
 					marker, ok := tc.want[v]
 					if msg.Status != "success" || msg.DryRun != preview || msg.DeleteMarker != marker || msg.RemovedDeleteMarker != marker ||
 						!ok || seen[v] || msg.Key != "b4/bucket/"+v.key {

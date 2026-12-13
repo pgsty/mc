@@ -40,17 +40,26 @@ func runRetentionCLI(t *testing.T, endpoint, op, target string, flags ...string)
 
 func TestRetentionRewind(t *testing.T) {
 	const rewind = "--rewind=2026-01-04T00:00:00Z"
+	const history = `<Version><Key>key</Key><VersionId>new</VersionId><IsLatest>true</IsLatest><LastModified>2099-01-05T00:00:00Z</LastModified></Version>
+<Version><Key>key</Key><VersionId>old</VersionId><LastModified>2026-01-03T00:00:00Z</LastModified></Version>
+<Version><Key>key</Key><VersionId>first</VersionId><LastModified>2026-01-02T00:00:00Z</LastModified></Version>`
+	const sibling = `<Version><Key>key-other</Key><VersionId>sibling</VersionId><LastModified>2025-12-31T00:00:00Z</LastModified></Version>`
 	for _, op := range []string{"set", "clear", "info"} {
 		for _, tc := range []struct {
 			name    string
 			flags   []string
+			listing string
 			wantIDs []string
 		}{
-			{"historical", []string{rewind}, []string{"old"}},
-			{"missing", []string{"--rewind=2026-01-01T00:00:00Z"}, nil},
-			{"latest", nil, []string{""}},
-			{"explicit", []string{"--version-id=chosen"}, []string{"chosen"}},
-			{"versions", []string{"--versions", rewind}, []string{"old", "first"}},
+			{"historical", []string{rewind}, history + sibling, []string{"old"}},
+			{"missing", []string{"--rewind=2026-01-01T00:00:00Z"}, history + sibling, nil},
+			{"latest", nil, "", []string{""}},
+			{"explicit", []string{"--version-id=chosen"}, "", []string{"chosen"}},
+			{"versions", []string{"--versions", rewind}, history + sibling, []string{"old", "first"}},
+			{"no implicit cutoff", []string{"--versions"}, history + sibling, []string{"new", "old", "first"}},
+			{"undated", []string{"--versions"}, "<Version><Key>key</Key><VersionId>null</VersionId></Version>", []string{"null"}},
+			{"missing ID", []string{"--versions"}, "<Version><Key>key</Key></Version>", nil},
+			{"sibling only", []string{"--versions"}, sibling, nil},
 		} {
 			t.Run(op+"/"+tc.name, func(t *testing.T) {
 				var mu sync.Mutex
@@ -62,15 +71,10 @@ func TestRetentionRewind(t *testing.T) {
 					case r.Method == http.MethodGet && q.Has("object-lock"):
 						fmt.Fprint(w, `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>`)
 					case r.Method == http.MethodGet && q.Has("versions"):
-						if q.Get("prefix") != "key" || tc.name == "latest" || tc.name == "explicit" {
+						if q.Get("prefix") != "key" || tc.listing == "" {
 							t.Errorf("unexpected listing: %s", r.URL)
 						}
-						fmt.Fprint(w, `<ListVersionsResult>
-<Version><Key>key</Key><VersionId>new</VersionId><IsLatest>true</IsLatest><LastModified>2026-01-05T00:00:00Z</LastModified></Version>
-<Version><Key>key</Key><VersionId>old</VersionId><LastModified>2026-01-03T00:00:00Z</LastModified></Version>
-<Version><Key>key</Key><VersionId>first</VersionId><LastModified>2026-01-02T00:00:00Z</LastModified></Version>
-<Version><Key>key-other</Key><VersionId>sibling</VersionId><LastModified>2025-12-31T00:00:00Z</LastModified></Version>
-</ListVersionsResult>`)
+						fmt.Fprintf(w, "<ListVersionsResult>%s</ListVersionsResult>", tc.listing)
 					case r.URL.Path == "/bucket/key" && q.Has("retention"):
 						mu.Lock()
 						ids = append(ids, q.Get("versionId"))
@@ -93,7 +97,8 @@ func TestRetentionRewind(t *testing.T) {
 					t.Errorf("retention request version IDs = %q, want %q", ids, tc.wantIDs)
 				}
 				if tc.wantIDs == nil {
-					if result.exitCode != 1 || !bytes.Contains(result.stdout, []byte("Object did not exist")) {
+					if result.exitCode != 1 || bytes.Count(result.stdout, []byte(`"status":"error"`)) != 1 ||
+						tc.name == "missing" && !bytes.Contains(result.stdout, []byte("Object did not exist")) {
 						t.Fatalf("missing version: exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
 					}
 					return
@@ -173,5 +178,25 @@ func TestRetentionBucketDefaults(t *testing.T) {
 				t.Fatalf("exit=%d writes=%d stdout=%s stderr=%s", result.exitCode, writes.Load(), result.stdout, result.stderr)
 			}
 		})
+	}
+}
+
+func TestRetentionBucketVersionID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/bucket/" || !r.URL.Query().Has("object-lock") {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>`)
+	}))
+	defer server.Close()
+	for _, target := range []string{"b4/bucket", "b4/bucket/"} {
+		for _, flag := range []string{"--vid=chosen", "--version-id=null"} {
+			r := runRetentionCLI(t, server.URL, "info", target, flag)
+			if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte("--version-id")) || bytes.Contains(r.stdout, []byte(`"enabled"`)) {
+				t.Errorf("%s %s: exit=%d stdout=%s stderr=%s", flag, target, r.exitCode, r.stdout, r.stderr)
+			}
+		}
 	}
 }

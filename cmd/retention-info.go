@@ -318,7 +318,10 @@ func getRetention(ctx context.Context, target, versionID string, timeRef time.Ti
 		}
 		if err := infoRetentionSingle(ctx, alias, urlStr, id, false); err != nil {
 			if _, ok := err.ToGoError().(ObjectNameEmpty); ok {
-				return showBucketLock(target)
+				if id == "" {
+					return showBucketLock(target)
+				}
+				errorIf(err.Trace(target), "--version-id requires an object target.")
 			}
 			return exitStatus(globalErrorExitStatus)
 		}
@@ -346,7 +349,7 @@ func getRetention(ctx context.Context, target, versionID string, timeRef time.Ti
 		atLeastOneObjectOrVersionFound = true
 	}
 
-	if !atLeastOneObjectOrVersionFound {
+	if !atLeastOneObjectOrVersionFound && cErr == nil {
 		errorIf(errDummy().Trace(clnt.GetURL().String()), "Unable to find any object/version to show its retention.")
 		cErr = exitStatus(globalErrorExitStatus) // Set the exit status.
 	}
@@ -371,10 +374,6 @@ func mainRetentionInfo(cliCtx *cli.Context) error {
 
 	if bucketMode {
 		return showBucketLock(target)
-	}
-
-	if withVersions && rewind.IsZero() {
-		rewind = time.Now().UTC()
 	}
 
 	return getRetention(ctx, target, versionID, rewind, withVersions, recursive)
