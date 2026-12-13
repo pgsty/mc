@@ -1,0 +1,93 @@
+// Copyright (c) 2026 PGSTY
+//
+// This file is part of PGSTY SILO mcli
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync/atomic"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/encrypt"
+)
+
+// minio-go drops custom PUT headers on multipart completion, and its
+// CopyDestOptions has no destination precondition. The destination header
+// marshaler is the one public hook retained through both operations before
+// signing. Keep this adapter local to object writes. Never use it on a
+// source, or encode a request condition as stored metadata.
+type publishHeaders struct {
+	sse        encrypt.ServerSide
+	singleCopy bool
+}
+
+func (h publishHeaders) Type() encrypt.Type {
+	if h.sse == nil {
+		return ""
+	}
+	return h.sse.Type()
+}
+
+func (h publishHeaders) Marshal(header http.Header) {
+	if h.sse != nil {
+		h.sse.Marshal(header)
+	}
+	// SSE-C also marshals headers for individual parts. Only the SDK's
+	// PutObjectOptions.Header (PUT, initiate, complete) sets Content-Type
+	// before invoking us. A single CopyObject never sends any parts.
+	if h.singleCopy || header.Get("Content-Type") != "" {
+		header.Set("If-None-Match", "*")
+	}
+}
+
+// ComposeObject does not return its upload ID on error or abort failed
+// copies. Remember only the ID used by this call's own part or completion
+// requests. Listing by key could abort another writer's concurrent upload.
+type copyUploadKey struct{}
+
+type copyUploadTransport struct{ http.RoundTripper }
+
+func (tr copyUploadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPut || req.Method == http.MethodPost {
+		if slot, ok := req.Context().Value(copyUploadKey{}).(*atomic.Pointer[string]); ok && slot.Load() == nil {
+			if id := req.URL.Query().Get("uploadId"); id != "" {
+				slot.CompareAndSwap(nil, &id)
+			}
+		}
+	}
+	return tr.RoundTripper.RoundTrip(req)
+}
+
+func composeObject(ctx context.Context, api *minio.Client, dst minio.CopyDestOptions, src minio.CopySrcOptions) error {
+	var upload atomic.Pointer[string]
+	_, err := api.ComposeObject(context.WithValue(ctx, copyUploadKey{}, &upload), dst, src)
+	id := upload.Load()
+	if err == nil || id == nil {
+		return err
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	core := minio.Core{Client: api}
+	if abortErr := core.AbortMultipartUpload(cleanup, dst.Bucket, dst.Object, *id); abortErr != nil && minio.ToErrorResponse(abortErr).Code != "NoSuchUpload" {
+		return errors.Join(err, fmt.Errorf("abort multipart copy: %w", abortErr))
+	}
+	return err
+}

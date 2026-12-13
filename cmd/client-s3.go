@@ -263,7 +263,7 @@ func newFactory() func(config *Config) (Client, *probe.Error) {
 				Secure:          settings.key.secure,
 				Region:          settings.key.region,
 				BucketLookup:    settings.key.lookup,
-				Transport:       listenTransport{transport},
+				Transport:       listenTransport{copyUploadTransport{transport}},
 				TrailingHeaders: settings.key.trailingHeaders,
 			}
 
@@ -1121,12 +1121,16 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 	if e != nil {
 		return probe.NewError(e)
 	}
-	if useMultipartCopy(opts.size, opts.disableMultipart) {
+	multipart := useMultipartCopy(opts.size, opts.disableMultipart)
+	if opts.ifNotExists {
+		destOpts.Encryption = publishHeaders{sse: opts.tgtSSE, singleCopy: !multipart}
+	}
+	if multipart {
 		// ComposeObject's internal HEAD omits tag values and strips user
 		// header prefixes. Always use the complete set supplied by the caller.
 		destOpts.ReplaceMetadata = true
 		destOpts.ReplaceTags = true
-		_, e = api.ComposeObject(ctx, destOpts, srcOpts)
+		e = composeObject(ctx, api, destOpts, srcOpts)
 	} else {
 		_, e = api.CopyObject(ctx, destOpts, srcOpts)
 	}
@@ -1276,8 +1280,7 @@ func (c *S3Client) Put(ctx context.Context, reader io.Reader, size int64, progre
 	}
 
 	if putOpts.ifNotExists {
-		// Only supported in newer MinIO releases.
-		opts.SetMatchETagExcept("*")
+		opts.ServerSideEncryption = publishHeaders{sse: putOpts.sse}
 	}
 
 	api, e := c.writeAPI(ctx, bucket, putOpts.mirrorReplay)

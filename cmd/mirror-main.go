@@ -205,8 +205,8 @@ NOTES:
   Older clients left unmarked UUID-named files. Confirm their origin before removing them manually.
   With --remove, object copies and removals wait for both object listings to finish.
   A target-only object is kept if the source S3 key still exists or cannot be checked.
-  Without --overwrite, mirror protects new uploads with a conditional PUT. Server-side
-  copies and previews check the exact destination key with HEAD.
+  Without --overwrite, mirror sends a creation condition on uploads and server-side
+  copies. Copies and previews also check the exact destination key with HEAD.
   A filename conflict with an excluded local backup is reported as an error.
   A local lost+found directory that cannot be read is skipped. This also protects a destination
   lost+found and skips source objects that would be copied into it.
@@ -787,9 +787,8 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	}
 	length := sURLs.SourceContent.Size
 	createOnly := targetURL.Type == objectStorage && (!mj.opts.isOverwrite && !mj.opts.activeActive || sURLs.MirrorCreateOnly)
-	// Streamed transfers can enforce absence on PUT. A same-alias COPY
-	// can reach an older server that ignores destination conditions, and
-	// a preview has no PUT. Watch events already checked the target above.
+	// Keep the exact check for older servers that ignore COPY conditions
+	// and for previews that never issue a write. Watch already checked it.
 	if createOnly && event.Type == "" && (sourceAlias == targetAlias || mj.opts.isFake) {
 		sse := getSSE(targetAlias+targetURL.Path, mj.opts.encKeyDB[targetAlias])
 		if err := mj.checkCreateTarget(ctx, sURLs, sse, false); err != nil {

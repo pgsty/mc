@@ -465,6 +465,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		sourcePath := mirrorKey(sourceURL, sourceURL.Path)
 		opts := CopyOptions{
 			mirrorReplay:     replay,
+			ifNotExists:      uploadOpts.ifNotExists,
 			mirrorLocal:      uploadOpts.mirrorLocal,
 			srcSSE:           srcSSE,
 			tgtSSE:           tgtSSE,
