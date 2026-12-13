@@ -24,6 +24,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/minio/mc/pkg/probe"
 )
 
 var testCases = []struct {
@@ -266,5 +268,95 @@ func TestMirrorActiveScan(t *testing.T) {
 				t.Fatalf("got %+v, want %d", diffs, tc.want)
 			}
 		})
+	}
+}
+
+type diffInventory struct {
+	Client
+	base string
+	keys []string
+}
+
+func (l diffInventory) GetURL() ClientURL { return *newClientURL(l.base) }
+
+func (l diffInventory) ListBuckets(context.Context) ([]*ClientContent, *probe.Error) {
+	var buckets []*ClientContent
+	for _, key := range l.keys {
+		buckets = append(buckets, &ClientContent{URL: *newClientURL(l.base + key), Type: os.ModeDir})
+	}
+	return buckets, nil
+}
+
+func TestMirrorBucketInventoryDuplicates(t *testing.T) {
+	for _, repeatSource := range []bool{false, true} {
+		src := diffInventory{base: "https://source.test/", keys: []string{"end", "mid", "end"}}
+		dst := diffInventory{base: "https://target.test/", keys: []string{"mid", "end", "aaa"}}
+		if !repeatSource {
+			src.keys, dst.keys = dst.keys, src.keys
+		}
+		// A late duplicate must prevent even the first bucket operation.
+		var errs int
+		for d := range bucketDifference(t.Context(), src, dst, mirrorOptions{isRemove: true}) {
+			if d.Error == nil {
+				t.Fatalf("duplicate source=%t: unexpected bucket operation %+v", repeatSource, d)
+			}
+			errs++
+		}
+		if errs != 1 {
+			t.Fatalf("duplicate source=%t: got %d errors", repeatSource, errs)
+		}
+	}
+
+	src := diffInventory{base: "https://source.test/", keys: []string{"abc.x", "abc", "abc-z"}}
+	dst := diffInventory{base: "https://target.test/", keys: []string{"abc-z", "abc.x", "abc"}}
+	for d := range bucketDifference(t.Context(), src, dst, mirrorOptions{isRemove: true}) {
+		t.Fatalf("unordered buckets should be sorted before comparison: %+v", d)
+	}
+}
+
+func TestMirrorRemoteInventoryOrder(t *testing.T) {
+	const a, b = "https://source.test/", "https://target.test/"
+	list := func(base string, keys []string) <-chan *ClientContent {
+		ch := make(chan *ClientContent, len(keys))
+		for _, key := range keys {
+			ch <- &ClientContent{URL: *newClientURL(base + key)}
+		}
+		close(ch)
+		return ch
+	}
+	for _, tc := range []struct {
+		name     string
+		src, dst []string
+	}{
+		{"repeated target", []string{"b/x"}, []string{"b/x", "b/x"}},
+		{"repeated source", []string{"b/x", "b/x"}, []string{"b/x"}},
+		{"late target", nil, []string{"b/a", "b/z", "b/b"}},
+		{"late source", []string{"b/a", "b/z", "b/b"}, nil},
+		{"beyond match", []string{"b/a", "b/z"}, []string{"b/z", "b/a"}},
+		{"regressing source", []string{"b/z", "b/a"}, []string{"b/a", "b/z"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			errs := 0
+			for d := range difference(a, list(a, tc.src), b, list(b, tc.dst), mirrorOptions{isRemove: true}, false, cancel) {
+				if d.Error != nil {
+					errs++
+				} else if errs != 0 {
+					t.Fatal("comparison continued after a listing error")
+				} else if d.Diff == differInSecond && d.secondContent.URL.Path == "/b/x" ||
+					d.Diff == differInFirst && d.firstContent.URL.Path == "/b/x" {
+					t.Fatalf("repeated common key scheduled as %s", d.Diff)
+				}
+			}
+			if errs != 1 || ctx.Err() == nil {
+				t.Fatalf("got %d errors, canceled=%t", errs, ctx.Err() != nil)
+			}
+		})
+	}
+
+	keys := []string{"abc-z/x", "abc.x/y", "abc//", "abc/a", "abc/a/", "abc/a//", "abc/a/b", "abc/界"}
+	for d := range difference(a, list(a, keys), b, list(b, keys), mirrorOptions{}, false, func() {}) {
+		t.Fatalf("valid ordered object inventory: %+v", d)
 	}
 }

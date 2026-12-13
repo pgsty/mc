@@ -222,15 +222,18 @@ func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 		ch := make(chan *ClientContent)
 		go func() {
 			defer close(ch)
+			sendError := func(err *probe.Error) {
+				select {
+				case <-ctx.Done():
+				case ch <- &ClientContent{Err: err}:
+				}
+			}
 			buckets, err := client.ListBuckets(ctx)
 			if err != nil {
 				if allowMissing && errors.As(err.ToGoError(), &PathNotFound{}) {
 					return // A new local mirror destination has no bucket directories yet.
 				}
-				select {
-				case <-ctx.Done():
-				case ch <- &ClientContent{Err: err}:
-				}
+				sendError(err)
 				return
 			}
 			// The bucket diff compares bare names. A recursive filesystem listing
@@ -238,6 +241,14 @@ func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 			slices.SortFunc(buckets, func(a, b *ClientContent) int {
 				return strings.Compare(a.URL.Path, b.URL.Path)
 			})
+			// Bucket actions can run as soon as the first difference arrives.
+			// Validate the entire sorted inventory before exposing any of it.
+			for i := 1; i < len(buckets); i++ {
+				if buckets[i-1].URL.Path == buckets[i].URL.Path {
+					sendError(probe.NewError(errors.New("duplicate bucket in mirror listing")).Trace(buckets[i].URL.Path))
+					return
+				}
+			}
 			for _, b := range buckets {
 				select {
 				case <-ctx.Done():
@@ -257,6 +268,24 @@ func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 	return difference(sourceURL.String(), sourceCh, targetURL.String(), targetCh, opts, opts.localBucketNames != nil, cancel)
 }
 
+// A repeated or out-of-order remote key can turn a match into a deletion.
+// Reject the listing instead of guessing which rows are safe to replay. Save
+// only the path, since the caller can hand the entry to a concurrent copy.
+func diffReader(ch <-chan *ClientContent, side string) func() (*ClientContent, bool) {
+	var last string
+	return func() (*ClientContent, bool) {
+		c, ok := <-ch
+		if ok && c.Err == nil && c.URL.Type == objectStorage {
+			if c.URL.Path <= last {
+				err := errors.New(side + " listing contains duplicate or out-of-order keys")
+				return &ClientContent{Err: probe.NewError(err).Trace(last, c.URL.Path)}, true
+			}
+			last = c.URL.Path
+		}
+		return c, ok
+	}
+}
+
 func differenceInternal(sourceURL string,
 	srcCh <-chan *ClientContent,
 	targetURL string,
@@ -267,9 +296,9 @@ func differenceInternal(sourceURL string,
 ) *probe.Error {
 	sourceURL = appendURLKey(mirrorKey(*newClientURL(sourceURL), sourceURL), "")
 	targetURL = appendURLKey(mirrorKey(*newClientURL(targetURL), targetURL), "")
-	// Pop first entries from the source and targets
-	srcCtnt, srcOk := <-srcCh
-	tgtCtnt, tgtOk := <-tgtCh
+	nextSource, nextTarget := diffReader(srcCh, "source"), diffReader(tgtCh, "target")
+	srcCtnt, srcOk := nextSource()
+	tgtCtnt, tgtOk := nextTarget()
 
 	var srcEOF, tgtEOF bool
 
@@ -303,7 +332,7 @@ func differenceInternal(sourceURL string,
 				Diff:          differInSecond,
 				secondContent: tgtCtnt,
 			}
-			tgtCtnt, tgtOk = <-tgtCh
+			tgtCtnt, tgtOk = nextTarget()
 			continue
 		}
 
@@ -314,7 +343,7 @@ func differenceInternal(sourceURL string,
 				Diff:         differInFirst,
 				firstContent: srcCtnt,
 			}
-			srcCtnt, srcOk = <-srcCh
+			srcCtnt, srcOk = nextSource()
 			continue
 		}
 
@@ -324,13 +353,13 @@ func differenceInternal(sourceURL string,
 		if !utf8.ValidString(srcSuffix) {
 			// Error. Keys must be valid UTF-8.
 			diffCh <- diffMessage{Error: errInvalidSource(srcCtnt.URL.String()).Trace()}
-			srcCtnt, srcOk = <-srcCh
+			srcCtnt, srcOk = nextSource()
 			continue
 		}
 		if !utf8.ValidString(tgtSuffix) {
 			// Error. Keys must be valid UTF-8.
 			diffCh <- diffMessage{Error: errInvalidTarget(tgtCtnt.URL.String()).Trace()}
-			tgtCtnt, tgtOk = <-tgtCh
+			tgtCtnt, tgtOk = nextTarget()
 			continue
 		}
 
@@ -341,7 +370,7 @@ func differenceInternal(sourceURL string,
 				Diff:         differInFirst,
 				firstContent: srcCtnt,
 			}
-			srcCtnt, srcOk = <-srcCh
+			srcCtnt, srcOk = nextSource()
 			continue
 		}
 		if tgtSuffix == srcSuffix {
@@ -353,8 +382,8 @@ func differenceInternal(sourceURL string,
 					firstContent: srcCtnt, secondContent: tgtCtnt,
 				}
 			}
-			srcCtnt, srcOk = <-srcCh
-			tgtCtnt, tgtOk = <-tgtCh
+			srcCtnt, srcOk = nextSource()
+			tgtCtnt, tgtOk = nextTarget()
 			continue
 		}
 		// An empty local target directory is also the parent of any incoming
@@ -367,7 +396,7 @@ func differenceInternal(sourceURL string,
 				// child is excluded. Its actual spelling still occupies the path.
 				diffCh <- diffMessage{SecondURL: tgtCtnt.URL.String(), secondContent: tgtCtnt, Diff: differInNone}
 			}
-			tgtCtnt, tgtOk = <-tgtCh
+			tgtCtnt, tgtOk = nextTarget()
 			continue
 		}
 		// Differ in second
@@ -376,7 +405,7 @@ func differenceInternal(sourceURL string,
 			Diff:          differInSecond,
 			secondContent: tgtCtnt,
 		}
-		tgtCtnt, tgtOk = <-tgtCh
+		tgtCtnt, tgtOk = nextTarget()
 		continue
 	}
 

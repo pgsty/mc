@@ -2310,3 +2310,35 @@ func TestMirrorActiveDelta(t *testing.T) {
 		t.Errorf("expected only fresh to be copied, got %v", updates)
 	}
 }
+
+func TestMirrorRemoveRepeatedPage(t *testing.T) {
+	const keep = "<Contents><Key>keep</Key><Size>1</Size></Contents>"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+			page := keep
+			if strings.TrimSuffix(r.URL.Path, "/") == "/target" && !r.URL.Query().Has("continuation-token") {
+				// Queue a genuine removal before the page boundary repeats a match.
+				page = "<Contents><Key>extra</Key><Size>1</Size></Contents>" + keep +
+					"<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
+			}
+			_, _ = io.WriteString(w, "<ListBucketResult>"+page+"</ListBucketResult>")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	for _, preview := range []bool{false, true} {
+		args := []string{"--json", "mirror", "--remove", "--skip-errors"}
+		if preview {
+			args = append(args, "--dry-run")
+		}
+		result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, "b4/source/", "b4/target/")...)
+		if result.exitCode == 0 || !bytes.Contains(result.stdout, []byte("target listing")) || bytes.Contains(result.stdout, []byte(`"action":"remove"`)) {
+			t.Fatalf("preview=%t: exit=%d stdout=%s stderr=%s", preview, result.exitCode, result.stdout, result.stderr)
+		}
+	}
+}
