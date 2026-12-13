@@ -32,6 +32,7 @@ type URLs struct {
 	TotalSize        int64
 	MD5              bool
 	DisableMultipart bool
+	MirrorCreateOnly bool `json:"-"` // one-sided active-active scan, retained in the deferred plan
 	checksum         minio.ChecksumType
 	encKeyDB         map[string][]prefixSSEPair
 	Error            *probe.Error `json:"-"`

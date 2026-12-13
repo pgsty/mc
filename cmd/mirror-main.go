@@ -44,6 +44,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio-go/v7/pkg/notification"
+	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/pgsty/silo-pkg/v3/console"
 	"github.com/pgsty/silo-pkg/v3/wildcard"
@@ -198,6 +199,9 @@ NOTES:
   A .mcli-replace-<UUID> directory that is empty or contains only an empty restore-target marker is left in place.
   Older clients left unmarked UUID-named files. Confirm their origin before removing them manually.
   With --remove, object copies and removals wait for both object listings to finish.
+  A target-only object is kept if the source S3 key still exists or cannot be checked.
+  Without --overwrite, mirror protects new uploads with a conditional PUT. Server-side
+  copies and previews check the exact destination key with HEAD.
   A filename conflict with an excluded local backup is reported as an error.
   A local lost+found directory that cannot be read is skipped. This also protects a destination
   lost+found and skips source objects that would be copied into it.
@@ -563,6 +567,18 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 		EventTime:  event.Time,
 		EventType:  cmp.Or(event.Type, notification.ObjectRemovedDelete),
 	}
+	// A successful LIST can omit a live key below a stored parent. Check
+	// target-only candidates even for a one-shot mirror and its preview.
+	watching := event.Type != "" || mj.opts.isWatch || mj.opts.activeActive
+	if mj.opts.isRemove && event.Type == "" && mj.sourceRoot.Type == objectStorage && (!watching || mj.opts.isFake) {
+		gone, err := mj.removalSourceGone(ctx, key, "")
+		if err != nil {
+			return sURLs.WithError(err)
+		}
+		if !gone {
+			return sURLs.WithError(probe.NewError(fmt.Errorf("source listing omitted %q, keeping target", key)))
+		}
+	}
 	if mj.opts.isFake {
 		msg.Target = mirrorKey(target.URL, targetWithAlias)
 		mj.preview("remove", msg)
@@ -580,7 +596,7 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 			defer parent.Close()
 		}
 	}
-	if event.Type != "" || mj.opts.isWatch || mj.opts.activeActive {
+	if watching {
 		if gone, err := mj.removalSourceGone(ctx, key, event.Path); !gone {
 			return sURLs.WithError(err)
 		}
@@ -645,21 +661,44 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 	return sURLs.WithError(nil)
 }
 
-// doMirror - Mirror an object to multiple destination. URLs status contains a copy of sURLs and error if any.
+// checkCreateTarget checks the current key, never its descendants. A watch
+// can legitimately see an existing object. In a create-only inventory this
+// means the target list was incomplete, so report a conflict.
+func (mj *mirrorJob) checkCreateTarget(ctx context.Context, u URLs, sse encrypt.ServerSide, watch bool) *probe.Error {
+	target := u.TargetContent.URL
+	cl, err := newClientFromAlias(u.TargetAlias, target.String())
+	if err != nil {
+		return err
+	}
+	_, err = cl.Stat(ctx, StatOptions{sse: sse, headOnly: true})
+	if err == nil {
+		if watch {
+			return probe.NewError(ObjectAlreadyExists{})
+		}
+		return probe.NewError(fmt.Errorf("target listing omitted %q, refusing to overwrite", target.Path))
+	}
+	if target.Type == fileSystem || errors.As(err.ToGoError(), &ObjectMissing{}) {
+		return nil
+	}
+	if errors.As(err.ToGoError(), &BucketDoesNotExist{}) {
+		// A site preview only plans the destination bucket. For a named
+		// bucket or a real transfer, don't silently skip the missing bucket.
+		if mj.opts.isFake && mj.targetRoot.Path == "/" {
+			return nil
+		}
+		return probe.NewError(fmt.Errorf("checking mirror target %q: %w", target.Path, err.ToGoError()))
+	}
+	return err
+}
+
 func (mj *mirrorJob) doMirrorWatch(ctx context.Context, tgtSSE encrypt.ServerSide, sURLs URLs, event EventInfo) URLs {
 	// Lock changes are version-specific control operations, never data copies.
 	if isLockNotification(event.Type) {
 		return mj.mirrorLockEvent(ctx, sURLs, event)
 	}
 	if !mj.opts.isOverwrite && !mj.opts.activeActive {
-		targetClient, err := newClientFromAlias(sURLs.TargetAlias, sURLs.TargetContent.URL.String())
-		if err != nil {
-			// cannot create targetclient
+		if err := mj.checkCreateTarget(ctx, sURLs, tgtSSE, true); err != nil {
 			return sURLs.WithError(err)
-		}
-		_, err = targetClient.Stat(ctx, StatOptions{sse: tgtSSE})
-		if err == nil {
-			return sURLs.WithError(probe.NewError(ObjectAlreadyExists{}))
 		}
 	}
 	mj.status.Add(sURLs.SourceContent.Size)
@@ -698,6 +737,16 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	targetAlias := sURLs.TargetAlias
 	targetURL := sURLs.TargetContent.URL
 	length := sURLs.SourceContent.Size
+	createOnly := targetURL.Type == objectStorage && (!mj.opts.isOverwrite && !mj.opts.activeActive || sURLs.MirrorCreateOnly)
+	// Streamed transfers can enforce absence on PUT. A same-alias COPY
+	// can reach an older server that ignores destination conditions, and
+	// a preview has no PUT. Watch events already checked the target above.
+	if createOnly && event.Type == "" && (sourceAlias == targetAlias || mj.opts.isFake) {
+		sse := getSSE(targetAlias+targetURL.Path, mj.opts.encKeyDB[targetAlias])
+		if err := mj.checkCreateTarget(ctx, sURLs, sse, false); err != nil {
+			return sURLs.WithError(err)
+		}
+	}
 	msg := mirrorMessage{
 		Source:     sourceAlias + mirrorKey(sourceURL, sourceURL.Path),
 		Target:     targetAlias + mirrorKey(targetURL, displayTarget),
@@ -765,7 +814,10 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 			}
 		}
 		start := time.Now()
-		result := uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{mirrorReplay: replay, mirrorLocal: local, urls: sURLs, progress: mj.status, encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, isZip: false})
+		result := uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{
+			mirrorReplay: replay, mirrorLocal: local, urls: sURLs, progress: mj.status,
+			encKeyDB: mj.opts.encKeyDB, preserve: mj.opts.isMetadata, ifNotExists: createOnly,
+		})
 		if result.Error == nil {
 			if replay != nil && replay.receipt != nil {
 				replay.receipt.copied.Store(true)
@@ -901,6 +953,38 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 	return
 }
 
+// removalBucket returns the source spelling to check for a local site entry.
+// An empty result means the entry cannot represent a SILO bucket.
+func (mj *mirrorJob) removalBucket(bucket string) (string, error) {
+	listed := mj.opts.localBucketNames
+	if listed.Contains(bucket) || s3utils.CheckValidBucketNameStrict(bucket) == nil {
+		return bucket, nil
+	}
+	// useBucketNames already aligned aliases of listed buckets. If the
+	// bucket was missing from LIST, a case-insensitive volume can still
+	// map this entry to a valid name. Check without changing exclusions.
+	lower := strings.ToLower(bucket)
+	if listed.Contains(lower) || s3utils.CheckValidBucketNameStrict(lower) != nil {
+		return "", nil
+	}
+	root := mj.targetRoot.Path
+	candidate, err := os.Lstat(filepath.Join(root, lower))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	local, err := os.Lstat(filepath.Join(root, bucket))
+	if err != nil {
+		return "", err
+	}
+	if os.SameFile(local, candidate) {
+		return lower, nil
+	}
+	return "", nil
+}
+
 // Both inventory replay and queued deletes may outlive their source observation.
 // The source check and a deletion on another endpoint cannot be atomic.
 func (mj *mirrorJob) removalSourceGone(ctx context.Context, key, eventPath string) (bool, *probe.Error) {
@@ -914,6 +998,16 @@ func (mj *mirrorJob) removalSourceGone(ctx context.Context, key, eventPath strin
 	alias, _, _ := mustExpandAlias(mj.sourceURL)
 	if eventPath != "" {
 		return mj.sourceObjectGone(ctx, alias, *newClientURL(eventPath))
+	}
+	if mj.sourceRoot.Path == "/" && mj.targetRoot.Type == fileSystem && mj.opts.localBucketNames != nil {
+		bucket, _, _ := strings.Cut(key, "/")
+		name, err := mj.removalBucket(bucket)
+		if err != nil || name == "" {
+			return err == nil, probe.NewError(err)
+		}
+		if name != bucket {
+			key = name + key[len(bucket):]
+		}
 	}
 	source := mj.sourceRoot
 	source.Path = strings.TrimSuffix(source.Path, "/") + "/" + key
