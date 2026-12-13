@@ -138,3 +138,30 @@ func TestPublishWriteHeaders(t *testing.T) {
 		})
 	}
 }
+
+// ComposeObject may switch from multipart to an ordinary COPY after its
+// internal HEAD sees an empty source. Never send that unplanned write.
+func TestMultipartCopySourceShrankToZero(t *testing.T) {
+	t.Setenv("MC_REGION", "us-east-1")
+	var heads, writes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Path == "/source/src" {
+			heads.Add(1)
+			w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+			w.Header().Set("Content-Length", "0")
+			w.Header().Set("ETag", "\"empty\"")
+			return
+		}
+		writes.Add(1)
+		fmt.Fprint(w, "<CopyObjectResult><ETag>empty</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>")
+	}))
+	defer srv.Close()
+	c, err := newFactory()(&Config{HostURL: srv.URL + "/archive/dst", AccessKey: "access", SecretKey: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Copy(t.Context(), "/source/src", CopyOptions{ifNotExists: true, size: 64 << 20}, nil)
+	if err == nil || !strings.Contains(err.ToGoError().Error(), "source changed") || heads.Load() != 1 || writes.Load() != 0 {
+		t.Fatalf("got %v, %d source HEADs and %d unexpected writes", err, heads.Load(), writes.Load())
+	}
+}

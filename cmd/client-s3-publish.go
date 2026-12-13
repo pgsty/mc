@@ -63,13 +63,25 @@ func (h publishHeaders) Marshal(header http.Header) {
 // requests. Listing by key could abort another writer's concurrent upload.
 type copyUploadKey struct{}
 
+type copyUpload struct {
+	id     atomic.Pointer[string]
+	cancel context.CancelCauseFunc
+}
+
 type copyUploadTransport struct{ http.RoundTripper }
 
 func (tr copyUploadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method == http.MethodPut || req.Method == http.MethodPost {
-		if slot, ok := req.Context().Value(copyUploadKey{}).(*atomic.Pointer[string]); ok && slot.Load() == nil {
+		if upload, ok := req.Context().Value(copyUploadKey{}).(*copyUpload); ok && upload.id.Load() == nil {
 			if id := req.URL.Query().Get("uploadId"); id != "" {
-				slot.CompareAndSwap(nil, &id)
+				upload.id.CompareAndSwap(nil, &id)
+			} else if req.Method == http.MethodPut && req.Header.Get("X-Amz-Copy-Source") != "" {
+				// ComposeObject re-stats the source and switches to a single
+				// COPY if it has become empty. That request no longer has
+				// the planned completion conditions or mirror provenance.
+				// Cancel just this SDK operation to prevent transport retries.
+				upload.cancel(errors.New("source changed during multipart copy, refusing unexpected single COPY"))
+				return nil, context.Canceled
 			}
 		}
 	}
@@ -77,9 +89,14 @@ func (tr copyUploadTransport) RoundTrip(req *http.Request) (*http.Response, erro
 }
 
 func composeObject(ctx context.Context, api *minio.Client, dst minio.CopyDestOptions, src minio.CopySrcOptions) error {
-	var upload atomic.Pointer[string]
-	_, err := api.ComposeObject(context.WithValue(ctx, copyUploadKey{}, &upload), dst, src)
-	id := upload.Load()
+	composeCtx, cancelCopy := context.WithCancelCause(ctx)
+	defer cancelCopy(nil)
+	upload := &copyUpload{cancel: cancelCopy}
+	_, err := api.ComposeObject(context.WithValue(composeCtx, copyUploadKey{}, upload), dst, src)
+	if cause := context.Cause(composeCtx); err != nil && cause != nil {
+		err = cause
+	}
+	id := upload.id.Load()
 	if err == nil || id == nil {
 		return err
 	}
