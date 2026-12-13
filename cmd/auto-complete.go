@@ -264,6 +264,11 @@ var completeCmds = map[string]complete.Predictor{
 	"/event/list":   s3Complete{deepLevel: 2},
 	"/event/remove": s3Complete{deepLevel: 2},
 
+	"/inventory/add":    s3Complete{deepLevel: 2},
+	"/inventory/info":   s3Complete{deepLevel: 2},
+	"/inventory/list":   s3Complete{deepLevel: 2},
+	"/inventory/remove": s3Complete{deepLevel: 2},
+
 	"/encrypt/set":   s3Complete{deepLevel: 2},
 	"/encrypt/info":  s3Complete{deepLevel: 2},
 	"/encrypt/clear": s3Complete{deepLevel: 2},
