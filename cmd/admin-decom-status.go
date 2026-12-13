@@ -85,31 +85,33 @@ func mainAdminDecommissionStatus(ctx *cli.Context) error {
 			return nil
 		}
 
-		var msg string
-		if poolStatus.Decommission.Complete {
-			msg = color.GreenString(fmt.Sprintf("Decommission of pool %s is complete, you may now remove it from server command line", poolStatus.CmdLine))
-		} else if poolStatus.Decommission.Failed {
-			msg = color.GreenString(fmt.Sprintf("Decommission of pool %s failed, please retry again", poolStatus.CmdLine))
-		} else if poolStatus.Decommission.Canceled {
-			msg = color.GreenString(fmt.Sprintf("Decommission of pool %s was canceled, you may start again", poolStatus.CmdLine))
-		} else if !poolStatus.Decommission.StartTime.IsZero() {
-			usedStart := (poolStatus.Decommission.TotalSize - poolStatus.Decommission.StartSize)
-			usedCurrent := (poolStatus.Decommission.TotalSize - poolStatus.Decommission.CurrentSize)
+		// An active pool can have just capacity information or omit the
+		// optional decommission record altogether.
+		msg := fmt.Sprintf("Active pool %s is not scheduled for decommissioning.", poolStatus.CmdLine)
+		if d := poolStatus.Decommission; d != nil {
+			switch {
+			case d.Complete:
+				msg = color.GreenString(fmt.Sprintf("Decommission of pool %s is complete, you may now remove it from server command line", poolStatus.CmdLine))
+			case d.Failed:
+				msg = color.GreenString(fmt.Sprintf("Decommission of pool %s failed, please retry again", poolStatus.CmdLine))
+			case d.Canceled:
+				msg = color.GreenString(fmt.Sprintf("Decommission of pool %s was canceled, you may start again", poolStatus.CmdLine))
+			case !d.StartTime.IsZero():
+				usedStart := (d.TotalSize - d.StartSize)
+				usedCurrent := (d.TotalSize - d.CurrentSize)
 
-			duration := float64(time.Since(poolStatus.Decommission.StartTime)) / float64(time.Second)
-			if usedStart > usedCurrent && duration > 10 {
-				copied := uint64(usedStart - usedCurrent)
-				speed := uint64(float64(copied) / duration)
-				msg = "Decommissioning rate at " + humanize.IBytes(speed) + "/sec " + "[" + humanize.IBytes(
-					uint64(usedCurrent)) + "/" + humanize.IBytes(uint64(poolStatus.Decommission.TotalSize)) + "]"
-				msg += "\nStarted: " + humanize.RelTime(time.Now().UTC(), poolStatus.Decommission.StartTime, "", "ago")
-			} else {
-				msg = "Decommissioning is starting..."
+				duration := float64(time.Since(d.StartTime)) / float64(time.Second)
+				if usedStart > usedCurrent && duration > 10 {
+					copied := uint64(usedStart - usedCurrent)
+					speed := uint64(float64(copied) / duration)
+					msg = "Decommissioning rate at " + humanize.IBytes(speed) + "/sec " + "[" + humanize.IBytes(
+						uint64(usedCurrent)) + "/" + humanize.IBytes(uint64(d.TotalSize)) + "]"
+					msg += "\nStarted: " + humanize.RelTime(time.Now().UTC(), d.StartTime, "", "ago")
+				} else {
+					msg = "Decommissioning is starting..."
+				}
+				msg = color.GreenString(msg)
 			}
-			msg = color.GreenString(msg)
-		} else {
-			errorIf(errDummy().Trace(args...), "This pool is currently not scheduled for decomissioning")
-			return nil
 		}
 		fmt.Println(msg)
 		return nil
@@ -144,16 +146,16 @@ func mainAdminDecommissionStatus(ctx *cli.Context) error {
 	}
 	for idx, pool := range poolStatuses {
 		idx++
-		totalSize := uint64(pool.Decommission.TotalSize)
-		usedCurrent := uint64(pool.Decommission.TotalSize - pool.Decommission.CurrentSize)
-		var capacity string
-		if totalSize == 0 {
-			capacity = "0% (total: 0B)"
-		} else {
-			capacity = fmt.Sprintf("%.1f%% (total: %s)", 100*float64(usedCurrent)/float64(totalSize), humanize.IBytes(totalSize))
-		}
+		capacity := "N/A"
 		status := "Active"
 		if pool.Decommission != nil {
+			totalSize := uint64(pool.Decommission.TotalSize)
+			usedCurrent := uint64(pool.Decommission.TotalSize - pool.Decommission.CurrentSize)
+			if totalSize == 0 {
+				capacity = "0% (total: 0B)"
+			} else {
+				capacity = fmt.Sprintf("%.1f%% (total: %s)", 100*float64(usedCurrent)/float64(totalSize), humanize.IBytes(totalSize))
+			}
 			if pool.Decommission.Complete {
 				status = "Complete"
 			} else if pool.Decommission.Failed {
