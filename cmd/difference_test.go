@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/mc/pkg/probe"
@@ -358,5 +359,44 @@ func TestMirrorRemoteInventoryOrder(t *testing.T) {
 	keys := []string{"abc-z/x", "abc.x/y", "abc//", "abc/a", "abc/a/", "abc/a//", "abc/a/b", "abc/界"}
 	for d := range difference(a, list(a, keys), b, list(b, keys), mirrorOptions{}, false, func() {}) {
 		t.Fatalf("valid ordered object inventory: %+v", d)
+	}
+}
+
+type stoppedBucketInventory struct{ diffInventory }
+
+func (stoppedBucketInventory) ListBuckets(ctx context.Context) ([]*ClientContent, *probe.Error) {
+	<-ctx.Done()
+	return nil, probe.NewError(ctx.Err())
+}
+
+func TestMirrorBucketInventoryInterrupted(t *testing.T) {
+	// Let one endpoint supply its first name before the other list
+	// returns. Cancellation must not turn an error into an empty site.
+	for _, stopSource := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			for range 32 {
+				ctx, cancel := context.WithCancel(t.Context())
+				var src, dst Client = diffInventory{base: "https://source.test/", keys: []string{"src"}}, stoppedBucketInventory{diffInventory{base: "https://target.test/"}}
+				if stopSource {
+					src, dst = dst, src
+				}
+				diffs := bucketDifference(ctx, src, dst, mirrorOptions{isRemove: true})
+				synctest.Wait()
+				cancel()
+				var errorsSeen int
+				for d := range diffs {
+					if d.Error == nil {
+						t.Fatalf("canceled inventory produced a bucket action: %v", d.Diff)
+					}
+					if d.Error.ToGoError() != context.Canceled {
+						t.Fatalf("unexpected error: %v", d.Error)
+					}
+					errorsSeen++
+				}
+				if errorsSeen != 1 {
+					t.Fatalf("got %d errors, want one cancellation", errorsSeen)
+				}
+			}
+		})
 	}
 }

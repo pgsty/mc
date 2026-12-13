@@ -222,11 +222,11 @@ func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 		ch := make(chan *ClientContent)
 		go func() {
 			defer close(ch)
+			// difference drains both inputs, even on error. Dropping a
+			// cancellation here would turn an incomplete list into EOF
+			// and authorize creation or removal on the other endpoint.
 			sendError := func(err *probe.Error) {
-				select {
-				case <-ctx.Done():
-				case ch <- &ClientContent{Err: err}:
-				}
+				ch <- &ClientContent{Err: err}
 			}
 			buckets, err := client.ListBuckets(ctx)
 			if err != nil {
@@ -252,6 +252,7 @@ func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 			for _, b := range buckets {
 				select {
 				case <-ctx.Done():
+					sendError(probe.NewError(ctx.Err()))
 					return
 				case ch <- b:
 				}
@@ -265,7 +266,7 @@ func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 	sourceCh := list(sourceClnt, false)
 	targetCh := list(targetClnt, targetURL.Type == fileSystem && !opts.isRemove)
 	// The object scan also needs the names of buckets already present on both sides.
-	return difference(sourceURL.String(), sourceCh, targetURL.String(), targetCh, opts, opts.localBucketNames != nil, cancel)
+	return difference(sourceURL.String(), sourceCh, targetURL.String(), targetCh, opts, opts.localBucketNames != nil || opts.preserveBuckets, cancel)
 }
 
 // A repeated or out-of-order remote key can turn a match into a deletion.
