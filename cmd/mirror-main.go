@@ -199,6 +199,8 @@ NOTES:
   creation and deletion. Prefix-only grants do not cover these operations.
   For whole-site --preserve, allow reading bucket lock settings. Existing target
   buckets must support the source lock and match any source default retention.
+  Live copies into locked buckets recheck the rules on both sites. If they
+  differ, reconcile the rules and rerun the mirror to copy skipped objects.
   Older servers may miss user copies or add versions, especially in mixed deployments.
   Retrying a local download reclaims abandoned, marked staging files in visited directories and copies the object again.
   A .mcli-replace-<UUID> directory that is empty or contains only an empty restore-target marker is left in place.
@@ -858,6 +860,13 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 
 	var replay *mirrorWrite
 	transfer := func() URLs {
+		if state.lockedBucket != "" && event.Type != "" {
+			md5, err := mj.liveBucketMD5(ctx, state.lockedBucket)
+			if err != nil {
+				return sURLs.WithError(err)
+			}
+			sURLs.MD5 = mj.opts.md5 || md5
+		}
 		// A retry must not acknowledge the source of a failed attempt.
 		if mj.opts.activeActive && sourceURL.Type == objectStorage && targetURL.Type == objectStorage {
 			replay = &mirrorWrite{}
