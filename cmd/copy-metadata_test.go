@@ -113,7 +113,7 @@ func TestCopyMetadataStream(t *testing.T) {
 					_, _ = io.WriteString(w, "bytes")
 				case r.Method == http.MethodPut && r.URL.Path == "/target/doc":
 					writes++
-					checkCopyLock(t, r.Header, tc.name)
+					checkCopyLock(t, r.Header, tc.args)
 					if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
 						if tc.name != "plain recursive" {
 							t.Errorf("unexpected COPY from %s", src)
@@ -269,6 +269,10 @@ func TestCopyMultipartMetadata(t *testing.T) {
 	}{
 		{"small", threshold - 1, []string{"cp", "-r"}, ""},
 		{"disabled", threshold, []string{"cp", "-r", "--disable-multipart"}, ""},
+		{"copy hold", threshold - 1, []string{"cp", "-r", "--legal-hold=off"}, ""},
+		{"copy retention", threshold - 1, []string{"cp", "-r", "--retention-mode=compliance", "--retention-duration=7d"}, ""},
+		{"multipart hold", threshold, []string{"cp", "-r", "--legal-hold=off"}, "env=blue"},
+		{"multipart retention", threshold, []string{"cp", "-r", "--retention-mode=compliance", "--retention-duration=7d"}, "env=blue"},
 		{"recursive", threshold, []string{"cp", "-r"}, "env=blue"},
 		{"move", threshold + 1, []string{"mv"}, "env=blue"},
 		{"replace single", threshold, []string{"cp", "--tags=env=green"}, "env=green"},
@@ -285,7 +289,7 @@ func TestCopyMultipartMetadata(t *testing.T) {
 			if tc.name == "rewind" && runtime.GOOS == "windows" {
 				t.Skip("--preserve is not supported on Windows")
 			}
-			single := tc.name == "small" || tc.name == "disabled"
+			single := tc.size < threshold || slices.Contains(tc.args, "--disable-multipart")
 			missing := tc.name == "missing tags"
 			move := tc.args[0] == "mv"
 			exact := move || strings.HasSuffix(tc.name, " single")
@@ -339,7 +343,7 @@ func TestCopyMultipartMetadata(t *testing.T) {
 					}
 				case r.Method == http.MethodPost && q.Has("uploads"):
 					uploads++
-					checkCopyLock(t, r.Header, "")
+					checkCopyLock(t, r.Header, tc.args)
 					want := map[string]string{
 						"Content-Type": "image/png", "Cache-Control": "private", "X-Amz-Meta-Content-Type": "personal",
 						"X-Amz-Meta-Team": "original", "X-Amz-Tagging": tc.wantTags, "X-Amz-Meta-X-Amz-Tagging-Count": "",
@@ -365,6 +369,7 @@ func TestCopyMultipartMetadata(t *testing.T) {
 						_, _ = io.WriteString(w, `<CopyPartResult><ETag>"part"</ETag></CopyPartResult>`)
 					} else {
 						copies++
+						checkCopyLock(t, r.Header, tc.args)
 						_, _ = io.WriteString(w, `<CopyObjectResult><ETag>"etag"</ETag></CopyObjectResult>`)
 					}
 				case r.Method == http.MethodPost && q.Get("uploadId") == "test":
@@ -417,13 +422,13 @@ func TestCopyMultipartMetadata(t *testing.T) {
 	}
 }
 
-func checkCopyLock(t *testing.T, headers http.Header, name string) {
+func checkCopyLock(t *testing.T, headers http.Header, args []string) {
 	t.Helper()
 	mode, hold := "", ""
-	if name == "hold override" {
+	if slices.Contains(args, "--legal-hold=off") {
 		hold = "OFF"
 	}
-	if name == "retention override" {
+	if slices.Contains(args, "--retention-mode=compliance") {
 		mode = "COMPLIANCE"
 	}
 	for key, want := range map[string]string{AmzObjectLockMode: mode, AmzObjectLockLegalHold: hold} {

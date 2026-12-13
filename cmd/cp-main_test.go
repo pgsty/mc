@@ -649,7 +649,7 @@ func TestCopyPreserveSelectedVersion(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 				case r.Method == http.MethodPut && r.URL.Path == "/bucket/target":
 					copies.Add(1)
-					checkCopyLock(t, r.Header, "")
+					checkCopyLock(t, r.Header, nil)
 					if rewind && (r.Header.Get("Content-Type") != "image/png" ||
 						r.Header.Get("X-Amz-Storage-Class") != tc.class ||
 						tc.attr != "" && r.Header.Get("X-Amz-Meta-Note") != "added") {
