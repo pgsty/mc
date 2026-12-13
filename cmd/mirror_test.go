@@ -2195,3 +2195,118 @@ func TestMirrorRemotePartialNameUpdatesLocalTarget(t *testing.T) {
 		}
 	}
 }
+
+// SILO notifies after committing the object. A live copy must carry the
+// same timestamp used by the next listing.
+func TestMirrorActiveEventTime(t *testing.T) {
+	original := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)
+	stamp := original.Truncate(time.Millisecond).Format(time.RFC3339Nano)
+	sent := original.Add(time.Second).Format(time.RFC3339Nano)
+	var record notification.Event
+	record.EventSource = "minio:s3"
+	record.EventTime = sent
+	record.EventName = string(notification.ObjectCreatedPut)
+	record.S3.Bucket.Name = "source"
+	record.S3.Object.Key = "item"
+	record.S3.Object.Size = 5
+	record.S3.Object.Sequencer = fmt.Sprintf("%X", original.UnixNano())
+	cl := S3Client{targetURL: newClientURL("https://silo.test")}
+	events := cl.notificationToEventsInfo(notification.Info{Records: []notification.Event{record}})
+	if events[0].Time != sent || events[0].objectTime.Format(time.RFC3339Nano) != stamp {
+		t.Fatal("lost the difference between notification and object times")
+	}
+	record.EventSource = "aws:s3"
+	if !cl.notificationToEventsInfo(notification.Info{Records: []notification.Event{record}})[0].objectTime.IsZero() {
+		t.Fatal("parsed an opaque sequencer")
+	}
+}
+
+// Legacy watch timestamps can be slightly later than the source's. A
+// multipart ETag may describe the very same data as an ordinary PUT.
+func TestMirrorActiveLegacyReplica(t *testing.T) {
+	const plain = "ab56b4d92b40713acc5af89985d4b786" // MD5 of abcde
+	const part = "d4600bfd5be6d65a1d7158b29d2908db-1"
+	var heads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			t.Errorf("unexpected %s", r.Method)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		heads.Add(1)
+		tag := plain
+		switch r.URL.Path {
+		case "/bucket/replica":
+			tag = part
+		case "/bucket/new":
+			tag = "fbc249e49c68a71c13165cfaa92bd04d"
+		}
+		w.Header().Set("ETag", fmt.Sprintf("%q", tag))
+		w.Header().Set("Content-Length", "5")
+		w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+		w.Header().Set("X-Amz-Version-Id", "pinned")
+	}))
+	defer server.Close()
+	withRegionTestAliases(t, server.URL, map[string]string{"b4": "us-east-1"}, "us-east-1", "")
+	opts := mirrorOptions{activeActive: true}
+	obj := func(name, tag string) *ClientContent {
+		return &ClientContent{URL: *newClientURL(server.URL + "/bucket/" + name), Size: 5, ETag: tag}
+	}
+	for _, tc := range []struct {
+		name, tag  string
+		same, fail bool
+		requests   int32
+	}{
+		{"equal", part, true, false, 0},
+		{"original", plain, true, false, 2},
+		{"new", "fbc249e49c68a71c13165cfaa92bd04d", false, false, 2},
+		{"changed", "stale", false, true, 1},
+	} {
+		same, err := opts.sameReplica(t.Context(), URLs{SourceAlias: "b4", TargetAlias: "b4", SourceContent: obj("replica", part), TargetContent: obj(tc.name, tc.tag)})
+		if n := heads.Swap(0); same != tc.same || (err != nil) != tc.fail || n != tc.requests {
+			t.Errorf("%s: same=%t err=%v HEAD=%d", tc.name, same, err, n)
+		}
+	}
+}
+
+func TestMirrorActiveDelta(t *testing.T) {
+	// A legacy replica may be stamped with the slightly later notification
+	// time. Include a real update and two ambiguous keys, one excluded.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !r.URL.Query().Has("list-type") {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		size, stamp, mark := 1, "2026-01-01T00:00:00.000Z", ""
+		if r.URL.Path == "/source/" {
+			size, stamp = 2, "2026-01-01T00:00:01.000Z"
+			mark = "<UserMetadata><X-Amz-Meta-Mm-Source-Mtime>2026-01-01T00:00:00.001Z</X-Amz-Meta-Mm-Source-Mtime></UserMetadata>"
+		}
+		_, _ = fmt.Fprintf(w, `<ListBucketResult>
+<Contents><Key>bad.dat</Key><Size>%[1]d</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>
+<Contents><Key>dir/</Key><Size>0</Size><ETag>same</ETag><LastModified>%[2]s</LastModified>%[3]s</Contents>
+<Contents><Key>fresh</Key><Size>1</Size><LastModified>%[2]s</LastModified></Contents>
+<Contents><Key>skip.tmp</Key><Size>%[1]d</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>
+</ListBucketResult>`, size, stamp, mark)
+	}))
+	t.Cleanup(server.Close)
+	withRegionTestAliases(t, server.URL, map[string]string{"pair": "us-east-1"}, "us-east-1", "")
+	opts := mirrorOptions{activeActive: true, includeEmptyDirs: true, excludeOptions: []string{"*.tmp"}}
+	ch := make(chan URLs)
+	go deltaSourceTarget(t.Context(), "pair/source/", "pair/target/", opts, ch)
+	var updates, failures []string
+	for pair := range ch {
+		if pair.Error != nil {
+			failures = append(failures, pair.Error.ToGoError().Error())
+			continue
+		}
+		updates = append(updates, pair.SourceContent.URL.Path)
+	}
+	if len(failures) != 1 || !strings.Contains(failures[0], "cannot order active-active versions") || !strings.Contains(failures[0], "bad.dat") {
+		t.Errorf("expected only bad.dat to fail ordering, got %v", failures)
+	}
+	if !slices.Equal(updates, []string{"/source/fresh"}) {
+		t.Errorf("expected only fresh to be copied, got %v", updates)
+	}
+}

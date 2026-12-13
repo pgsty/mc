@@ -35,6 +35,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -822,6 +823,14 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 				Host:         record.Source.Host,
 				Port:         record.Source.Port,
 				UserAgent:    record.Source.UserAgent,
+			}
+		}
+		// SILO's sequencer encodes the object's Unix nanoseconds. Match
+		// ListObjects' millisecond precision, without changing watch output
+		// or assuming any time encoding for AWS's opaque sequencers.
+		if record.EventSource == "minio:s3" {
+			if ns, err := strconv.ParseInt(record.S3.Object.Sequencer, 16, 64); err == nil && ns > 0 {
+				eventsInfo[i].objectTime = time.Unix(0, ns).UTC().Truncate(time.Millisecond)
 			}
 		}
 	}
@@ -2365,21 +2374,7 @@ func (c *S3Client) objectInfo2ClientContent(bucket string, entry minio.ObjectInf
 	for k := range entry.Metadata {
 		content.Metadata[k] = entry.Metadata.Get(k)
 	}
-	attr, _ := parseAttribute(content.UserMetadata)
-	if len(attr) > 0 {
-		_, mtime, _ := parseAtimeMtime(attr)
-		if !mtime.IsZero() {
-			content.Time = mtime
-		}
-	}
-	attr, _ = parseAttribute(content.Metadata)
-	if len(attr) > 0 {
-		_, mtime, _ := parseAtimeMtime(attr)
-		if !mtime.IsZero() {
-			content.Time = mtime
-		}
-	}
-
+	content.applyMetadataMtime()
 	if strings.HasSuffix(entry.Key, string(c.targetURL.Separator)) {
 		content.Type = os.ModeDir
 		if content.Time.IsZero() {
@@ -2399,6 +2394,17 @@ func (c *S3Client) objectInfo2ClientContent(bucket string, entry minio.ObjectInf
 	setChecksum("SHA256", entry.ChecksumSHA256)
 	setChecksum("CRC64NVME", entry.ChecksumCRC64NVME)
 	return content
+}
+
+// Watch and list must agree when a preserved file carries its own mtime.
+func (c *ClientContent) applyMetadataMtime() {
+	for _, headers := range []map[string]string{c.UserMetadata, c.Metadata} {
+		if attr, _ := parseAttribute(headers); len(attr) > 0 {
+			if _, mtime, _ := parseAtimeMtime(attr); !mtime.IsZero() {
+				c.Time = mtime
+			}
+		}
+	}
 }
 
 // Returns bucket stat info of current bucket.

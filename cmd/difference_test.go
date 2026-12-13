@@ -19,9 +19,11 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 var testCases = []struct {
@@ -185,5 +187,84 @@ func TestMirrorMetadataRejectInvalidAttributes(t *testing.T) {
 		if _, err := os.Stat(dst); !os.IsNotExist(err) {
 			t.Fatalf("target created with invalid attribute %q: %v", attr, err)
 		}
+	}
+}
+
+type replicaListing struct {
+	Client
+	base string
+	item ClientContent
+}
+
+func (l replicaListing) GetURL() ClientURL { return *newClientURL(l.base) }
+func (l replicaListing) List(_ context.Context, opts ListOptions) <-chan *ClientContent {
+	if !opts.WithMetadata {
+		l.item.UserMetadata = nil
+	}
+	key := "item"
+	if l.item.Type.IsDir() {
+		key = "dir/"
+	}
+	l.item.URL = *newClientURL(l.base + key)
+	ch := make(chan *ClientContent, 1)
+	ch <- &l.item
+	close(ch)
+	return ch
+}
+
+func TestMirrorActiveScan(t *testing.T) {
+	original := time.Date(2026, 1, 1, 0, 0, 0, 123000000, time.UTC)
+	local := ClientContent{Time: original, Size: 5}
+	copyOf := func(origin time.Time, lag time.Duration) ClientContent {
+		return ClientContent{Time: origin.Add(lag), Size: 5, UserMetadata: map[string]string{activeActiveSourceModTimeKey: origin.Format(time.RFC3339Nano)}}
+	}
+	replica := copyOf(original, time.Second)
+	marker := func(item ClientContent, size int64) ClientContent {
+		item.Type, item.Size = os.ModeDir, size
+		return item
+	}
+	later := local
+	later.Time = original.Add(time.Millisecond)
+	shorter := later
+	shorter.Size = 0
+	ambiguous := local
+	ambiguous.Size = 1
+	malformed := local
+	malformed.UserMetadata = map[string]string{activeActiveSourceModTimeKey: "not-a-time"}
+	for _, tc := range []struct {
+		name     string
+		src, dst ClientContent
+		oneWay   bool
+		want     differType
+	}{
+		{"restart", replica, local, false, differInNone},
+		{"marker restart", marker(replica, 0), marker(local, 0), false, differInNone},
+		{"marker reverse resize", marker(replica, 5), marker(later, 0), false, differInNone},
+		{"original", local, replica, false, differInNone},
+		{"second hop", copyOf(original, 3*time.Second), replica, false, differInNone},
+		{"newer replica", copyOf(later.Time, 0), replica, false, differInAASourceMTime},
+		{"newer original", later, replica, false, differInAASourceMTime},
+		{"older replica", replica, later, false, differInNone},
+		{"resize", shorter, replica, false, differInSize},
+		{"reverse resize", replica, shorter, false, differInNone},
+		{"one-way resize", replica, shorter, true, differInSize},
+		{"one-way copy", replica, local, true, differInAASourceMTime},
+		{"tied times with different sizes", ambiguous, local, false, differInAmbiguousTime},
+		{"malformed", malformed, local, false, differInAmbiguousTime},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := replicaListing{base: "https://a.test/source/", item: tc.src}
+			target := replicaListing{base: "https://b.test/target/", item: tc.dst}
+			var diffs []diffMessage
+			for msg := range objectDifference(t.Context(), source, target, mirrorOptions{activeActive: !tc.oneWay}) {
+				diffs = append(diffs, msg)
+			}
+			if tc.want == differInNone && len(diffs) == 0 {
+				return
+			}
+			if len(diffs) != 1 || diffs[0].Diff != tc.want || diffs[0].Error != nil {
+				t.Fatalf("got %+v, want %d", diffs, tc.want)
+			}
+		})
 	}
 }

@@ -410,6 +410,10 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 		switch diffMsg.Diff {
 		case differInNone:
 			// No difference, continue.
+		case differInAmbiguousTime:
+			// Ordering is an object conflict. Only an included pair can fail the scan.
+			err := fmt.Errorf("cannot order active-active versions of %q and %q", source.URL.Path, diffMsg.secondContent.URL.Path)
+			URLsCh <- URLs{Error: probe.NewError(err), ErrorCond: differInUnknown}
 		case differInType:
 			URLsCh <- URLs{Error: errInvalidTarget(diffMsg.SecondURL)}
 		case differInSize, differInMetadata, differInAASourceMTime:
@@ -422,7 +426,18 @@ func deltaSourceTarget(ctx context.Context, sourceURL, targetURL string, opts mi
 				continue
 			}
 
-			// Either available only in source or size differs and force is set
+			if opts.activeActive && diffMsg.Diff == differInAASourceMTime &&
+				sourceRoot.Type == objectStorage && targetRoot.Type == objectStorage && source.mirrorOrigin() != "" {
+				pair := URLs{SourceAlias: sourceAlias, TargetAlias: targetAlias, SourceContent: source, TargetContent: diffMsg.secondContent}
+				same, e := opts.sameReplica(ctx, pair)
+				if e != nil {
+					URLsCh <- URLs{Error: e}
+					continue
+				}
+				if same {
+					continue
+				}
+			}
 			targetPath := appendURLKey(mirrorKey(targetRoot, targetURL), srcSuffix)
 			sourceContent := diffMsg.firstContent
 			targetContent := &ClientContent{URL: *newClientURL(targetPath)}

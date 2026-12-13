@@ -710,7 +710,7 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	}
 
 	if mj.opts.activeActive {
-		srcModTime := getSourceModTimeKey(sURLs.SourceContent.Metadata)
+		srcModTime := sURLs.SourceContent.mirrorOrigin()
 		// If the source object already has source modtime attribute set, then
 		// use it in target. Otherwise use the S3 modtime instead.
 		if srcModTime != "" {
@@ -1142,6 +1142,12 @@ func (mj *mirrorJob) watchMirrorEvents(ctx context.Context, events []EventInfo) 
 				// object was uploaded by "mc mirror", hence ignore the event
 				// to avoid copying it.
 				continue
+			}
+			if mj.opts.activeActive && !lockEvent {
+				if !event.objectTime.IsZero() {
+					mirrorURL.SourceContent.Time = event.objectTime
+				}
+				mirrorURL.SourceContent.applyMetadataMtime()
 			}
 			enqueue := queue
 			size := mirrorURL.SourceContent.Size

@@ -44,10 +44,13 @@ const (
 	differInSecond                   // only in target (SECOND)
 	differInAASourceMTime            // differs in active-active source modtime
 	differInLocalName                // ambiguous local destination
+	differInAmbiguousTime            // active-active objects cannot be safely ordered
 )
 
 func (d differType) String() string {
 	switch d {
+	case differInAmbiguousTime:
+		return "ambiguous-time"
 	case differInLocalName:
 		return "local path"
 	case differInNone:
@@ -71,6 +74,9 @@ func (d differType) String() string {
 const activeActiveSourceModTimeKey = "X-Amz-Meta-Mm-Source-Mtime"
 
 func getSourceModTimeKey(metadata map[string]string) string {
+	if len(metadata) == 0 {
+		return ""
+	}
 	if metadata[activeActiveSourceModTimeKey] != "" {
 		return metadata[activeActiveSourceModTimeKey]
 	}
@@ -86,57 +92,58 @@ func getSourceModTimeKey(metadata map[string]string) string {
 	return ""
 }
 
-// activeActiveModTimeUpdated tries to calculate if the object copy in the target
-// is older than the one in the source by comparing the modtime of the data.
-func activeActiveModTimeUpdated(src, dst *ClientContent) bool {
-	if src == nil || dst == nil {
-		return false
+func (o *ClientContent) mirrorOrigin() string {
+	if stamp := getSourceModTimeKey(o.UserMetadata); stamp != "" {
+		return stamp
 	}
+	return getSourceModTimeKey(o.Metadata)
+}
 
-	if src.Time.IsZero() || dst.Time.IsZero() {
-		// This should only happen in a messy environment
-		// but we are returning false anyway so the caller
-		// function won't take any action.
-		return false
+// The upload time of a replica is not a new data change. In an active-active
+// pair, compare both sides using the original timestamps, even after a restart.
+// One-way scans retain their existing local modification time lower bound.
+func mirrorModTime(o *ClientContent, active bool) time.Time {
+	stamp := getSourceModTimeKey(o.UserMetadata)
+	if active && stamp == "" {
+		stamp = getSourceModTimeKey(o.Metadata)
 	}
-
-	srcActualModTime := src.Time
-	dstActualModTime := dst.Time
-
-	srcModTime := getSourceModTimeKey(src.UserMetadata)
-	dstModTime := getSourceModTimeKey(dst.UserMetadata)
-	if srcModTime == "" && dstModTime == "" {
-		// No active-active mirror context found, fallback to modTimes presented
-		// by the client content
-		return srcActualModTime.After(dstActualModTime)
+	if stamp == "" || o.Time.IsZero() {
+		return o.Time
 	}
+	origin, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return time.Time{}
+	}
+	if active || origin.After(o.Time) {
+		return origin
+	}
+	return o.Time
+}
 
-	var srcOriginLastModified, dstOriginLastModified time.Time
-	var err error
-	if srcModTime != "" {
-		srcOriginLastModified, err = time.Parse(time.RFC3339Nano, srcModTime)
-		if err != nil {
-			// failure to parse source modTime, modTime tampered ignore the file
-			return false
+func compareMirrorObjects(src, dst *ClientContent, opts mirrorOptions) differType {
+	if src.Type.IsRegular() != dst.Type.IsRegular() {
+		return differInType
+	}
+	active := opts.activeActive && src.URL.Type == objectStorage && dst.URL.Type == objectStorage
+	a, b := mirrorModTime(src, active), mirrorModTime(dst, active)
+	if active {
+		// A different length alone cannot identify the newer side.
+		if a.IsZero() || b.IsZero() || a.Equal(b) && src.Size != dst.Size {
+			return differInAmbiguousTime
+		}
+		if !a.After(b) {
+			return differInNone
 		}
 	}
-	if dstModTime != "" {
-		dstOriginLastModified, err = time.Parse(time.RFC3339Nano, dstModTime)
-		if err != nil {
-			// failure to parse source modTime, modTime tampered ignore the file
-			return false
-		}
+	switch {
+	case src.Size != dst.Size:
+		return differInSize
+	case !a.IsZero() && !b.IsZero() && a.After(b):
+		return differInAASourceMTime
+	case mirrorMetadataDiffers(src, dst, opts):
+		return differInMetadata
 	}
-
-	if !srcOriginLastModified.IsZero() && srcOriginLastModified.After(src.Time) {
-		srcActualModTime = srcOriginLastModified
-	}
-
-	if !dstOriginLastModified.IsZero() && dstOriginLastModified.After(dst.Time) {
-		dstActualModTime = dstOriginLastModified
-	}
-
-	return srcActualModTime.After(dstActualModTime)
+	return differInNone
 }
 
 // Compare the effective copy headers that round trip through a listing.
@@ -183,7 +190,8 @@ func bucketObjectDifference(ctx context.Context, sourceClnt, targetClnt Client) 
 
 func objectDifference(ctx context.Context, sourceClnt, targetClnt Client, opts mirrorOptions) (diffCh chan diffMessage) {
 	ctx, cancel := context.WithCancel(ctx)
-	listOpts := ListOptions{Recursive: true, WithMetadata: opts.isMetadata, IncludeEmptyDirs: opts.includeEmptyDirs, mirrorScan: opts.scan, skipMirrorErrors: opts.skipErrors && opts.scan != nil}
+	active := opts.activeActive && sourceClnt.GetURL().Type == objectStorage && targetClnt.GetURL().Type == objectStorage
+	listOpts := ListOptions{Recursive: true, WithMetadata: opts.isMetadata || active, IncludeEmptyDirs: opts.includeEmptyDirs, mirrorScan: opts.scan, skipMirrorErrors: opts.skipErrors && opts.scan != nil}
 	if len(opts.failedBuckets) > 0 || len(opts.excludeBuckets) > 0 {
 		listOpts.skipMirrorBucket = opts.excludesBucket
 	}
@@ -241,6 +249,7 @@ func bucketDifference(ctx context.Context, sourceClnt, targetClnt Client, opts m
 		return ch
 	}
 	opts.includeEmptyDirs = false // Bucket names form a flat namespace.
+	opts.activeActive = false     // Bucket creation times are not object version times.
 	sourceURL, targetURL := sourceClnt.GetURL(), targetClnt.GetURL()
 	sourceCh := list(sourceClnt, false)
 	targetCh := list(targetClnt, targetURL.Type == fileSystem && !opts.isRemove)
@@ -336,50 +345,12 @@ func differenceInternal(sourceURL string,
 			continue
 		}
 		if tgtSuffix == srcSuffix {
-			srcType, tgtType := srcCtnt.Type, tgtCtnt.Type
-			srcSize, tgtSize := srcCtnt.Size, tgtCtnt.Size
-			if srcType.IsRegular() && !tgtType.IsRegular() ||
-				!srcType.IsRegular() && tgtType.IsRegular() {
-				// Type differs. Source is never a directory.
+			kind := compareMirrorObjects(srcCtnt, tgtCtnt, opts)
+			if kind != differInNone || returnSimilar {
 				diffCh <- diffMessage{
-					FirstURL:      srcCtnt.URL.String(),
-					SecondURL:     tgtCtnt.URL.String(),
-					Diff:          differInType,
-					firstContent:  srcCtnt,
-					secondContent: tgtCtnt,
-				}
-			} else if srcSize != tgtSize {
-				// Regular files differing in size.
-				diffCh <- diffMessage{
-					FirstURL:      srcCtnt.URL.String(),
-					SecondURL:     tgtCtnt.URL.String(),
-					Diff:          differInSize,
-					firstContent:  srcCtnt,
-					secondContent: tgtCtnt,
-				}
-			} else if activeActiveModTimeUpdated(srcCtnt, tgtCtnt) {
-				diffCh <- diffMessage{
-					FirstURL:      srcCtnt.URL.String(),
-					SecondURL:     tgtCtnt.URL.String(),
-					Diff:          differInAASourceMTime,
-					firstContent:  srcCtnt,
-					secondContent: tgtCtnt,
-				}
-			} else if mirrorMetadataDiffers(srcCtnt, tgtCtnt, opts) {
-				diffCh <- diffMessage{
-					FirstURL:      srcCtnt.URL.String(),
-					SecondURL:     tgtCtnt.URL.String(),
-					Diff:          differInMetadata,
-					firstContent:  srcCtnt,
-					secondContent: tgtCtnt,
-				}
-			} else if returnSimilar {
-				diffCh <- diffMessage{
-					FirstURL:      srcCtnt.URL.String(),
-					SecondURL:     tgtCtnt.URL.String(),
-					Diff:          differInNone,
-					firstContent:  srcCtnt,
-					secondContent: tgtCtnt,
+					FirstURL: srcCtnt.URL.String(), SecondURL: tgtCtnt.URL.String(),
+					Diff:         kind,
+					firstContent: srcCtnt, secondContent: tgtCtnt,
 				}
 			}
 			srcCtnt, srcOk = <-srcCh

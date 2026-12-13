@@ -156,21 +156,21 @@ func TestMirrorLockEvent(t *testing.T) {
 }
 
 func TestMirrorLockObjectIdentity(t *testing.T) {
-	a := lockObject{ClientContent: &ClientContent{ETag: "2f5d8070fbeb37fcc3432b8c04914dfc", Size: 12}}
-	b := lockObject{ClientContent: &ClientContent{ETag: "64030200fe0abe05aef905d395579577-1", Size: 12}}
-	if verifyLockObjects(t.Context(), a, b) != nil || verifyLockObjects(t.Context(), b, a) != nil {
+	a := mirrorObject{ClientContent: &ClientContent{ETag: "2f5d8070fbeb37fcc3432b8c04914dfc", Size: 12}}
+	b := mirrorObject{ClientContent: &ClientContent{ETag: "64030200fe0abe05aef905d395579577-1", Size: 12}}
+	if verifyMirrorObjects(t.Context(), a, b) != nil || verifyMirrorObjects(t.Context(), b, a) != nil {
 		t.Fatal("single PUT and one-part upload of the same content did not match")
 	}
 	b.ETag = fmt.Sprintf("%032x-1", 1)
-	if verifyLockObjects(t.Context(), a, b) == nil {
+	if verifyMirrorObjects(t.Context(), a, b) == nil {
 		t.Fatal("different multipart ETags matched")
 	}
 	a.Checksum, b.Checksum = map[string]string{"SHA256": "digest"}, map[string]string{"SHA256": "digest"}
-	if verifyLockObjects(t.Context(), a, b) != nil {
+	if verifyMirrorObjects(t.Context(), a, b) != nil {
 		t.Fatal("same SHA-256 did not match")
 	}
 	b.Size++
-	if verifyLockObjects(t.Context(), a, b) == nil {
+	if verifyMirrorObjects(t.Context(), a, b) == nil {
 		t.Fatal("different sizes matched")
 	}
 }
