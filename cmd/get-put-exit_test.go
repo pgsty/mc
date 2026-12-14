@@ -189,6 +189,7 @@ func TestGetJSON(t *testing.T) {
 	}{
 		{name: "file", data: "hello"},
 		{name: "empty"},
+		{name: "uppercase UUID", data: "previous", version: "950F925B-144F-49BB-9AD9-4DB5644A1F27"},
 		{name: "saved version into directory", data: "older contents", version: "old", directory: true},
 		{name: "unknown length", data: strings.Repeat("chunk", 16384), chunked: true},
 		{name: "short response", data: "part", truncated: true},
@@ -205,6 +206,9 @@ func TestGetJSON(t *testing.T) {
 				}
 				w.Header().Set("Last-Modified", time.Unix(100, 0).UTC().Format(http.TimeFormat))
 				w.Header().Set("ETag", `"test-etag"`)
+				if tc.version != "" {
+					w.Header().Set("X-Amz-Version-Id", strings.ToLower(tc.version))
+				}
 				if tc.chunked {
 					w.(http.Flusher).Flush()
 				} else if tc.truncated {

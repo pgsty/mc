@@ -320,6 +320,7 @@ func TestRewindCopySourceScope(t *testing.T) {
 			fmt.Fprintf(w, "<ListVersionsResult><Version><Key>%s/file</Key><VersionId>old</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified><Size>4</Size></Version></ListVersionsResult>", prefix)
 		case r.Method == http.MethodGet && q.Get("versionId") == "old":
 			w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+			w.Header().Set("X-Amz-Version-Id", q.Get("versionId"))
 			w.Header().Set("Content-Length", "4")
 			io.WriteString(w, "old\n")
 		default:

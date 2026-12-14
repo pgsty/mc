@@ -30,10 +30,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/minio/cli"
 	"github.com/minio/mc/pkg/probe"
@@ -76,12 +74,16 @@ func TestMoveFailureExitStatus(t *testing.T) {
 					}
 					copied.Store(true)
 					_, _ = fmt.Fprint(w, `<CopyObjectResult><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"etag"</ETag></CopyObjectResult>`)
-				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				case r.Method == http.MethodDelete && r.URL.Path == "/bucket/source":
+					if r.Header.Get("If-Match") != `"etag"` || r.URL.RawQuery != "" {
+						t.Errorf("unexpected delete: %s %v", r.URL, r.Header)
+					}
 					if tc.denyDelete {
-						_, _ = fmt.Fprint(w, `<DeleteResult><Error><Key>source</Key><Code>AccessDenied</Code><Message>delete denied</Message></Error></DeleteResult>`)
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>delete denied</Message></Error>`)
 					} else {
 						deleted.Store(true)
-						_, _ = fmt.Fprint(w, `<DeleteResult><Deleted><Key>source</Key></Deleted></DeleteResult>`)
+						w.WriteHeader(http.StatusNoContent)
 					}
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
@@ -97,6 +99,9 @@ func TestMoveFailureExitStatus(t *testing.T) {
 			if result.exitCode != wantExit || copied.Load() != (tc.copyError == 0) || deleted.Load() != (wantExit == 0) {
 				t.Fatalf("exit=%d copied=%v deleted=%v; stdout=%s stderr=%s", result.exitCode, copied.Load(), deleted.Load(), result.stdout, result.stderr)
 			}
+			if wantExit != 0 && bytes.Contains(result.stdout, []byte(`"status":"success"`)) {
+				t.Fatalf("failed move reported success: %s", result.stdout)
+			}
 			if tc.denyDelete && !bytes.Contains(result.stdout, []byte("delete denied")) {
 				t.Fatalf("missing deletion diagnostic: %s", result.stdout)
 			}
@@ -104,65 +109,25 @@ func TestMoveFailureExitStatus(t *testing.T) {
 	}
 }
 
-func TestRemoveManagerLifecycle(t *testing.T) {
-	t.Run("partial deletion failure", func(t *testing.T) {
-		rm := &removeManager{}
-		results := make(chan RemoveResult, 2)
-		results <- RemoveResult{}
-		results <- RemoveResult{Err: probe.NewError(errors.New("delete denied"))}
-		close(results)
-		captureCommandJSON(t, func() {
-			rm.readErrors(results, "/source")
-			if rm.close() == nil {
-				t.Error("deletion error was swallowed")
-			}
-		})
-	})
-	t.Run("full queue cancellation and concurrent close", func(t *testing.T) {
-		queue := make(chan *ClientContent, 1)
-		queue <- &ClientContent{}
-		rm := &removeManager{removeMap: map[string]*removeClientInfo{"": {contentCh: queue}}}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		var workers sync.WaitGroup
-		for range 8 {
-			workers.Go(func() { rm.add(ctx, "", "/source") })
-		}
-		done := make(chan struct{})
-		go func() { _ = rm.close(); workers.Wait(); close(done) }()
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("full queue or concurrent close deadlocked")
-		}
-		if rm.close() == nil {
-			t.Error("canceled or rejected deletions were not recorded")
-		}
-	})
-	t.Run("client creation releases lock", func(t *testing.T) {
-		oldNew, oldLoad := S3New, loadMcConfig
-		defer func() { S3New, loadMcConfig = oldNew, oldLoad }()
-		loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
-		t.Setenv("MC_HOST_mvfail", "http://access:secret@localhost")
-		S3New = func(*Config) (Client, *probe.Error) { return nil, probe.NewError(errors.New("invalid delete client")) }
-		rm := &removeManager{removeMap: make(map[string]*removeClientInfo)}
-		captureCommandJSON(t, func() {
-			rm.add(context.Background(), "mvfail", "http://localhost/bucket/source")
-			if !rm.removeMapMutex.TryLock() {
-				t.Fatal("client creation error left the manager locked")
-			}
-			rm.removeMapMutex.Unlock()
-			if rm.close() == nil {
-				t.Error("client creation failure was not recorded")
-			}
-		})
-	})
+func TestMoveCanceledBeforeRemoval(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(name, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	urls := URLs{SourceContent: &ClientContent{URL: *newClientURL(name)}}
+	if err := removeMoveSource(ctx, urls, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled delete returned %v", err)
+	}
+	if data, err := os.ReadFile(name); err != nil || string(data) != "keep" {
+		t.Fatalf("canceled move changed source: data=%q error=%v", data, err)
+	}
 }
 
 func TestMoveRepeatedInvocation(t *testing.T) {
-	oldManager, oldLoad := rmManager, loadMcConfig
-	defer func() { rmManager, loadMcConfig = oldManager, oldLoad }()
+	oldLoad := loadMcConfig
+	defer func() { loadMcConfig = oldLoad }()
 	loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
 	for i := range 2 {
 		source, target := filepath.Join(t.TempDir(), "source"), filepath.Join(t.TempDir(), "target")

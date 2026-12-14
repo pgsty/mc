@@ -19,13 +19,16 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"sync"
-	"sync/atomic"
+	"maps"
+	"os"
+	"path/filepath"
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
 	"github.com/minio/mc/pkg/probe"
+	"github.com/minio/minio-go/v7"
 	"github.com/pgsty/silo-pkg/v3/console"
 )
 
@@ -144,92 +147,207 @@ EXAMPLES:
 `,
 }
 
-type removeClientInfo struct {
-	client    Client
-	contentCh chan *ClientContent
-	resultCh  <-chan RemoveResult
+// A local move may include both a file and links to it. Finish every
+// read before removing any entry. Use the spillable inventory for regular
+// files and keep the two FileInfo values needed to verify each symlink.
+type localMovePlan struct {
+	files mirrorQueue
+	links []URLs
 }
 
-type removeManager struct {
-	removeMap      map[string]*removeClientInfo
-	removeMapMutex sync.RWMutex
-	wg             sync.WaitGroup
-	failed         atomic.Bool
-	closed         bool
+func (p *localMovePlan) add(u URLs) error {
+	source := u.SourceContent
+	if source.moveEntry == nil || source.openedFile == nil || !source.Type.IsRegular() {
+		return errors.New("cannot identify local move source")
+	}
+	if source.moveEntry.Mode()&os.ModeSymlink != 0 {
+		p.links = append(p.links, u)
+		return nil
+	}
+	if !os.SameFile(source.moveEntry, source.openedFile) {
+		return errors.New("local source changed during move")
+	}
+	id, err := listedMirrorID(source.URL.Path, source.openedFile)
+	if err != nil {
+		return err
+	}
+	// Only the identities and receipt fields must survive the transfer.
+	u.SourceContent = &ClientContent{URL: source.URL, Type: source.Type, Size: source.Size, Time: source.Time, LocalID: id}
+	u.TargetContent = &ClientContent{URL: u.TargetContent.URL}
+	return p.files.add(u)
 }
 
-func (rm *removeManager) readErrors(resultCh <-chan RemoveResult, targetURL string) {
-	rm.wg.Add(1)
-	go func() {
-		defer rm.wg.Done()
-		for result := range resultCh {
-			if result.Err != nil {
-				rm.failed.Store(true)
-				errorIf(result.Err.Trace(targetURL), "Failed to remove in `%s`.", targetURL)
+func (p *localMovePlan) finish(ctx context.Context, report func(URLs)) error {
+	defer p.files.close()
+	if err := p.files.flush(); err != nil {
+		return err
+	}
+	// Verify all referents first: a second link can point through the first.
+	for i, u := range p.links {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s := u.SourceContent
+		target, err := os.Stat(s.URL.Path)
+		if err == nil && (!os.SameFile(s.openedFile, target) || s.Size != target.Size() || !s.Time.Equal(target.ModTime())) {
+			err = errors.New("local link target changed during move")
+		}
+		p.links[i] = moveResult(u, err)
+	}
+	for _, u := range p.links {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if u.Error == nil {
+			u = moveResult(u, removeMoveFile(u.SourceContent))
+		}
+		report(u)
+	}
+	return p.files.replay(ctx, func(u URLs) {
+		report(moveResult(u, removeMoveFile(u.SourceContent)))
+	})
+}
+
+// Inspect the entry actually claimed for removal. A pathname can be
+// replaced between a successful stat and a subsequent unlink.
+func removeMoveFile(source *ClientContent) error {
+	dir, name := filepath.Split(source.URL.Path)
+	if dir == "" {
+		dir = "."
+	}
+	parent, err := os.OpenRoot(dir)
+	if os.IsPermission(err) && source.LocalID != nil {
+		return removeMoveWithoutListing(dir, source)
+	}
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if source.LocalID != nil {
+		removed, err := removeMirrorLocal(parent, parent, source)
+		if err == nil && !removed {
+			return errors.New("local source disappeared during move")
+		}
+		return err
+	}
+
+	// Copy through a symlink, but claim and remove only the link itself.
+	current, err := parent.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if current.Mode()&os.ModeSymlink == 0 || !os.SameFile(source.moveEntry, current) {
+		return errors.New("local link changed during move")
+	}
+	stage, err := newMirrorStage(parent, name)
+	if err != nil {
+		return err
+	}
+	if err = claimMirrorOriginal(stage); err == nil {
+		claimed, statErr := stage.dir.Lstat("original")
+		if statErr == nil && os.SameFile(source.moveEntry, claimed) {
+			err = stage.dir.Remove("original")
+		} else {
+			err = errors.Join(errors.New("local link changed during move"), statErr,
+				mirrorRenameExclusive(stage.dir, "original", parent, name))
+		}
+	}
+	return errors.Join(err, stage.close())
+}
+
+// A Unix directory can allow renaming a known file without granting
+// permission to list the directory. Pin a private child in that case.
+// Never fall back to unlinking the public name after a stat.
+func removeMoveWithoutListing(dir string, source *ClientContent) (result error) {
+	path := source.URL.Path
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	id, err := listedMirrorID(path, info)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || *id != *source.LocalID || info.Size() != source.Size || !info.ModTime().Equal(source.Time) {
+		return errors.New("local source changed during move")
+	}
+	temp, err := os.MkdirTemp(dir, ".mcli-move-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		result = errors.Join(result, os.Remove(temp))
+	}()
+	stage, err := os.OpenRoot(temp)
+	if err != nil {
+		return err
+	}
+	defer stage.Close()
+	claimed := filepath.Join(temp, "original")
+	if err := os.Rename(path, claimed); err != nil {
+		return err
+	}
+	if err := source.checkLocal(stage, "original", true); err != nil {
+		// A concurrent save won the rename. Only restore it if the public
+		// name is still free. Keep an unrecognized entry for recovery.
+		if saved, statErr := stage.Lstat("original"); statErr == nil && saved.Mode().IsRegular() {
+			if linkErr := os.Link(claimed, path); linkErr == nil {
+				return errors.Join(err, stage.Remove("original"))
 			}
 		}
-	}()
+		return fmt.Errorf("%w: recover the original at %s", err, claimed)
+	}
+	return stage.Remove("original")
 }
 
-// This function should be parallel-safe because it is executed by ParallelManager
-// If targetAlias is empty, it means we will target local FS contents
-func (rm *removeManager) add(ctx context.Context, targetAlias, targetURL string) {
-	rm.removeMapMutex.Lock()
-	defer rm.removeMapMutex.Unlock()
-	if rm.closed {
-		rm.failed.Store(true)
-		return
+func moveResult(u URLs, err error) URLs {
+	if err != nil {
+		return u.WithError(probe.NewError(fmt.Errorf("copied to %s but failed to remove source: %w", u.TargetContent.URL, err)))
 	}
-	clientInfo := rm.removeMap[targetAlias]
-	if clientInfo == nil {
-		client, pErr := newClientFromAlias(targetAlias, targetURL)
-		if pErr != nil {
-			rm.failed.Store(true)
-			errorIf(pErr.Trace(targetURL), "Invalid argument `%s`.", targetURL)
-			return
-		}
-
-		contentCh := make(chan *ClientContent, 10000)
-		resultCh := client.Remove(ctx, false, false, false, false, contentCh)
-		rm.readErrors(resultCh, targetURL)
-
-		clientInfo = &removeClientInfo{
-			client:    client,
-			contentCh: contentCh,
-			resultCh:  resultCh,
-		}
-
-		rm.removeMap[targetAlias] = clientInfo
-	}
-	// Hold the lock through admission so close cannot race with a send.
-	// Cancellation must release the lock even when the delete queue is full.
-	select {
-	case clientInfo.contentCh <- &ClientContent{URL: *newClientURL(targetURL)}:
-	case <-ctx.Done():
-		rm.failed.Store(true)
-	}
+	return u
 }
 
-func (rm *removeManager) close() error {
-	rm.removeMapMutex.Lock()
-	if !rm.closed {
-		rm.closed = true
-		for _, clientInfo := range rm.removeMap {
-			close(clientInfo.contentCh)
-		}
+// Keep a remote move and its conditional deletion in the same worker.
+func removeMoveSource(ctx context.Context, urls URLs, keys map[string][]prefixSSEPair) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	rm.removeMapMutex.Unlock()
-
-	// Wait until all on-going client.Remove() operations to finish
-	rm.wg.Wait()
-	if rm.failed.Load() {
-		return exitStatus(globalErrorExitStatus)
+	source := urls.SourceContent
+	clnt, err := newClientFromAlias(urls.SourceAlias, source.URL.String())
+	if err != nil {
+		return err.ToGoError()
 	}
-	return nil
-}
+	s3, ok := clnt.(*S3Client)
+	if !ok || !validCopyETag(source.ETag) {
+		return errors.New("cannot safely identify source for conditional deletion")
+	}
+	bucket, key := s3.url2BucketAndObject()
+	// Recheck the current key, never a named historical version. A new
+	// version can have the same ETag, as can a metadata-only replacement.
+	opts := minio.StatObjectOptions{ServerSideEncryption: getSSE(urls.SourceAlias+source.URL.Path, keys[urls.SourceAlias])}
+	if len(source.Tags) > 0 {
+		opts.Set("X-Amz-Tagging-Directive", "ACCESS")
+	}
+	current, err := s3.getObjectStat(ctx, bucket, key, opts)
+	if err != nil {
+		return err.ToGoError()
+	}
+	before, after := make(map[string]string), make(map[string]string)
+	collectCopyMetadata(before, source)
+	collectCopyMetadata(after, current)
+	if current.VersionID != source.VersionID || current.ETag != source.ETag || current.Size != source.Size ||
+		!current.Time.Equal(source.Time) || !maps.Equal(before, after) || !maps.Equal(current.Tags, source.Tags) ||
+		current.Metadata["X-Amz-Tagging-Count"] != source.Metadata["X-Amz-Tagging-Count"] {
+		return errors.New("source changed during move")
+	}
 
-var rmManager = &removeManager{
-	removeMap: make(map[string]*removeClientInfo),
+	// SILO evaluates If-Match under the delete lock. Do not set VersionID:
+	// a normal move creates a marker in a versioned bucket and must never
+	// purge the copied version or expose a previous one. Never retry a
+	// failed condition with an unconditional or multi-object delete.
+	var remove minio.RemoveObjectOptions
+	remove.SetMatchETag(source.ETag)
+	return s3.api.RemoveObject(ctx, bucket, key, remove)
 }
 
 // mainMove is the entry point for mv command.
@@ -255,15 +373,5 @@ func mainMove(cliCtx *cli.Context) error {
 	encKeyDB, err := validateAndCreateEncryptionKeys(cliCtx)
 	fatalIf(err, "Unable to parse encryption keys.")
 
-	// A manager is closed after each invocation; do not reuse its channels or
-	// failure state when the command is invoked again in the same process.
-	rmManager = &removeManager{removeMap: make(map[string]*removeClientInfo)}
-	e := doCopySession(ctx, cancelMove, cliCtx, encKeyDB, true)
-
-	console.Colorize("Copy", "Waiting for move operations to complete")
-	if removeErr := rmManager.close(); e == nil {
-		e = removeErr
-	}
-
-	return e
+	return doCopySession(ctx, cancelMove, cliCtx, encKeyDB, true)
 }

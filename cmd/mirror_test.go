@@ -1916,6 +1916,7 @@ func TestMirrorWatchDuringListing(t *testing.T) {
 				case r.Method == http.MethodHead:
 					w.Header().Set("Last-Modified", time.Unix(3, 0).UTC().Format(http.TimeFormat))
 					w.Header().Set("Content-Length", "8")
+					w.Header().Set("ETag", `"fresh"`)
 				case tc.local && r.Method == http.MethodGet && r.URL.Path == "/source/fresh":
 					if !tc.overwrite {
 						t.Error("download without authorized overwrite")

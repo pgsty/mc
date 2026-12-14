@@ -132,10 +132,10 @@ type mirrorWrite struct {
 	receipt    *mirrorReceipt
 }
 
-// Bind size and origin to the same snapshot as the body. GET returns its
+// Bind origin to the same snapshot as the body. GET returns its
 // own version. CopyObject and all parts of ComposeObject pin the version
 // selected by HEAD. A LIST entry or notification alone cannot prove either.
-func (w *mirrorWrite) bind(listed, source, target *ClientContent) int64 {
+func (w *mirrorWrite) bind(listed, source, target *ClientContent) {
 	if w.inventory != nil {
 		w.receipt = w.inventory.lookup(listed.URL.String(), source.VersionID)
 	}
@@ -153,7 +153,6 @@ func (w *mirrorWrite) bind(listed, source, target *ClientContent) int64 {
 		stamp = snapshot.Time.Format(time.RFC3339Nano)
 	}
 	target.Metadata[activeActiveSourceModTimeKey] = stamp
-	return source.Size
 }
 
 type mirrorWriteTransport struct {

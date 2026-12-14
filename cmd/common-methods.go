@@ -20,6 +20,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
@@ -376,6 +378,25 @@ func setCopyTags(metadata map[string]string, content *ClientContent, knownCount 
 	return nil
 }
 
+// The SDK returns unquoted ETags. A wildcard is an existence check and
+// cannot bind a copy or a deletion to a particular object.
+func validCopyETag(etag string) bool {
+	return etag != "" && etag != "*" && !strings.ContainsAny(etag, "\" ,\t") && httpguts.ValidHeaderFieldValue(etag)
+}
+
+// A peer can respond before the HTTP transport has finished reading the
+// request. Only acknowledge a stream once the full payload was consumed.
+type copyStreamReader struct {
+	io.Reader
+	read atomic.Int64
+}
+
+func (r *copyStreamReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.read.Add(int64(n))
+	return n, err
+}
+
 // uploadSourceToTargetURL uploads to targetURL from source.
 func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTargetURLOpts) URLs {
 	sourceAlias := uploadOpts.urls.SourceAlias
@@ -396,7 +417,9 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	// A local empty directory represents a zero-byte marker. A remote key
 	// ending in '/' can carry both object data and metadata.
 	localDirMarker := sourceURL.Type == fileSystem && length == 0 && source.Type.IsDir()
-	canCopy := !localDirMarker && sourceAlias == targetAlias && !uploadOpts.isZip && !uploadOpts.urls.checksum.IsSet()
+	// Only the object service can perform a server-side copy. For local
+	// files, use the size and identity of the opened file on both paths.
+	canCopy := sourceURL.Type == objectStorage && sourceAlias == targetAlias && !uploadOpts.isZip && !uploadOpts.urls.checksum.IsSet()
 
 	// A stream or multipart upload must reproduce the implicit COPY tags
 	// unless the caller supplied a replacement, including --tags="".
@@ -409,8 +432,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 
 	// Only single-part CopyObject strips X-Amz-Meta- from user headers.
 	// A known collision can go straight to GET without a preliminary HEAD.
-	multipart := canCopy && sourceURL.Type == objectStorage &&
-		useMultipartCopy(length, uploadOpts.urls.DisableMultipart)
+	multipart := canCopy && useMultipartCopy(length, uploadOpts.urls.DisableMultipart)
 	// Only a destination HEAD can advertise conditional CopyObject.
 	// Read it before any subsequent source HEAD changes the probe result.
 	// Older SILO versions honor the condition on PUT and completion only.
@@ -430,19 +452,25 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	// headers needed for a replacement. Fetch them on the selected version
 	// only when necessary, including for storage-class changes.
 	needMetadata := multipart || uploadOpts.preserve && (canCopy || localDirMarker) ||
-		canCopy && sourceURL.Type == objectStorage && replacesCopyMetadata(target)
+		canCopy && replacesCopyMetadata(target)
 	haveMetadata := sourceURL.Type == objectStorage && len(source.Metadata) != 0 && source.UserMetadata != nil
 	needTags := multipart && copyTags && knownCount != "" && knownCount != "0"
 	// A current-version copy must use the same source for metadata and
 	// bytes, even if the key changed since LIST. Refresh before choosing
 	// between single and multipart copies, including the tag set.
 	pin := replay != nil && canCopy
-	if needMetadata && !haveMetadata || needTags || pin && sourceVersion == "" {
+	// Watch events can lack an ETag. For a move we also need complete
+	// object headers to compare against the current key before deletion.
+	needIdentity := canCopy && (uploadOpts.move || !validCopyETag(source.ETag) && (sourceVersion == "" || sourceVersion == "null"))
+	if (needMetadata || needIdentity) && !haveMetadata || needTags || pin && sourceVersion == "" {
 		source, err = statCopySource(ctx, sourceAlias, source, srcSSE, (multipart || pin) && copyTags)
 		if err != nil {
 			return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
 		}
-		if pin {
+		if sourceURL.Type == objectStorage {
+			if source.VersionID != "null" {
+				sourceVersion = source.VersionID
+			}
 			multipart = useMultipartCopy(source.Size, uploadOpts.urls.DisableMultipart)
 		}
 		if knownCount == "" {
@@ -454,11 +482,15 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	}
 
 	if canCopy {
+		length = source.Size
+		// A version ID of "null" identifies a mutable slot. Moves
+		// additionally need a concrete ETag for conditional deletion.
+		needETag := uploadOpts.move || sourceVersion == "" || sourceVersion == "null"
+		if length < 0 || needETag && !validCopyETag(source.ETag) {
+			return uploadOpts.urls.WithError(probe.NewError(errors.New("cannot confirm source size and identity for server-side copy")))
+		}
 		if replay != nil {
-			length = replay.bind(uploadOpts.urls.SourceContent, source, target)
-			if source.VersionID != "null" {
-				sourceVersion = source.VersionID
-			}
+			replay.bind(uploadOpts.urls.SourceContent, source, target)
 		}
 		metadata := copyMetadata(source, target)
 		if multipart && copyTags {
@@ -479,6 +511,9 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			storageClass:     uploadOpts.urls.TargetContent.StorageClass,
 		}
 
+		if validCopyETag(source.ETag) {
+			opts.sourceETag = source.ETag
+		}
 		err = copySourceToTargetURL(ctx, targetAlias, targetURL.String(), sourcePath, sourceVersion, length, uploadOpts.progress, opts)
 	} else {
 		// Proceed with regular stream copy.
@@ -488,7 +523,14 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		)
 
 		if localDirMarker {
-			content = source
+			if !source.Type.IsDir() {
+				return uploadOpts.urls.WithError(probe.NewError(errors.New("local directory changed during copy")))
+			}
+			// A directory's stat size is not a payload length, even after
+			// --preserve refreshed its filesystem attributes.
+			marker := *source
+			marker.Size = 0
+			content = &marker
 			reader = io.NopCloser(strings.NewReader(""))
 		} else {
 			reader, content, err = getSourceStream(ctx, sourceAlias, sourceURL.String(), getSourceOpts{
@@ -504,8 +546,27 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			}
 		}
 		defer reader.Close()
+		if sourceURL.Type == fileSystem && !localDirMarker && !content.Type.IsRegular() {
+			return uploadOpts.urls.WithError(probe.NewError(errors.New("local source is no longer a regular file")))
+		}
+		// LIST and HEAD only planned this transfer. GET (or fstat of the
+		// open file) describes the bytes, metadata and identity we can use.
+		source, length = content, content.Size
+		// Standalone get can read an unknown length to EOF into a staged
+		// file. Object uploads need a definite length before publishing.
+		if length < 0 && targetURL.Type != fileSystem {
+			return uploadOpts.urls.WithError(probe.NewError(errors.New("cannot confirm source object length")))
+		}
+		// An unversioned service may omit the null version header.
+		omittedNull := sourceVersion == "null" && content.VersionID == ""
+		if sourceVersion != "" && !omittedNull && !sameObjectVersion(content.VersionID, sourceVersion) {
+			return uploadOpts.urls.WithError(probe.NewError(errors.New("source GET did not confirm the selected version")))
+		}
+		if uploadOpts.move && sourceURL.Type == objectStorage && !validCopyETag(content.ETag) {
+			return uploadOpts.urls.WithError(probe.NewError(errors.New("cannot safely move source without a concrete GET ETag")))
+		}
 		if replay != nil {
-			length = replay.bind(uploadOpts.urls.SourceContent, content, target)
+			replay.bind(uploadOpts.urls.SourceContent, content, target)
 		}
 
 		if uploadOpts.updateProgressTotal && content.Size >= 0 {
@@ -562,16 +623,40 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 			checksum:         uploadOpts.urls.checksum,
 		}
 
-		if isReadAt(reader) || length == 0 {
-			_, err = putTargetStream(ctx, targetAlias, targetURL.String(), reader, length, uploadOpts.progress, putOpts)
-		} else {
-			_, err = putTargetStream(ctx, targetAlias, targetURL.String(), io.LimitReader(reader, length), length, uploadOpts.progress, putOpts)
+		var body io.Reader = reader
+		var stream *copyStreamReader
+		if !isReadAt(reader) && length > 0 {
+			stream = &copyStreamReader{Reader: io.LimitReader(reader, length)}
+			body = stream
+		}
+		var written int64
+		written, err = putTargetStream(ctx, targetAlias, targetURL.String(), body, length, uploadOpts.progress, putOpts)
+		if err == nil && stream != nil {
+			if n := stream.read.Load(); n != length {
+				err = probe.NewError(fmt.Errorf("incomplete transfer: read %d of %d bytes", n, length))
+			}
+		}
+		if err == nil && length >= 0 && written != length {
+			err = probe.NewError(fmt.Errorf("incomplete transfer: wrote %d of %d bytes", written, length))
+		}
+		if length < 0 {
+			length = written
 		}
 	}
 	if err != nil {
+		// A destination rejection is never a harmless disappearance of a
+		// source event. In particular a missing bucket must fail mirror.
+		if isErrIgnored(err) {
+			err = probe.NewError(fmt.Errorf("writing %s: %w", targetURL, err.ToGoError()))
+		}
 		return uploadOpts.urls.WithError(err.Trace(sourceURL.String()))
 	}
 
+	// Keep the literal planned key, including repeated separators, and
+	// never mutate the scan entry shared with the scheduler or a retry.
+	snapshot := *source
+	snapshot.URL, snapshot.Size = sourceURL, length
+	uploadOpts.urls.SourceContent = &snapshot
 	return uploadOpts.urls.WithError(nil)
 }
 
@@ -639,6 +724,7 @@ type uploadSourceToTargetURLOpts struct {
 	progress            io.Reader
 	encKeyDB            map[string][]prefixSSEPair
 	preserve, isZip     bool
+	move                bool
 	multipartSize       string
 	multipartThreads    string
 	updateProgressTotal bool

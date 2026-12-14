@@ -808,6 +808,7 @@ func (f *fsClient) Get(_ context.Context, opts GetOptions) (io.ReadCloser, *Clie
 	if opts.RangeStart != 0 {
 		_, e := fileData.Seek(opts.RangeStart, io.SeekStart)
 		if e != nil {
+			fileData.Close()
 			err := f.toClientError(e, f.PathURL.Path)
 			return nil, nil, err.Trace(f.PathURL.Path)
 		}
@@ -815,10 +816,11 @@ func (f *fsClient) Get(_ context.Context, opts GetOptions) (io.ReadCloser, *Clie
 
 	fi, e := fileData.Stat()
 	if e != nil {
+		fileData.Close()
 		return nil, nil, probe.NewError(e)
 	}
 
-	content := &ClientContent{}
+	content := &ClientContent{openedFile: fi}
 	content.URL = *f.PathURL
 	content.Size = fi.Size()
 	content.Time = fi.ModTime()
@@ -833,11 +835,13 @@ func (f *fsClient) Get(_ context.Context, opts GetOptions) (io.ReadCloser, *Clie
 	if opts.Preserve {
 		fileAttr, err := disk.GetFileSystemAttrs(path)
 		if err != nil {
-			return nil, content, nil
+			fileData.Close()
+			return nil, nil, probe.NewError(err)
 		}
 		metaData, pErr := getAllXattrs(path)
 		if pErr != nil {
-			return nil, content, nil
+			fileData.Close()
+			return nil, nil, probe.NewError(pErr)
 		}
 		maps.Copy(content.Metadata, metaData)
 		content.Metadata[metadataKey] = fileAttr

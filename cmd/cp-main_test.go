@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -166,10 +165,9 @@ func TestCopyMoveTags(t *testing.T) {
 									}
 									copied = string(data)
 								}
-							case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+							case r.Method == http.MethodDelete && r.URL.Path == "/bucket/source" && r.Header.Get("If-Match") == `"etag"`:
 								deleted = true
-								_, _ = io.Copy(io.Discard, r.Body)
-								_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>source</Key></Deleted></DeleteResult>`)
+								w.WriteHeader(http.StatusNoContent)
 							default:
 								t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 								w.WriteHeader(http.StatusBadRequest)
@@ -390,19 +388,9 @@ func TestCopyMoveMultipleAliases(t *testing.T) {
 							}
 							objects[index][r.URL.Path] = string(data)
 						}
-					case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
-						var deletion struct {
-							Objects []struct{ Key string } `xml:"Object"`
-						}
-						if err := xml.NewDecoder(r.Body).Decode(&deletion); err != nil {
-							t.Error(err)
-						}
-						_, _ = io.WriteString(w, `<DeleteResult>`)
-						for _, object := range deletion.Objects {
-							delete(objects[index], strings.TrimSuffix(r.URL.Path, "/")+"/"+object.Key)
-							_, _ = fmt.Fprintf(w, `<Deleted><Key>%s</Key></Deleted>`, object.Key)
-						}
-						_, _ = io.WriteString(w, `</DeleteResult>`)
+					case r.Method == http.MethodDelete && r.Header.Get("If-Match") == `"etag"` && r.URL.RawQuery == "":
+						delete(objects[index], r.URL.Path)
+						w.WriteHeader(http.StatusNoContent)
 					default:
 						t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 						w.WriteHeader(http.StatusBadRequest)

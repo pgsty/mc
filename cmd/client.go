@@ -130,6 +130,7 @@ type CopyOptions struct {
 	ifNotExists      bool
 	mirrorLocal      *mirrorPublication
 	versionID        string
+	sourceETag       string
 	size             int64
 	srcSSE, tgtSSE   encrypt.ServerSide
 	metadata         map[string]string
@@ -229,6 +230,8 @@ type Client interface {
 
 // ClientContent - Content container for content metadata
 type ClientContent struct {
+	moveEntry    os.FileInfo   // lstat of a local move source, possibly a symlink.
+	openedFile   os.FileInfo   // fstat of the file supplying a local GET, for conditional mv removal.
 	uploadID     string        // multipart upload returned by an incomplete listing
 	LocalID      *mirrorFileID `json:"-"` // Filesystem identity from the mirror inventory, including spilled plans.
 	LocalEntries int64         `json:"-"` // Unfiltered directory entry count for local mirror previews.

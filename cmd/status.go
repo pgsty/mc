@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"io"
+	"sync"
 	"sync/atomic"
 
 	"github.com/minio/mc/pkg/probe"
@@ -60,6 +61,12 @@ type QuietStatus struct {
 	// alignment on 32 bit machines. atomic.* functions crash if operand is not
 	// aligned at 64bit. See https://github.com/golang/go/issues/599
 	counts int64
+	// The scan and progress reader only know planned sizes. Keep
+	// committed bytes separate so retries and size changes don't affect
+	// receipts. Serialize the counters and output in completion order.
+	receiptMu             sync.Mutex
+	attempted             bool
+	receipts, copiedBytes int64
 	*accounter
 	hook io.Reader
 }
@@ -73,6 +80,10 @@ func (qs *QuietStatus) Read(p []byte) (n int, err error) {
 // SetCounts sets number of files uploaded
 func (qs *QuietStatus) SetCounts(v int64) {
 	atomic.StoreInt64(&qs.counts, v)
+	// Site reconciliation may already have reported versions and buckets.
+	qs.receiptMu.Lock()
+	qs.receipts = v
+	qs.receiptMu.Unlock()
 }
 
 // GetCounts returns number of files uploaded
@@ -117,6 +128,21 @@ func (qs *QuietStatus) Println(_ ...any) {
 
 // PrintMsg prints message
 func (qs *QuietStatus) PrintMsg(msg message) {
+	if m, ok := msg.(mirrorMessage); ok && globalJSON && !m.DryRun {
+		// Removal and lock receipts share the count with completed copies,
+		// but they do not add transferred bytes.
+		qs.receiptMu.Lock()
+		defer qs.receiptMu.Unlock()
+		qs.printReceipt(m)
+		return
+	}
+	printMsg(msg)
+}
+
+// Caller holds receiptMu through output to preserve cumulative order.
+func (qs *QuietStatus) printReceipt(msg mirrorMessage) {
+	qs.receipts++
+	msg.TotalCount, msg.TotalSize = qs.receipts, qs.copiedBytes
 	printMsg(msg)
 }
 
@@ -124,9 +150,34 @@ func (qs *QuietStatus) PrintMsg(msg message) {
 func (qs *QuietStatus) Start() {
 }
 
-// Finish displays the accounting summary
+func (qs *QuietStatus) recordCopy(msg mirrorMessage, success, printReceipt bool) {
+	qs.receiptMu.Lock()
+	defer qs.receiptMu.Unlock()
+	qs.attempted = true
+	if !success {
+		return
+	}
+	qs.copiedBytes += msg.Size
+	if printReceipt {
+		qs.printReceipt(msg)
+	}
+}
+
+// completedStat runs after the workers have stopped. Preserve the planned
+// total for failed jobs and previews. Only confirmed writes transferred data.
+func (qs *QuietStatus) completedStat() accountStat {
+	if qs.attempted {
+		qs.Set(qs.copiedBytes)
+	}
+	return qs.accounter.Stat()
+}
+
+// Finish reports the size of the successful transfers.
 func (qs *QuietStatus) Finish() {
-	printMsg(qs.Stat())
+	if qs.attempted {
+		qs.SetTotal(qs.copiedBytes)
+	}
+	printMsg(qs.completedStat())
 }
 
 // Update is ignored for quietstatus

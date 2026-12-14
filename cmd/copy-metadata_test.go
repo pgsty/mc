@@ -79,7 +79,7 @@ func TestCopyMetadataStream(t *testing.T) {
 						<Version><Key>dir/doc</Key><VersionId>old</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified><Size>5</Size></Version>
 					</ListVersionsResult>`)
 				case q.Has("list-type"):
-					_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>dir/doc</Key><Size>5</Size></Contents></ListBucketResult>")
+					_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>dir/doc</Key><ETag>source</ETag><Size>5</Size></Contents></ListBucketResult>")
 				case r.Method == http.MethodHead && r.URL.Path == "/target/":
 				case r.URL.Path == "/source/dir/doc" && (r.Method == http.MethodHead || r.Method == http.MethodGet):
 					if q.Get("versionId") != version {
@@ -88,6 +88,8 @@ func TestCopyMetadataStream(t *testing.T) {
 					w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
 					w.Header().Set("Content-Length", "5")
 					w.Header().Set("Content-Type", "image/png")
+					w.Header().Set("ETag", `"source"`)
+					w.Header().Set("X-Amz-Version-Id", version)
 					w.Header().Set(AmzObjectLockLegalHold, "ON")
 					w.Header().Set(AmzObjectLockMode, "GOVERNANCE")
 					w.Header().Set(AmzObjectLockRetainUntilDate, "2039-01-01T00:00:00Z")
@@ -97,6 +99,9 @@ func TestCopyMetadataStream(t *testing.T) {
 					}
 					if r.Method == http.MethodHead {
 						heads++
+						if r.Header.Get("X-Amz-Tagging-Directive") == "ACCESS" && !strings.Contains(tc.name, "missing tags") {
+							w.Header().Set("X-Amz-Tagging", "env=blue")
+						}
 						return
 					}
 					gets++
@@ -143,9 +148,9 @@ func TestCopyMetadataStream(t *testing.T) {
 							t.Errorf("%s = %q, want %q", key, got, want)
 						}
 					}
-				case r.Method == http.MethodPost && q.Has("delete"):
+				case r.Method == http.MethodDelete && r.URL.Path == "/source/dir/doc" && r.Header.Get("If-Match") == `"source"`:
 					deletes++
-					_, _ = io.WriteString(w, "<DeleteResult><Deleted><Key>dir/doc</Key></Deleted></DeleteResult>")
+					w.WriteHeader(http.StatusNoContent)
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusBadRequest)
@@ -186,7 +191,11 @@ func TestCopyMetadataStream(t *testing.T) {
 			if tc.name == "plain recursive" {
 				wantReads = 0
 			}
-			if r.exitCode != 0 || writes != 1 || gets != wantReads || heads != wantReads || (deletes == 1) != (tc.args[0] == "mv") {
+			wantHeads := wantReads
+			if tc.args[0] == "mv" {
+				wantHeads++ // current-key check before delete
+			}
+			if r.exitCode != 0 || writes != 1 || gets != wantReads || heads != wantHeads || (deletes == 1) != (tc.args[0] == "mv") {
 				t.Fatalf("exit=%d heads=%d gets=%d writes=%d deletes=%d %s %s", r.exitCode, heads, gets, writes, deletes, r.stdout, r.stderr)
 			}
 		})
@@ -224,6 +233,7 @@ func TestMirrorTaggedMetadataConverges(t *testing.T) {
 				case r.Method == http.MethodHead && r.URL.Path == "/source/doc":
 					w.Header().Set("Content-Length", "5")
 					w.Header().Set("Content-Type", "image/png")
+					w.Header().Set("ETag", `"source"`)
 					w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
 					w.Header().Set("X-Amz-Tagging-Count", "1")
 					if custom != "" {
@@ -314,7 +324,7 @@ func TestCopyMultipartMetadata(t *testing.T) {
 				case q.Has("versions"):
 					_, _ = fmt.Fprintf(w, `<ListVersionsResult><Version><Key>dir/doc</Key><VersionId>old</VersionId><LastModified>2026-01-01T00:00:00Z</LastModified><Size>%d</Size></Version></ListVersionsResult>`, tc.size)
 				case q.Has("list-type"):
-					_, _ = fmt.Fprintf(w, "<ListBucketResult><Contents><Key>dir/doc</Key><Size>%d</Size></Contents></ListBucketResult>", tc.size)
+					_, _ = fmt.Fprintf(w, "<ListBucketResult><Contents><Key>dir/doc</Key><ETag>source</ETag><Size>%d</Size></Contents></ListBucketResult>", tc.size)
 				case r.Method == http.MethodHead && r.URL.Path == "/target/":
 				case r.Method == http.MethodHead && r.URL.Path == "/source/dir/doc":
 					heads++
@@ -324,6 +334,7 @@ func TestCopyMultipartMetadata(t *testing.T) {
 					w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
 					w.Header().Set("Content-Length", fmt.Sprint(tc.size))
 					w.Header().Set("Content-Type", "image/png")
+					w.Header().Set("ETag", `"source"`)
 					w.Header().Set("Cache-Control", "private")
 					if !move {
 						w.Header().Set("X-Amz-Meta-Content-Type", "personal")
@@ -364,6 +375,9 @@ func TestCopyMultipartMetadata(t *testing.T) {
 					if got := r.Header.Get("X-Amz-Copy-Source"); got != copySource {
 						t.Errorf("copy source = %q, want %q", got, copySource)
 					}
+					if got := r.Header.Get("X-Amz-Copy-Source-If-Match"); got != `"source"` {
+						t.Errorf("copy condition = %q", got)
+					}
 					if q.Get("uploadId") == "test" {
 						parts++
 						_, _ = io.WriteString(w, `<CopyPartResult><ETag>"part"</ETag></CopyPartResult>`)
@@ -375,9 +389,9 @@ func TestCopyMultipartMetadata(t *testing.T) {
 				case r.Method == http.MethodPost && q.Get("uploadId") == "test":
 					completes++
 					_, _ = io.WriteString(w, `<CompleteMultipartUploadResult><Bucket>target</Bucket><Key>doc</Key><ETag>"done"</ETag></CompleteMultipartUploadResult>`)
-				case r.Method == http.MethodPost && q.Has("delete"):
+				case r.Method == http.MethodDelete && r.URL.Path == "/source/dir/doc" && r.Header.Get("If-Match") == `"source"`:
 					deletes++
-					_, _ = io.WriteString(w, "<DeleteResult><Deleted><Key>dir/doc</Key></Deleted></DeleteResult>")
+					w.WriteHeader(http.StatusNoContent)
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusBadRequest)
@@ -414,6 +428,10 @@ func TestCopyMultipartMetadata(t *testing.T) {
 				if exact {
 					maxHeads++
 				}
+			}
+			if move {
+				maxHeads++
+				wantAccess++
 			}
 			if access != wantAccess || heads > maxHeads {
 				t.Errorf("unexpected source reads: heads=%d access=%d", heads, access)

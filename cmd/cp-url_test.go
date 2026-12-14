@@ -19,8 +19,6 @@ package cmd
 
 import (
 	"bytes"
-	"encoding/xml"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -149,24 +147,18 @@ func TestCopyMoveRecursiveSinglePrefix(t *testing.T) {
 			var mu sync.Mutex
 			var deleted []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
+				if r.Method != http.MethodDelete {
+					w.Header().Set("ETag", `"original"`)
 					objects.Config.Handler.ServeHTTP(w, r)
 					return
 				}
-				var request struct {
-					Objects []struct{ Key string } `xml:"Object"`
-				}
-				if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
-					t.Error(err)
+				if r.Header.Get("If-Match") != `"original"` || r.URL.RawQuery != "" {
+					t.Errorf("unexpected delete %s %s", r.URL, r.Header.Get("If-Match"))
 				}
 				mu.Lock()
 				defer mu.Unlock()
-				fmt.Fprint(w, "<DeleteResult>")
-				for _, obj := range request.Objects {
-					deleted = append(deleted, obj.Key)
-					fmt.Fprintf(w, "<Deleted><Key>%s</Key></Deleted>", obj.Key)
-				}
-				fmt.Fprint(w, "</DeleteResult>")
+				deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/bucket/"))
+				w.WriteHeader(http.StatusNoContent)
 			}))
 			defer server.Close()
 			dest := t.TempDir()

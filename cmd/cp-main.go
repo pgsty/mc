@@ -249,17 +249,23 @@ func doCopy(ctx context.Context, copyOpts doCopyOpts) URLs {
 		return copyOpts.cpURLs
 	}
 
-	sourceAlias := copyOpts.cpURLs.SourceAlias
 	sourceURL := copyOpts.cpURLs.SourceContent.URL
+	var local os.FileInfo
+	if copyOpts.isMvCmd && sourceURL.Type == fileSystem {
+		info, err := os.Lstat(sourceURL.Path)
+		if err != nil {
+			return copyOpts.cpURLs.WithError(probe.NewError(err))
+		}
+		local = info
+	}
 
 	if progressReader, ok := copyOpts.pg.(*progressBar); ok {
 		progressReader.SetCaption(copyOpts.cpURLs.SourceContent.URL.String() + ":")
-	} else if !copyOpts.skipMessage {
-		printCopyMessage(copyOpts.cpURLs)
 	}
 
 	urls := uploadSourceToTargetURL(ctx, uploadSourceToTargetURLOpts{
 		urls:                copyOpts.cpURLs,
+		move:                copyOpts.isMvCmd,
 		progress:            copyOpts.pg,
 		encKeyDB:            copyOpts.encryptionKeys,
 		preserve:            copyOpts.preserve,
@@ -270,16 +276,28 @@ func doCopy(ctx context.Context, copyOpts doCopyOpts) URLs {
 		ifNotExists:         copyOpts.ifNotExists,
 	})
 	if copyOpts.isMvCmd && urls.Error == nil {
-		rmManager.add(ctx, sourceAlias, sourceURL.String())
+		if local != nil {
+			urls.SourceContent.moveEntry = local
+			return urls // Local deletions run after the last reader.
+		}
+		return moveResult(urls, removeMoveSource(ctx, urls, copyOpts.encryptionKeys))
 	}
-
+	if _, progress := copyOpts.pg.(*progressBar); !progress && !copyOpts.skipMessage && urls.Error == nil {
+		printCopyMessage(urls)
+	}
 	return urls
 }
 
 func printCopyMessage(urls URLs) {
+	display := func(alias string, u ClientURL) string {
+		if u.Type == objectStorage {
+			return alias + u.Path
+		}
+		return filepath.ToSlash(filepath.Join(alias, u.Path))
+	}
 	printMsg(copyMessage{
-		Source:     filepath.ToSlash(filepath.Join(urls.SourceAlias, urls.SourceContent.URL.Path)),
-		Target:     filepath.ToSlash(filepath.Join(urls.TargetAlias, urls.TargetContent.URL.Path)),
+		Source:     display(urls.SourceAlias, urls.SourceContent.URL),
+		Target:     display(urls.TargetAlias, urls.TargetContent.URL),
 		Size:       urls.SourceContent.Size,
 		TotalCount: urls.TotalCount,
 		TotalSize:  urls.TotalSize,
@@ -456,7 +474,6 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 	}
 
 	var isCopied func(string) bool
-	var totalObjects int64
 
 	cpURLsCh := make(chan URLs, 10000)
 	errSeen := false
@@ -484,7 +501,7 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 	}
 
 	go func() {
-		var preparedObjects, preparedBytes int64
+		var preparedBytes int64
 		opts := prepareCopyURLsOpts{
 			sourceURLs:  sourceURLs,
 			targetURL:   targetURL,
@@ -499,14 +516,9 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 
 		for cpURLs := range prepareCopyURLs(ctx, opts) {
 			if cpURLs.Error == nil {
-				preparedBytes += cpURLs.SourceContent.Size
-				preparedObjects++
+				preparedBytes += max(0, cpURLs.SourceContent.Size)
 				pg.SetTotal(preparedBytes)
 			}
-			// Transfer immutable scan totals and preparation errors with each
-			// result instead of sharing mutable counters across goroutines.
-			cpURLs.TotalCount = preparedObjects
-			cpURLs.TotalSize = preparedBytes
 			select {
 			case cpURLsCh <- cpURLs:
 			case <-ctx.Done():
@@ -591,11 +603,6 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 						return doCopyFake(cpURLs, pg)
 					}, 0)
 				} else {
-					// Emit scan totals in dispatch order; concurrent workers may
-					// start in a different order and make cumulative values regress.
-					if _, ok := pg.(*progressBar); !ok {
-						printCopyMessage(cpURLs)
-					}
 					parallel.queueTask(func() URLs {
 						return doCopy(ctx, doCopyOpts{
 							cpURLs:         cpURLs,
@@ -606,14 +613,66 @@ func doCopySession(ctx context.Context, cancelCopy context.CancelFunc, cli *cli.
 							isZip:          isZip,
 							skipMessage:    true,
 						})
-					}, cpURLs.SourceContent.Size)
+					}, max(0, cpURLs.SourceContent.Size))
 				}
 			}
 		}
 	}()
 
 	var retErr error
-	cpAllFilesErr := true
+	var completed, completedBytes int64
+	report := func(cpURLs URLs) {
+		if cpURLs.Error != nil && cpURLs.SourceContent == nil {
+			printCopyURLsError(&cpURLs)
+			errSeen = true
+			retErr = exitStatus(globalErrorExitStatus)
+			return
+		}
+		if cpURLs.Error == nil {
+			// Report completed transfers in receive order. Workers can
+			// finish out of order and their actual sizes can differ from LIST.
+			completed++
+			completedBytes += cpURLs.SourceContent.Size
+			if _, ok := pg.(*progressBar); !ok {
+				cpURLs.TotalCount, cpURLs.TotalSize = completed, completedBytes
+				printCopyMessage(cpURLs)
+			}
+		} else {
+
+			// Set exit status for any copy error
+			retErr = exitStatus(globalErrorExitStatus)
+
+			// Print in new line and adjust to top so that we
+			// don't print over the ongoing progress bar.
+			if !globalQuiet && !globalJSON {
+				console.Eraseline()
+			}
+			operation := "copy"
+			if isMvCmd {
+				operation = "move"
+			}
+			errorIf(cpURLs.Error.Trace(cpURLs.SourceContent.URL.String()),
+				"Failed to %s `%s`.", operation, cpURLs.SourceContent.URL)
+			errSeen = true
+			if isErrIgnored(cpURLs.Error) {
+				return
+			}
+
+			if progressReader, pgok := pg.(*progressBar); pgok {
+				if progressReader.Get() > 0 {
+					writeContSize := int(cpURLs.SourceContent.Size)
+					totalPGSize := int(atomic.LoadInt64(&progressReader.Total))
+					written := int(progressReader.Get())
+					if totalPGSize > writeContSize && written > writeContSize {
+						progressReader.Set(written - writeContSize)
+						progressReader.Update()
+					}
+				}
+			}
+
+		}
+	}
+	var pending localMovePlan
 	canceled := ctx.Done()
 
 loop:
@@ -635,69 +694,39 @@ loop:
 			if !ok {
 				break loop
 			}
-			totalObjects = max(totalObjects, cpURLs.TotalCount)
-			if cpURLs.Error != nil && cpURLs.SourceContent == nil {
-				printCopyURLsError(&cpURLs)
-				errSeen = true
-				retErr = exitStatus(globalErrorExitStatus)
+			if isMvCmd && cpURLs.Error == nil && cpURLs.SourceContent.URL.Type == fileSystem {
+				if err := pending.add(cpURLs); err != nil {
+					report(moveResult(cpURLs, err))
+				}
 				continue
 			}
-			if cpURLs.Error == nil {
-				cpAllFilesErr = false
-			} else {
-
-				// Set exit status for any copy error
-				retErr = exitStatus(globalErrorExitStatus)
-
-				// Print in new line and adjust to top so that we
-				// don't print over the ongoing progress bar.
-				if !globalQuiet && !globalJSON {
-					console.Eraseline()
-				}
-				errorIf(cpURLs.Error.Trace(cpURLs.SourceContent.URL.String()),
-					"Failed to copy `%s`.", cpURLs.SourceContent.URL)
-				if isErrIgnored(cpURLs.Error) {
-					cpAllFilesErr = false
-					continue loop
-				}
-
-				errSeen = true
-				if progressReader, pgok := pg.(*progressBar); pgok {
-					if progressReader.Get() > 0 {
-						writeContSize := int(cpURLs.SourceContent.Size)
-						totalPGSize := int(atomic.LoadInt64(&progressReader.Total))
-						written := int(progressReader.Get())
-						if totalPGSize > writeContSize && written > writeContSize {
-							progressReader.Set(written - writeContSize)
-							progressReader.Update()
-						}
-					}
-				}
-
-			}
+			report(cpURLs)
+		}
+	}
+	if isMvCmd {
+		if err := pending.finish(ctx, report); err != nil {
+			errorIf(probe.NewError(err), "Failed to finish local move.")
+			errSeen = true
 		}
 	}
 
-	if progressReader, ok := pg.(*progressBar); ok {
-		if errSeen || (cpAllFilesErr && totalObjects > 0) {
-			// We only erase a line if we are displaying a progress bar
-			if !globalQuiet && !globalJSON {
-				console.Eraseline()
-			}
-		} else if progressReader.Get() > 0 {
-			progressReader.Finish()
+	// The progress reader caps retries to the running scan estimate.
+	// Recover the confirmed byte count once all successful workers finish.
+	switch p := pg.(type) {
+	case *progressBar:
+		if errSeen {
+			console.Eraseline()
+		} else if completedBytes > 0 {
+			p.SetTotal(completedBytes)
+			p.ProgressBar.Set64(completedBytes)
+			p.Finish()
 		}
-	} else {
-		if accntReader, ok := pg.(*accounter); ok {
-			stat := accntReader.Stat()
-			if errSeen || (cpAllFilesErr && totalObjects > 0) {
-				// We only erase a line if we are displaying a progress bar
-				if !globalQuiet && !globalJSON {
-					console.Eraseline()
-				}
-			} else {
-				printMsg(stat)
-			}
+	case *accounter:
+		p.SetTotal(completedBytes)
+		p.Set(completedBytes)
+		stat := p.Stat()
+		if !errSeen {
+			printMsg(stat)
 		}
 	}
 

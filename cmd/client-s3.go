@@ -41,6 +41,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7/pkg/cors"
 	"github.com/pgsty/silo-pkg/v3/env"
 
@@ -1037,6 +1038,12 @@ func (c *S3Client) Watch(ctx context.Context, options WatchOptions) (*WatchObjec
 	return wo, nil
 }
 
+// SILO accepts UUIDs in either case and returns the canonical spelling.
+// Keep all other S3 version identifiers opaque and case-sensitive.
+func sameObjectVersion(a, b string) bool {
+	return a == b || len(a) == 36 && len(b) == 36 && strings.EqualFold(a, b) && uuid.Validate(a) == nil && uuid.Validate(b) == nil
+}
+
 // Get - get object with GET options.
 func (c *S3Client) Get(ctx context.Context, opts GetOptions) (io.ReadCloser, *ClientContent, *probe.Error) {
 	bucket, object := c.url2BucketAndObject()
@@ -1061,7 +1068,7 @@ func (c *S3Client) Get(ctx context.Context, opts GetOptions) (io.ReadCloser, *Cl
 	o.Set("Accept-Encoding", "identity")
 
 	cr := minio.Core{Client: c.api}
-	reader, objectInfo, _, e := cr.GetObject(ctx, bucket, object, o)
+	reader, objectInfo, headers, e := cr.GetObject(ctx, bucket, object, o)
 	if e != nil {
 		errResponse := minio.ToErrorResponse(e)
 		if errResponse.Code == "NoSuchBucket" {
@@ -1078,6 +1085,11 @@ func (c *S3Client) Get(ctx context.Context, opts GetOptions) (io.ReadCloser, *Cl
 			return nil, nil, probe.NewError(ObjectMissing{})
 		}
 		return nil, nil, probe.NewError(e)
+	}
+	// A range response cannot supply the length or body of a full object.
+	if opts.RangeStart == 0 && opts.PartNumber == 0 && headers.Get("Content-Range") != "" {
+		reader.Close()
+		return nil, nil, probe.NewError(errors.New("unexpected partial response to full object GET"))
 	}
 	return reader, c.objectInfo2ClientContent(bucket, objectInfo), nil
 }
@@ -1109,6 +1121,9 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 		Bucket:    tokens[1],
 		Object:    tokens[2],
 		VersionID: opts.versionID,
+	}
+	if opts.sourceETag != "" {
+		srcOpts.MatchETag = `"` + opts.sourceETag + `"`
 	}
 	// Only SSE-C needs source headers. The SDK would otherwise marshal
 	// SSE-S3 or KMS as destination headers, even on UploadPartCopy.
@@ -1162,6 +1177,12 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 		destOpts.Encryption = publishHeaders{sse: opts.tgtSSE, singleCopy: !multipart}
 	}
 	if multipart {
+		// ComposeObject does a second HEAD to plan ranges. Keep the ranges
+		// bound to the snapshot protected by the part conditions, even if
+		// the key changes and changes back around that HEAD.
+		if opts.sourceETag != "" {
+			srcOpts.MatchRange, srcOpts.End = true, opts.size-1
+		}
 		// ComposeObject's internal HEAD omits tag values and strips user
 		// header prefixes. Always use the complete set supplied by the caller.
 		destOpts.ReplaceMetadata = true
@@ -1951,7 +1972,10 @@ func (c *S3Client) getObjectStat(ctx context.Context, bucket, object string, opt
 		}
 		return nil, probe.NewError(e)
 	}
-	// HEAD with a version ID will not return version in the response headers
+	if opts.VersionID != "" && objectMetadata.VersionID != "" && !sameObjectVersion(opts.VersionID, objectMetadata.VersionID) {
+		return nil, probe.NewError(errors.New("source HEAD returned a different version"))
+	}
+	// Some HEAD responses omit the requested version ID.
 	if objectMetadata.VersionID == "" {
 		objectMetadata.VersionID = opts.VersionID
 	}

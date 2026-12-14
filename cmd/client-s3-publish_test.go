@@ -204,7 +204,7 @@ func TestMirrorCreateOnlyCopyCapability(t *testing.T) {
 				case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
 					contents := ""
 					if strings.HasPrefix(r.URL.Path, "/source") {
-						contents = "<Contents><Key>doc</Key><LastModified>2026-01-01T00:00:00Z</LastModified><Size>4</Size></Contents>"
+						contents = "<Contents><Key>doc</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>source</ETag><Size>4</Size></Contents>"
 					}
 					fmt.Fprintf(w, "<ListBucketResult>%s</ListBucketResult>", contents)
 				case r.Method == http.MethodHead && r.URL.Path == "/target/doc":

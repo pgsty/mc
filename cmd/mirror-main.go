@@ -926,9 +926,6 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	// Initialize additional target user metadata.
 	sURLs.TargetContent.UserMetadata = mj.opts.userMetadata
 
-	if !mj.opts.isSummary && !globalJSON {
-		mj.status.PrintMsg(msg)
-	}
 	sURLs.MD5 = mj.opts.md5 || state.md5
 	sURLs.checksum = mj.opts.checksum
 	sURLs.DisableMultipart = mj.opts.disableMultipart
@@ -958,10 +955,15 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 			if replay != nil && replay.receipt != nil {
 				replay.receipt.copied.Store(true)
 			}
-			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(length)}).Observe(float64(time.Since(start).Milliseconds()))
-			if !mj.opts.isSummary && globalJSON {
-				mj.status.PrintMsg(msg)
-			}
+			msg.Size = result.SourceContent.Size
+			mirrorReplicationDurations.With(prometheus.Labels{"object_size": convertSizeToTag(msg.Size)}).Observe(float64(time.Since(start).Milliseconds()))
+		} else if event.Type == "" && isErrIgnored(result.Error) {
+			// A scheduled inventory transfer really failed. Only a watch
+			// event may legitimately have disappeared before we read it.
+			result.Error = probe.NewError(fmt.Errorf("mirror transfer failed: %w", result.Error.ToGoError()))
+		}
+		if quiet, ok := mj.status.(*QuietStatus); ok {
+			quiet.recordCopy(msg, result.Error == nil, !mj.opts.isSummary)
 		}
 		return result
 	}
@@ -996,8 +998,8 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 	mj.status.Start()
 	defer func() {
 		if status, ok := mj.status.(*QuietStatus); ok && (errDuringMirror || mj.opts.isFake) {
-			// Stat stops the accounter. Finish would print a second, empty summary.
-			stat := status.Stat()
+			// completedStat stops the accounter. Finish would print a second, empty summary.
+			stat := status.completedStat()
 			if errDuringMirror && !mj.opts.isSummary {
 				return
 			}
