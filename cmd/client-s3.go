@@ -859,8 +859,10 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 // The SDK filters empty notification heartbeats before returning records.
 // Observe success on the actual event stream, never a region lookup or a
 // different request using the same cached client.
-type listenReadyKey struct{}
-type mirrorRescanKey struct{}
+type (
+	listenReadyKey  struct{}
+	mirrorRescanKey struct{}
+)
 
 const (
 	mirrorRescanHeader = "X-Silo-Mirror-Rescan"
