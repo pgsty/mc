@@ -18,17 +18,9 @@
 package cmd
 
 import (
-	"bufio"
-	"bytes"
-	"fmt"
-	"io"
-	"strings"
-
-	"github.com/fatih/color"
 	"github.com/minio/cli"
 	json "github.com/minio/colorjson"
 	"github.com/minio/mc/pkg/probe"
-	"github.com/pgsty/silo-pkg/v3/console"
 )
 
 var adminConfigExportCmd = cli.Command{
@@ -61,28 +53,8 @@ type configExportMessage struct {
 	Value  []byte `json:"value"`
 }
 
-// String colorized service status message.
 func (u configExportMessage) String() string {
-	console.SetColor("EnvVar", color.New(color.FgYellow))
-	bio := bufio.NewReader(bytes.NewReader(u.Value))
-	var lines []string
-	for {
-		s, e := bio.ReadString('\n')
-		// Make lines displaying environment variables bold.
-		if strings.HasPrefix(s, "# MINIO_") {
-			s = strings.TrimPrefix(s, "# ")
-			parts := strings.SplitN(s, "=", 2)
-			s = fmt.Sprintf("# %s=%s", console.Colorize("EnvVar", parts[0]), parts[1])
-			lines = append(lines, s)
-		} else {
-			lines = append(lines, s)
-		}
-		if e == io.EOF {
-			break
-		}
-		fatalIf(probe.NewError(e), "Unable to marshal to string.")
-	}
-	return strings.Join(lines, "")
+	return formatServerConfig(u.Value)
 }
 
 // JSON jsonified service status Message message.

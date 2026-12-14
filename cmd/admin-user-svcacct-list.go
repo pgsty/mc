@@ -92,14 +92,10 @@ func mainAdminUserSvcAcctList(ctx *cli.Context) error {
 
 		// Print table contents
 		for _, svc := range svcList.Accounts {
-			expiration := svc.Expiration
-			if expiration.Equal(timeSentinel) {
-				expiration = nil
-			}
 			printMsg(acctMessage{
 				op:         svcAccOpList,
 				AccessKey:  svc.AccessKey,
-				Expiration: expiration,
+				Expiration: nilExpiry(svc.Expiration),
 			})
 		}
 	} else {

@@ -26,6 +26,7 @@ import (
 	"github.com/fatih/color"
 	"github.com/minio/cli"
 	json "github.com/minio/colorjson"
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/mc/pkg/probe"
 	"github.com/pgsty/silo-pkg/v3/console"
 )
@@ -41,7 +42,7 @@ var adminDecommissionStatusCmd = cli.Command{
   {{.HelpName}} - {{.Usage}}
 
 USAGE:
-  {{.HelpName}} TARGET
+  {{.HelpName}} ALIAS [POOL]
 
 FLAGS:
   {{range .VisibleFlags}}{{.}}
@@ -61,7 +62,31 @@ func checkAdminDecommissionStatusSyntax(ctx *cli.Context) {
 	}
 }
 
-// mainAdminDecommissionStatus is the handle for "mc admin decomission status" command.
+// CurrentSize and StartSize measure free space. Reject inconsistent readings
+// before subtracting or converting the signed byte counts for display.
+func decommissionUsage(d *madmin.PoolDecommissionInfo) (used, total uint64, ok bool) {
+	if d == nil || d.CurrentSize < 0 || d.CurrentSize > d.TotalSize {
+		return 0, 0, false
+	}
+	return uint64(d.TotalSize - d.CurrentSize), uint64(d.TotalSize), true
+}
+
+func decommissionProgress(d *madmin.PoolDecommissionInfo) string {
+	used, total, ok := decommissionUsage(d)
+	if !ok || d.StartSize < 0 || d.StartSize > d.TotalSize {
+		return "Decommissioning in progress (capacity unavailable)."
+	}
+	elapsed := time.Since(d.StartTime).Seconds()
+	if d.CurrentSize <= d.StartSize || elapsed <= 10 {
+		return "Decommissioning is starting..."
+	}
+	speed := uint64(float64(d.CurrentSize-d.StartSize) / elapsed)
+	return fmt.Sprintf("Decommissioning rate at %s/sec [%s/%s]\nStarted: %s",
+		humanize.IBytes(speed), humanize.IBytes(used), humanize.IBytes(total),
+		humanize.RelTime(time.Now().UTC(), d.StartTime, "", "ago"))
+}
+
+// mainAdminDecommissionStatus is the handle for "mc admin decommission status" command.
 func mainAdminDecommissionStatus(ctx *cli.Context) error {
 	checkAdminDecommissionStatusSyntax(ctx)
 
@@ -97,20 +122,7 @@ func mainAdminDecommissionStatus(ctx *cli.Context) error {
 			case d.Canceled:
 				msg = color.GreenString(fmt.Sprintf("Decommission of pool %s was canceled, you may start again", poolStatus.CmdLine))
 			case !d.StartTime.IsZero():
-				usedStart := (d.TotalSize - d.StartSize)
-				usedCurrent := (d.TotalSize - d.CurrentSize)
-
-				duration := float64(time.Since(d.StartTime)) / float64(time.Second)
-				if usedStart > usedCurrent && duration > 10 {
-					copied := uint64(usedStart - usedCurrent)
-					speed := uint64(float64(copied) / duration)
-					msg = "Decommissioning rate at " + humanize.IBytes(speed) + "/sec " + "[" + humanize.IBytes(
-						uint64(usedCurrent)) + "/" + humanize.IBytes(uint64(d.TotalSize)) + "]"
-					msg += "\nStarted: " + humanize.RelTime(time.Now().UTC(), d.StartTime, "", "ago")
-				} else {
-					msg = "Decommissioning is starting..."
-				}
-				msg = color.GreenString(msg)
+				msg = color.GreenString(decommissionProgress(d))
 			}
 		}
 		fmt.Println(msg)
@@ -126,52 +138,26 @@ func mainAdminDecommissionStatus(ctx *cli.Context) error {
 		return nil
 	}
 
-	dspOrder := []col{colGreen} // Header
-	for range poolStatuses {
-		dspOrder = append(dspOrder, colGrey)
-	}
-	var printColors []*color.Color
-	for _, c := range dspOrder {
-		printColors = append(printColors, getPrintCol(c))
-	}
-
-	tbl := console.NewTable(printColors, []bool{false, false, false, false}, 0)
-
-	cellText := make([][]string, len(poolStatuses)+1)
-	cellText[0] = []string{
-		"ID",
-		"Pools",
-		"Drives Usage",
-		"Status",
-	}
-	for idx, pool := range poolStatuses {
-		idx++
+	rows := [][]string{{"ID", "Pools", "Drives Usage", "Status"}}
+	for _, pool := range poolStatuses {
 		capacity := "N/A"
+		if used, total, ok := decommissionUsage(pool.Decommission); ok {
+			capacity = formatDrivesUsage(used, total)
+		}
 		status := "Active"
-		if pool.Decommission != nil {
-			totalSize := uint64(pool.Decommission.TotalSize)
-			usedCurrent := uint64(pool.Decommission.TotalSize - pool.Decommission.CurrentSize)
-			if totalSize == 0 {
-				capacity = "0% (total: 0B)"
-			} else {
-				capacity = fmt.Sprintf("%.1f%% (total: %s)", 100*float64(usedCurrent)/float64(totalSize), humanize.IBytes(totalSize))
-			}
-			if pool.Decommission.Complete {
+		if d := pool.Decommission; d != nil {
+			switch {
+			case d.Complete:
 				status = "Complete"
-			} else if pool.Decommission.Failed {
+			case d.Failed:
 				status = "Draining(Failed)"
-			} else if pool.Decommission.Canceled {
+			case d.Canceled:
 				status = "Draining(Canceled)"
-			} else if !pool.Decommission.StartTime.IsZero() {
+			case !d.StartTime.IsZero():
 				status = "Draining"
 			}
 		}
-		cellText[idx] = []string{
-			humanize.Ordinal(pool.ID + 1),
-			pool.CmdLine,
-			capacity,
-			status,
-		}
+		rows = append(rows, []string{humanize.Ordinal(pool.ID + 1), pool.CmdLine, capacity, status})
 	}
-	return tbl.DisplayTable(cellText)
+	return newPoolTable(len(rows)).DisplayTable(rows)
 }

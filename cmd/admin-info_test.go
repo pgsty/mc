@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -79,6 +80,74 @@ func TestAdminInfoExitStatus(t *testing.T) {
 				}
 			} else if !bytes.Contains(result.stderr, []byte("Access Denied")) {
 				t.Fatalf("missing text error: %s", result.stderr)
+			}
+		})
+	}
+}
+
+func TestAdminInfoPoolSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name, backend, disks string
+		want                 []string
+	}{
+		{
+			"sparse pool IDs",
+			`"totalSets":[1,2,3,4],"totalDrivesPerSet":[4,4,4,4]`,
+			`{"pool_index":3,"totalspace":4096,"availspace":1024},{"pool_index":1,"totalspace":2048,"availspace":1024}`,
+			[]string{"2nd", "50.0% (total: 2.0 KiB)", "4th", "75.0% (total: 4.0 KiB)"},
+		},
+		{
+			"pool beyond drive metadata",
+			`"totalSets":[1],"totalDrivesPerSet":[4]`,
+			`{"pool_index":0,"totalspace":1024,"availspace":512},{"pool_index":2,"totalspace":1024}`,
+			[]string{"1st", "50.0% (total: 1.0 KiB)", "3rd", "N/A"},
+		},
+		{
+			"missing drive metadata",
+			`"totalSets":[1]`,
+			`{"pool_index":0}`,
+			[]string{"node-a", "Pool: 1", "1st", "N/A", "N/A", "1"},
+		},
+		{
+			"missing set count and unassigned disk",
+			`"totalDrivesPerSet":[4]`,
+			`{"pool_index":0,"disk_index":-1,"totalspace":1024},{"pool_index":0,"totalspace":2048,"availspace":512}`,
+			[]string{"1st", "75.0% (total: 2.0 KiB)", "4", "N/A"},
+		},
+		{
+			"excess free space",
+			`"totalSets":[1],"totalDrivesPerSet":[4]`,
+			`{"pool_index":0,"totalspace":1,"availspace":2}`,
+			[]string{"1st", "N/A"},
+		},
+		{
+			"overflowing drive totals",
+			`"totalSets":[1],"totalDrivesPerSet":[4]`,
+			`{"totalspace":18446744073709551615},{"disk_index":1,"totalspace":2}`,
+			[]string{"1st", "N/A"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/minio/admin/v3/info" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = io.WriteString(w, `{"backend":{"backendType":"Erasure",`+tc.backend+`},"servers":[{"endpoint":"node-a","state":"online","drives":[`+tc.disks+`]}]}`)
+			}))
+			defer server.Close()
+			out := runCLI(t, server.URL, nil, "admin", "info", "b4")
+			if out.exitCode != 0 || len(out.stderr) != 0 {
+				t.Fatalf("exit=%d stdout=%s stderr=%s", out.exitCode, out.stdout, out.stderr)
+			}
+			rest := string(out.stdout)
+			for _, want := range tc.want {
+				var found bool
+				_, rest, found = strings.Cut(rest, want)
+				if !found {
+					t.Fatalf("want %q in order, got %s", tc.want, out.stdout)
+				}
 			}
 		})
 	}
