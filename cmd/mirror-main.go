@@ -999,7 +999,7 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 				errDuringMirror = true
 				// Keep processing permission failures, including unreadable local
 				// files, without restarting an entire watch scan on every failure.
-				if !mj.opts.skipErrors && !permissionDenied && sURLs.ErrorCond != differInLocalName {
+				if errors.Is(cause, errMirrorStreamEnded) || (!mj.opts.skipErrors && !permissionDenied && sURLs.ErrorCond != differInLocalName) {
 					cancel()
 					cancelInProgress = true
 				}
@@ -1551,7 +1551,19 @@ func (mj *mirrorJob) watchMirror(ctx context.Context) {
 	}
 }
 
+// Restarting a stream also interrupts events from healthy peers. A new
+// inventory can reconcile missing deletes and changed values only for
+// a one-way mirror explicitly allowed to remove and overwrite objects.
+func (mj *mirrorJob) rescanOnPeerLoss() bool {
+	return mj.opts.isWatch && mj.opts.isRemove && mj.opts.isOverwrite &&
+		!mj.opts.activeActive && !mj.opts.isFake &&
+		mj.sourceRoot.Type == objectStorage && mj.targetRoot.Type == objectStorage
+}
+
 func (mj *mirrorJob) watchURL(ctx context.Context, sourceClient Client) *probe.Error {
+	if mj.rescanOnPeerLoss() {
+		ctx = context.WithValue(ctx, mirrorRescanKey{}, true)
+	}
 	return mj.watcher.Join(ctx, sourceClient, true)
 }
 

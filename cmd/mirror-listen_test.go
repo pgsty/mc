@@ -216,3 +216,69 @@ func TestMirrorListenRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestMirrorListenRescan(t *testing.T) {
+	for _, tc := range []struct {
+		request, ack bool
+	}{
+		{false, false}, {false, true}, {true, false}, {true, true},
+	} {
+		ready := false
+		ctx := context.WithValue(t.Context(), listenReadyKey{}, func() { ready = true })
+		if tc.request {
+			ctx = context.WithValue(ctx, mirrorRescanKey{}, true)
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/bucket?events=put", nil)
+		const data = "{}\n"
+		tr := listenTransport{cacheFuncTransport(func(r *http.Request) (*http.Response, error) {
+			if got := r.Header.Get(mirrorRescanHeader); (got == mirrorRescanPeer) != tc.request {
+				t.Errorf("unexpected hint %q", got)
+			}
+			h := make(http.Header)
+			h.Set("Content-Type", "text/event-stream")
+			if tc.ack {
+				h.Set(mirrorRescanHeader, mirrorRescanPeer)
+			}
+			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(data))}, nil
+		})}
+		res, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		rescan := tc.request && tc.ack
+		if !ready || string(got) != data || (rescan && !errors.Is(err, errMirrorStreamEnded)) || (!rescan && err != nil) {
+			t.Fatalf("options=%+v ready=%t body=%q error=%v", tc, ready, got, err)
+		}
+		if req.Header.Get(mirrorRescanHeader) != "" {
+			t.Error("input request mutated")
+		}
+	}
+}
+
+func TestMirrorListenRescanScope(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*mirrorJob)
+	}{
+		{"no overwrite", func(j *mirrorJob) { j.opts.isOverwrite = false }},
+		{"no remove", func(j *mirrorJob) { j.opts.isRemove = false }},
+		{"active-active", func(j *mirrorJob) { j.opts.activeActive = true }},
+		{"one-shot", func(j *mirrorJob) { j.opts.isWatch = false }},
+		{"preview", func(j *mirrorJob) { j.opts.isFake = true }},
+		{"local source", func(j *mirrorJob) { j.sourceRoot.Type = fileSystem }},
+		{"local target", func(j *mirrorJob) { j.targetRoot.Type = fileSystem }},
+	} {
+		var j mirrorJob
+		j.opts.isWatch, j.opts.isRemove, j.opts.isOverwrite = true, true, true
+		j.sourceRoot.Type, j.targetRoot.Type = objectStorage, objectStorage
+		if !j.rescanOnPeerLoss() {
+			t.Fatal("one-way overwrite and removal should opt in")
+		}
+		tc.change(&j)
+		if j.rescanOnPeerLoss() {
+			t.Errorf("unexpected opt-in for %s", tc.name)
+		}
+	}
+}

@@ -860,6 +860,27 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 // Observe success on the actual event stream, never a region lookup or a
 // different request using the same cached client.
 type listenReadyKey struct{}
+type mirrorRescanKey struct{}
+
+const (
+	mirrorRescanHeader = "X-Silo-Mirror-Rescan"
+	mirrorRescanPeer   = "peer-v1"
+)
+
+var errMirrorStreamEnded = errors.New("source notification stream ended, resubscribing and rescanning")
+
+// The SDK silently reconnects on a clean EOF. An opted-in SILO server
+// ends this stream when a peer subscription is lost. The new subscription
+// must be followed by another inventory to catch writes during the gap.
+type mirrorListenBody struct{ io.ReadCloser }
+
+func (b mirrorListenBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		return n, errMirrorStreamEnded
+	}
+	return n, err
+}
 
 type listenTransport struct{ http.RoundTripper }
 
@@ -878,10 +899,17 @@ func (tr listenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// their first response with a notification or the next regular ping.
 	req = req.Clone(req.Context())
 	req.Header.Set("X-Silo-Mirror-Listen", "ready-v1")
+	rescan, _ := req.Context().Value(mirrorRescanKey{}).(bool)
+	if rescan {
+		req.Header.Set(mirrorRescanHeader, mirrorRescanPeer)
+	}
 	resp, err := tr.RoundTripper.RoundTrip(req)
 	if err == nil && resp.StatusCode == http.StatusOK {
 		media, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
 		if strings.EqualFold(strings.TrimSpace(media), "text/event-stream") {
+			if rescan && resp.Header.Get(mirrorRescanHeader) == mirrorRescanPeer {
+				resp.Body = mirrorListenBody{resp.Body}
+			}
 			notify()
 		}
 	}
