@@ -1455,6 +1455,9 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 		}
 	}
 
+	// Count every child before filtering partial transfers, ignored files,
+	// opaque links and stages. They can keep an otherwise empty directory.
+	entryCount := int64(len(entries))
 	emit := func(name string, info os.FileInfo, size int64) *probe.Error {
 		c := &ClientContent{URL: *newClientURL(name), Time: info.ModTime(), Type: info.Mode(), Size: size}
 		if opts.mirrorTarget {
@@ -1463,6 +1466,9 @@ func (f *fsClient) listMirrorDir(ctx context.Context, dir, prefix string, info o
 				return probe.NewError(err)
 			}
 			c.LocalID = id
+			if opts.listMirrorParents && !opts.cleanMirrorStages && info.IsDir() {
+				c.LocalEntries = entryCount
+			}
 		}
 		out <- c
 		return nil

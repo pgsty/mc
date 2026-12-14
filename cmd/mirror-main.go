@@ -1650,6 +1650,34 @@ type mirrorPass struct {
 	failedCopies     mirrorScan
 	remoteCopyFailed atomic.Bool
 	replacements     map[string]*mirrorDirReplacement
+	previewDir       *mirrorPreviewDir
+}
+
+// The removal queue visits children before their parent. Keep only the
+// active path, even when a plan spills to disk. The scheduler owns the
+// links. Parallel file previews increment their immediate parent's count.
+type mirrorPreviewDir struct {
+	prefix  string
+	parent  *mirrorPreviewDir
+	removed atomic.Int64
+}
+
+func (p *mirrorPass) previewRemovalDirs(key string) (dir, parent *mirrorPreviewDir) {
+	for p.previewDir != nil {
+		if key == p.previewDir.prefix {
+			dir = p.previewDir
+		} else if strings.HasPrefix(key, p.previewDir.prefix) {
+			break
+		}
+		p.previewDir = p.previewDir.parent
+	}
+	if name := mirrorParent(strings.TrimSuffix(key, "/")); name != "" {
+		if p.previewDir == nil || p.previewDir.prefix != name+"/" {
+			p.previewDir = &mirrorPreviewDir{prefix: name + "/", parent: p.previewDir}
+		}
+		parent = p.previewDir
+	}
+	return dir, parent
 }
 
 // Release each staged tree after its last planned copy. A stage pins its
@@ -1761,6 +1789,11 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 			return result
 		}, u.SourceContent.Size)
 	} else if opts.isRemove {
+		previewLocal := opts.isFake && u.TargetContent.URL.Type == fileSystem
+		var dir, parent *mirrorPreviewDir
+		if previewLocal {
+			dir, parent = p.previewRemovalDirs(key)
+		}
 		remove := func() URLs {
 			if ctx.Err() != nil {
 				return u.WithError(probe.NewError(ctx.Err()))
@@ -1779,7 +1812,22 @@ func (p *mirrorPass) schedule(ctx context.Context, u URLs) {
 					return u.WithError(probe.NewError(err))
 				}
 			}
-			return mj.doRemove(ctx, u, EventInfo{}, key)
+			if previewLocal && u.TargetContent.Type.IsDir() {
+				// The directory barrier has drained all of its children. A
+				// skipped or failed child also keeps every enclosing directory.
+				var removed int64
+				if dir != nil {
+					removed = dir.removed.Load()
+				}
+				if removed != u.TargetContent.LocalEntries {
+					return u
+				}
+			}
+			result := mj.doRemove(ctx, u, EventInfo{}, key)
+			if parent != nil && result.Error == nil {
+				parent.removed.Add(1)
+			}
+			return result
 		}
 		if p.deferDeletes && u.TargetContent.URL.Type == fileSystem && u.TargetContent.Type.IsDir() {
 			mj.parallel.queueTaskWithBarrier(remove, 0)

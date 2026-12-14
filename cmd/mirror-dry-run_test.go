@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -385,5 +386,122 @@ func TestMirrorSiteRemovalReports(t *testing.T) {
 				t.Errorf("missing removals %v: %s", want, r.stdout)
 			}
 		})
+	}
+}
+
+func TestMirrorDryRunLocalDirectoryRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name, exclude     string
+		files, dirs, want []string
+	}{
+		{name: "excluded file", exclude: "*.txt", files: []string{"parent/keep.txt"}},
+		{name: "partial transfer", files: []string{"parent/file.part.minio"}},
+		{name: "retained descendant", exclude: "*.txt", files: []string{"parent/inner/keep.txt", "parent/inner/old", "parent/old"}, want: []string{"parent/inner/old", "parent/old"}},
+		{name: "excluded directory", exclude: "parent/", dirs: []string{"parent"}},
+		{name: "excluded child directory", exclude: "parent/empty", dirs: []string{"parent/empty", "parent/other"}, want: []string{"parent/other/"}},
+		{name: "excluded subtree", exclude: "parent/inner/*", files: []string{"parent/inner/keep", "parent/other/old"}, want: []string{"parent/other/", "parent/other/old"}},
+		{name: "empty", dirs: []string{"parent/inner"}, want: []string{"parent/", "parent/inner/"}},
+		{name: "all selected", files: []string{"a/b/c", "a/b/d", "a/z", "a.b/y", "a.b/z"}, want: []string{"a.b/", "a.b/y", "a.b/z", "a/", "a/b/", "a/b/c", "a/b/d", "a/z"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := t.TempDir(), t.TempDir()
+			for _, dir := range tc.dirs {
+				if err := os.MkdirAll(filepath.Join(dst, dir), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, file := range tc.files {
+				name := filepath.Join(dst, file)
+				if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, []byte("backup"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, dry := range []bool{true, false} {
+				args := []string{"--json", "mirror", "--remove", "--overwrite", "--max-workers", "4"}
+				if dry {
+					args = append(args, "--dry-run")
+				}
+				if tc.exclude != "" {
+					args = append(args, "--exclude", tc.exclude)
+				}
+				r := runCLI(t, "", nil, append(args, src, dst)...)
+				if r.exitCode != 0 {
+					t.Fatalf("dry=%t exit=%d stdout=%s stderr=%s", dry, r.exitCode, r.stdout, r.stderr)
+				}
+				var got []string
+				dec := json.NewDecoder(bytes.NewReader(r.stdout))
+				for dec.More() {
+					var msg mirrorMessage
+					if err := dec.Decode(&msg); err != nil || msg.Status != "success" || msg.DryRun != dry {
+						t.Fatalf("invalid output: %v, %s", err, r.stdout)
+					}
+					if msg.Target != "" {
+						if msg.EventType != notification.ObjectRemovedDelete || (msg.Action == "remove") != dry {
+							t.Fatalf("unexpected removal: %s", r.stdout)
+						}
+						got = append(got, strings.TrimPrefix(filepath.ToSlash(msg.Target), filepath.ToSlash(dst)+"/"))
+					}
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("dry=%t removals=%q, want %q", dry, got, tc.want)
+				}
+				for _, file := range tc.files {
+					data, err := os.ReadFile(filepath.Join(dst, file))
+					if !dry && slices.Contains(tc.want, file) {
+						if !os.IsNotExist(err) {
+							t.Fatalf("%q survived removal: %v", file, err)
+						}
+					} else if err != nil || string(data) != "backup" {
+						t.Fatalf("dry=%t %q changed: %q, %v", dry, file, data, err)
+					}
+				}
+				for _, dir := range tc.dirs {
+					_, err := os.Stat(filepath.Join(dst, dir))
+					if os.IsNotExist(err) != (!dry && slices.Contains(tc.want, dir+"/")) || err != nil && !os.IsNotExist(err) {
+						t.Fatalf("dry=%t unexpected directory state for %q: %v", dry, dir, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMirrorDryRunKeepsParentAfterFailedCheck(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/bucket/":
+		case r.Method == http.MethodGet && r.URL.Query().Has("list-type"):
+			io.WriteString(w, "<ListBucketResult/>")
+		case r.Method == http.MethodHead && r.URL.Path == "/bucket/parent/inner/keep":
+			w.WriteHeader(http.StatusForbidden)
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	dst := t.TempDir()
+	inner := filepath.Join(dst, "parent", "inner")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"keep", "old"} {
+		if err := os.WriteFile(filepath.Join(inner, file), []byte("backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--dry-run", "--skip-errors", "b4/bucket/", dst)
+	if r.exitCode != 1 || !bytes.Contains(r.stdout, []byte(`"status":"error"`)) ||
+		bytes.Count(r.stdout, []byte(`"action":"remove"`)) != 1 || !bytes.Contains(r.stdout, []byte(`/parent/inner/old"`)) {
+		t.Fatalf("expected only the verified child: exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+	}
+	if entries, err := os.ReadDir(inner); err != nil || len(entries) != 2 {
+		t.Fatalf("destination changed: %v, %v", entries, err)
 	}
 }

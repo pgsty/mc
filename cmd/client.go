@@ -231,6 +231,7 @@ type Client interface {
 type ClientContent struct {
 	uploadID     string        // multipart upload returned by an incomplete listing
 	LocalID      *mirrorFileID `json:"-"` // Filesystem identity from the mirror inventory, including spilled plans.
+	LocalEntries int64         `json:"-"` // Unfiltered directory entry count for local mirror previews.
 	URL          ClientURL
 	BucketName   string // only valid and set for client-type objectStorage
 	Time         time.Time
