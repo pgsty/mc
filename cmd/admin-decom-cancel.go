@@ -19,18 +19,17 @@ package cmd
 
 import (
 	"path/filepath"
+	"strings"
 
 	humanize "github.com/dustin/go-humanize"
-	"github.com/fatih/color"
 	"github.com/minio/cli"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/mc/pkg/probe"
-	"github.com/pgsty/silo-pkg/v3/console"
 )
 
 var adminDecommissionCancelCmd = cli.Command{
 	Name:         "cancel",
-	Usage:        "cancel an ongoing decommissioning of a pool",
+	Usage:        "list pools being decommissioned or cancel decommissioning for one pool",
 	Action:       mainAdminDecommissionCancel,
 	OnUsageError: onUsageError,
 	Before:       setGlobalsFromContext,
@@ -39,25 +38,63 @@ var adminDecommissionCancelCmd = cli.Command{
   {{.HelpName}} - {{.Usage}}
 
 USAGE:
-  {{.HelpName}} TARGET
+  {{.HelpName}} ALIAS [POOL]
+
+  Omit POOL to list ongoing decommissions without canceling any of them.
+  To cancel one, use the exact command line shown in the Pools column.
 
 FLAGS:
   {{range .VisibleFlags}}{{.}}
   {{end}}
 EXAMPLES:
-  1. Cancel an ongoing decommissioning of a pool.
-     {{.Prompt}} {{.HelpName}} mysilo/ http://server{5...8}/disk{1...4}
-
-  2. Cancel all ongoing decommissioning of pools.
+  1. List pools currently being decommissioned.
      {{.Prompt}} {{.HelpName}} mysilo/
+
+  2. Cancel decommissioning of the specified pool.
+     {{.Prompt}} {{.HelpName}} mysilo/ http://server{5...8}/disk{1...4}
 `,
 }
 
 // checkAdminDecommissionCancelSyntax - validate all the passed arguments
 func checkAdminDecommissionCancelSyntax(ctx *cli.Context) {
-	if len(ctx.Args()) > 2 || len(ctx.Args()) == 0 {
+	args := ctx.Args()
+	if len(args) > 2 || strings.TrimSpace(args.Get(0)) == "" || (len(args) == 2 && strings.TrimSpace(args.Get(1)) == "") {
 		showCommandHelpAndExit(ctx, 1) // last argument is exit code
 	}
+}
+
+type cancelDecomMessage struct {
+	Status string `json:"status"`
+	Pool   string `json:"pool"`
+}
+
+func (m cancelDecomMessage) JSON() string { return toJSON(m) }
+
+func (m cancelDecomMessage) String() string {
+	return "Decommissioning canceled for pool `" + m.Pool + "`."
+}
+
+type drainingPools []madmin.PoolStatus
+
+func (pools drainingPools) JSON() string { return toJSON(pools) }
+
+func (pools drainingPools) String() string {
+	if len(pools) == 0 {
+		return "No pools are currently being decommissioned."
+	}
+
+	rows := [][]string{{"ID", "Pools", "Capacity", "Status"}}
+	for _, pool := range pools {
+		capacity := "N/A"
+		if used, total, ok := decommissionUsage(pool.Decommission); ok {
+			capacity = humanize.IBytes(used) + " (used) / " + humanize.IBytes(total) + " (total)"
+		}
+		rows = append(rows, []string{humanize.Ordinal(pool.ID + 1), pool.CmdLine, capacity, "Draining"})
+	}
+	var b strings.Builder
+	err := newPoolTable(len(rows)).PopulateTable(&b, rows)
+	fatalIf(probe.NewError(err), "Unable to display decommissioning pools.")
+	return b.String()
 }
 
 // mainAdminDecommissionCancel is the handle for "mc admin decommission cancel" command.
@@ -73,67 +110,25 @@ func mainAdminDecommissionCancel(ctx *cli.Context) error {
 	client, err := newAdminClient(aliasedURL)
 	fatalIf(err, "Unable to initialize admin connection.")
 
-	if pool := args.Get(1); pool != "" {
+	if len(args) == 2 {
+		pool := args.Get(1)
 		e := client.CancelDecommissionPool(globalContext, pool)
-		fatalIf(probe.NewError(e).Trace(args...), "Unable to cancel decommissioning, please try again")
+		fatalIf(probe.NewError(e).Trace(args...), "Unable to cancel decommissioning for pool %s", pool)
+		printMsg(cancelDecomMessage{Status: "success", Pool: pool})
 		return nil
 	}
 
+	// An alias alone is a read-only query, even when only one pool is draining.
 	poolStatuses, e := client.ListPoolsStatus(globalContext)
 	fatalIf(probe.NewError(e).Trace(args...), "Unable to get status for all pools")
 
-	var newPoolStatuses []madmin.PoolStatus
+	draining := make(drainingPools, 0, len(poolStatuses))
 	for _, pool := range poolStatuses {
-		if pool.Decommission != nil {
-			if pool.Decommission.StartTime.IsZero() {
-				continue
-			}
-			if pool.Decommission.Complete {
-				continue
-			}
-		}
-		newPoolStatuses = append(newPoolStatuses, pool)
-	}
-
-	dspOrder := []col{colGreen} // Header
-	for i := 0; i < len(newPoolStatuses); i++ {
-		dspOrder = append(dspOrder, colGrey)
-	}
-	var printColors []*color.Color
-	for _, c := range dspOrder {
-		printColors = append(printColors, getPrintCol(c))
-	}
-
-	tbl := console.NewTable(printColors, []bool{false, false, false, false}, 0)
-
-	cellText := make([][]string, len(newPoolStatuses)+1)
-	cellText[0] = []string{
-		"ID",
-		"Pools",
-		"Capacity",
-		"Status",
-	}
-	for idx, pool := range poolStatuses {
-		idx++
-		totalSize := uint64(pool.Decommission.TotalSize)
-		currentSize := uint64(pool.Decommission.CurrentSize)
-		capacity := humanize.IBytes(totalSize-currentSize) + " (used) / " + humanize.IBytes(totalSize) + " (total)"
-		status := ""
-		if pool.Decommission != nil {
-			if pool.Decommission.StartTime.IsZero() {
-				continue
-			}
-			if pool.Decommission.Complete {
-				continue
-			}
-			status = "Draining"
-		}
-		cellText[idx] = []string{
-			humanize.Ordinal(pool.ID + 1),
-			pool.CmdLine,
-			capacity,
-			status,
+		d := pool.Decommission
+		if d != nil && !d.StartTime.IsZero() && !d.Complete && !d.Failed && !d.Canceled {
+			draining = append(draining, pool)
 		}
 	}
-	return tbl.DisplayTable(cellText)
+	printMsg(draining)
+	return nil
 }

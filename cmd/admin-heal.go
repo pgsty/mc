@@ -20,7 +20,6 @@ package cmd
 import (
 	"bufio"
 	"fmt"
-	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -175,10 +174,23 @@ type poolInfo struct {
 type setInfo struct {
 	totalDisks int
 
-	readyDisksCount     int    // disks online and not in healing state
-	readyDisksUsedSpace uint64 // the total used space of ready disks
+	readyDisksCount     int     // disks online and not in healing state
+	readyDisksUsedSpace float64 // the total used space of ready disks
 
 	incapableDisks int
+}
+
+// Estimate progress against the average used space on ready drives. No
+// bytes copied or no reference drives means there is no measurable progress.
+func (s setInfo) healPercent(used uint64) float64 {
+	if used == 0 || s.readyDisksCount == 0 {
+		return 0
+	}
+	average := s.readyDisksUsedSpace / float64(s.readyDisksCount)
+	if float64(used) >= average {
+		return 100
+	}
+	return 100 * float64(used) / average
 }
 
 type serverInfo struct {
@@ -236,7 +248,7 @@ func generateSetsStatus(disks []madmin.Disk) map[setIndex]setInfo {
 			setSt.incapableDisks++
 		} else {
 			setSt.readyDisksCount++
-			setSt.readyDisksUsedSpace += d.UsedSpace
+			setSt.readyDisksUsedSpace += float64(d.UsedSpace)
 		}
 		m[idx] = setSt
 	}
@@ -432,14 +444,7 @@ func (s verboseBackgroundHealStatusMessage) String() string {
 
 				thisSet := setsStatus[setIndex{d.PoolIndex, d.SetIndex}]
 				if d.Healing && d.HealInfo != nil && !d.HealInfo.Finished {
-					refUsedSpace := uint64(math.MaxUint64)
-					if thisSet.readyDisksCount > 0 { // to avoid crashing
-						refUsedSpace = thisSet.readyDisksUsedSpace / uint64(thisSet.readyDisksCount)
-					}
-					if refUsedSpace < d.UsedSpace { // normalize
-						refUsedSpace = d.UsedSpace
-					}
-					fmt.Fprintf(&msg, "  |__   Progress: %d%%\n", 100*d.UsedSpace/refUsedSpace)
+					fmt.Fprintf(&msg, "  |__   Progress: %d%%\n", int(thisSet.healPercent(d.UsedSpace)))
 					fmt.Fprintf(&msg, "  |__    Started: %s\n", humanize.Time(d.HealInfo.Started))
 					if d.HealInfo.RetryAttempts > 0 {
 						fmt.Fprintf(&msg, "  |__    Retries: %d\n", d.HealInfo.RetryAttempts)
@@ -510,10 +515,7 @@ func (s shortBackgroundHealStatusMessage) String() string {
 		startedAt          time.Time
 		setsExceedsStd     int
 		setsExceedsReduced int
-
-		// The addition of Elapsed time of each parallel healing operation
-		// this is needed to calculate the rate of healing
-		accumulatedElapsedTime time.Duration
+		hasRate            bool
 	)
 
 	var problematicDisks int
@@ -538,21 +540,7 @@ func (s shortBackgroundHealStatusMessage) String() string {
 				missingInSet++
 
 				thisSet := setsStatus[setIndex{pool: disk.PoolIndex, set: disk.SetIndex}]
-				refUsedSpace := uint64(math.MaxUint64)
-				if thisSet.readyDisksCount > 0 {
-					refUsedSpace = thisSet.readyDisksUsedSpace / uint64(thisSet.readyDisksCount)
-				}
-				if refUsedSpace < disk.UsedSpace {
-					refUsedSpace = disk.UsedSpace
-				}
-				if refUsedSpace > 0 {
-					if pct := float64(disk.UsedSpace) / float64(refUsedSpace); pct < leastPct {
-						leastPct = pct
-					}
-				} else {
-					// Unlikely to have max used space in an erasure set to be zero, but still set this to zero
-					leastPct = 0
-				}
+				leastPct = min(leastPct, thisSet.healPercent(disk.UsedSpace))
 
 				disk := disk
 				if furthestHealingDisk == nil {
@@ -580,13 +568,11 @@ func (s shortBackgroundHealStatusMessage) String() string {
 					startedAt = disk.HealInfo.Started
 				}
 
-				if !disk.HealInfo.LastUpdate.IsZero() {
-					accumulatedElapsedTime += disk.HealInfo.LastUpdate.Sub(disk.HealInfo.Started)
+				if elapsed := disk.HealInfo.LastUpdate.Sub(disk.HealInfo.Started).Seconds(); elapsed > 0 {
+					hasRate = true
+					bytesHealedPerSec += float64(disk.HealInfo.BytesDone) / elapsed
+					itemsHealedPerSec += (float64(disk.HealInfo.ItemsHealed) + float64(disk.HealInfo.ItemsFailed)) / elapsed
 				}
-
-				bytesHealedPerSec += float64(time.Second) * float64(disk.HealInfo.BytesDone) / float64(disk.HealInfo.LastUpdate.Sub(disk.HealInfo.Started))
-				itemsHealedPerSec += float64(time.Second) * float64(disk.HealInfo.ItemsHealed+disk.HealInfo.ItemsFailed) / float64(disk.HealInfo.LastUpdate.Sub(disk.HealInfo.Started))
-
 			}
 			if n, ok := s.HealInfo.SCParity["STANDARD"]; ok && missingInSet > n {
 				setsExceedsStd++
@@ -609,10 +595,10 @@ func (s shortBackgroundHealStatusMessage) String() string {
 
 	// Objects healed information
 	healPrettyMsg += fmt.Sprintf("Objects Healed: %s, %s (%s)\n",
-		humanize.Comma(int64(itemsHealed)), humanize.IBytes(bytesHealed), humanize.CommafWithDigits(leastPct*100, 1)+"%")
+		humanize.Comma(int64(itemsHealed)), humanize.IBytes(bytesHealed), humanize.CommafWithDigits(leastPct, 1)+"%")
 	healPrettyMsg += fmt.Sprintf("Objects Failed: %s\n", humanize.Comma(int64(itemsFailed)))
 
-	if accumulatedElapsedTime > 0 {
+	if hasRate {
 		healPrettyMsg += fmt.Sprintf("Heal rate: %d obj/s, %s/s\n", int64(itemsHealedPerSec), humanize.IBytes(uint64(bytesHealedPerSec)))
 	}
 
@@ -680,11 +666,8 @@ func mainAdminHeal(ctx *cli.Context) error {
 	splits := splitStr(aliasedURL, "/", 3)
 	bucket, prefix := splits[1], splits[2]
 
-	clnt, err := newClient(aliasedURL)
-	if err != nil {
-		fatalIf(err.Trace(clnt.GetURL().String()), "Unable to create client for URL ", aliasedURL)
-		return nil
-	}
+	_, err = newClient(aliasedURL)
+	fatalIf(err.Trace(aliasedURL), "Unable to create client for URL %s", aliasedURL)
 
 	// Return the background heal status when the user
 	// doesn't pass a bucket or --recursive flag.

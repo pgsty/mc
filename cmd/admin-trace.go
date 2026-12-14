@@ -695,6 +695,11 @@ type verboseTrace struct {
 	trcType madmin.TraceType
 }
 
+// The trace type alone does not guarantee that HTTP details were collected.
+func hasHTTPTrace(t madmin.TraceInfo) bool {
+	return t.HTTP != nil && (t.TraceType == madmin.TraceS3 || t.TraceType == madmin.TraceInternal)
+}
+
 // return a struct with minimal trace info.
 func shortTrace(ti madmin.ServiceTraceInfo) shortTraceMsg {
 	t := redactServiceTrace(ti.Trace)
@@ -712,8 +717,7 @@ func shortTrace(ti madmin.ServiceTraceInfo) shortTraceMsg {
 		Size:      t.Bytes,
 	}
 
-	switch t.TraceType {
-	case madmin.TraceS3, madmin.TraceInternal:
+	if hasHTTPTrace(t) {
 		s.Query = t.HTTP.ReqInfo.RawQuery
 		s.StatusCode = t.HTTP.RespInfo.StatusCode
 		s.StatusMsg = http.StatusText(t.HTTP.RespInfo.StatusCode)
@@ -749,15 +753,14 @@ func (s shortTraceMsg) String() string {
 	}
 	fmt.Fprintf(b, "%s ", s.Time.Local().Format(traceTimeFormat))
 
-	switch s.trcType {
-	case madmin.TraceS3, madmin.TraceInternal:
-	case madmin.TraceBootstrap:
+	switch {
+	case s.trcType == madmin.TraceBootstrap:
 		fmt.Fprintf(b, "[%s] %s %s %s", console.Colorize("RespStatus", strings.ToUpper(s.trcType.String())), console.Colorize("FuncName", s.FuncName),
 			hostStr,
 			s.StatusMsg,
 		)
 		return b.String()
-	default:
+	case s.CallStats == nil:
 		if s.Error != "" {
 			fmt.Fprintf(b, "[%s] %s %s %s err='%s' %2s", console.Colorize("RespStatus", strings.ToUpper(s.trcType.String())), console.Colorize("FuncName", s.FuncName),
 				hostStr,
@@ -896,15 +899,11 @@ func (t traceMessage) String() string {
 		}
 		extra = console.Colorize("Extra", extra)
 	}
-	switch trc.TraceType {
-	case madmin.TraceS3, madmin.TraceInternal:
-		if trc.HTTP == nil {
-			return ""
-		}
-	case madmin.TraceBootstrap:
+	switch {
+	case trc.TraceType == madmin.TraceBootstrap:
 		fmt.Fprintf(b, "%s %s [%s] %s%s", nodeNameStr, console.Colorize("Request", fmt.Sprintf("[%s %s]", strings.ToUpper(trc.TraceType.String()), trc.FuncName)), trc.Time.Local().Format(traceTimeFormat), trc.Message, extra)
 		return b.String()
-	default:
+	case !hasHTTPTrace(trc):
 		sz := ""
 		if trc.Bytes != 0 {
 			sz = fmt.Sprintf(" %s", humanize.IBytes(uint64(trc.Bytes)))

@@ -18,10 +18,6 @@
 package cmd
 
 import (
-	"bufio"
-	"bytes"
-	"fmt"
-	"io"
 	"strings"
 
 	"github.com/fatih/color"
@@ -71,28 +67,21 @@ type configGetMessage struct {
 	value  []byte
 }
 
-// String colorized service status message.
-func (u configGetMessage) String() string {
+// Highlight environment assignments, preserving other comments verbatim.
+func formatServerConfig(data []byte) string {
 	console.SetColor("EnvVar", color.New(color.FgYellow))
-	bio := bufio.NewReader(bytes.NewReader(u.value))
-	var lines []string
-	for {
-		s, e := bio.ReadString('\n')
-		// Make lines displaying environment variables bold.
-		if strings.HasPrefix(s, "# MINIO_") {
-			s = strings.TrimPrefix(s, "# ")
-			parts := strings.SplitN(s, "=", 2)
-			s = fmt.Sprintf("# %s=%s", console.Colorize("EnvVar", parts[0]), parts[1])
-			lines = append(lines, s)
-		} else {
-			lines = append(lines, s)
+	var out strings.Builder
+	for line := range strings.Lines(string(data)) {
+		if key, value, ok := strings.Cut(line, "="); ok && strings.HasPrefix(key, "# MINIO_") {
+			line = "# " + console.Colorize("EnvVar", strings.TrimPrefix(key, "# ")) + "=" + value
 		}
-		if e == io.EOF {
-			break
-		}
-		fatalIf(probe.NewError(e), "Unable to marshal to string.")
+		out.WriteString(line)
 	}
-	return strings.Join(lines, "")
+	return out.String()
+}
+
+func (u configGetMessage) String() string {
+	return formatServerConfig(u.value)
 }
 
 // JSON jsonified service status Message message.
@@ -146,16 +135,6 @@ func mainAdminConfigGet(ctx *cli.Context) error {
 	buf, e := client.GetConfigKV(globalContext, subSys)
 	fatalIf(probe.NewError(e), "Unable to get server '%s' config", args.Tail())
 
-	if globalJSON {
-		printMsg(configGetMessage{
-			value: buf,
-		})
-	} else {
-		// Print
-		printMsg(configGetMessage{
-			value: buf,
-		})
-	}
-
+	printMsg(configGetMessage{value: buf})
 	return nil
 }

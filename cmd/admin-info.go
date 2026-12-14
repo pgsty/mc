@@ -20,6 +20,9 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,53 +69,68 @@ EXAMPLES:
 }
 
 type poolSummary struct {
-	index                  int
 	setsCount              int
 	drivesPerSet           int
-	driveTolerance         int
-	drivesTotalFreeSpace   uint64
+	drivesUsedSpace        uint64
 	drivesTotalUsableSpace uint64
+	invalidCapacity        bool
 	endpoints              set.StringSet
 }
 
 type clusterInfo map[int]*poolSummary
 
+// All pool summaries have four columns and a single header row.
+func newPoolTable(rowCount int) *console.Table {
+	colors := []*color.Color{getPrintCol(colGreen)}
+	for i := 1; i < rowCount; i++ {
+		colors = append(colors, getPrintCol(colGrey))
+	}
+	return console.NewTable(colors, []bool{false, false, false, false}, 0)
+}
+
+func formatDrivesUsage(used, total uint64) string {
+	if total == 0 {
+		return "0% (total: 0B)"
+	}
+	return fmt.Sprintf("%.1f%% (total: %s)", 100*float64(used)/float64(total), humanize.IBytes(total))
+}
+
 func clusterSummaryInfo(info madmin.InfoMessage) clusterInfo {
 	summary := make(clusterInfo)
+	backend := info.Backend
 
 	for _, srv := range info.Servers {
 		for _, disk := range srv.Disks {
-			if disk.PoolIndex < 0 {
+			idx := disk.PoolIndex
+			if idx < 0 {
 				continue
 			}
 
-			pool := summary[disk.PoolIndex]
+			pool := summary[idx]
 			if pool == nil {
-				pool = &poolSummary{
-					index:          disk.PoolIndex,
-					endpoints:      set.NewStringSet(),
-					driveTolerance: info.StandardParity(),
+				pool = &poolSummary{endpoints: set.NewStringSet()}
+				// A partial server report can omit either per-pool slice.
+				if idx < len(backend.TotalSets) {
+					pool.setsCount = backend.TotalSets[idx]
 				}
-			}
-
-			if len(info.Backend.DrivesPerSet) > 0 {
-				if disk.DiskIndex < (info.Backend.DrivesPerSet[disk.PoolIndex] - info.Backend.StandardSCParity) {
-					pool.drivesTotalFreeSpace += disk.AvailableSpace
-					pool.drivesTotalUsableSpace += disk.TotalSpace
+				if idx < len(backend.DrivesPerSet) {
+					pool.drivesPerSet = backend.DrivesPerSet[idx]
 				}
+				summary[idx] = pool
 			}
-
 			pool.endpoints.Add(srv.Endpoint)
-			summary[disk.PoolIndex] = pool
-		}
-	}
 
-	for idx := range info.Backend.TotalSets {
-		pool := summary[idx]
-		if pool != nil {
-			pool.setsCount = info.Backend.TotalSets[idx]
-			pool.drivesPerSet = info.Backend.DrivesPerSet[idx]
-			summary[idx] = pool
+			// Only assigned data drives contribute to usable capacity.
+			parity := backend.StandardSCParity
+			if disk.DiskIndex < 0 || parity < 0 || pool.drivesPerSet <= parity || disk.DiskIndex >= pool.drivesPerSet-parity {
+				continue
+			}
+			if disk.AvailableSpace > disk.TotalSpace || disk.TotalSpace > math.MaxUint64-pool.drivesTotalUsableSpace {
+				pool.invalidCapacity = true
+				continue
+			}
+			pool.drivesTotalUsableSpace += disk.TotalSpace
+			pool.drivesUsedSpace += disk.TotalSpace - disk.AvailableSpace
 		}
 	}
 
@@ -274,54 +292,28 @@ func (u clusterStruct) String() (msg string) {
 	}
 
 	if backendType == madmin.Erasure {
-		dspOrder := []col{colGreen} // Header
-		for i := 0; i < len(clusterSummary); i++ {
-			dspOrder = append(dspOrder, colGrey)
-		}
-		var printColors []*color.Color
-		for _, c := range dspOrder {
-			printColors = append(printColors, getPrintCol(c))
-		}
-
-		tbl := console.NewTable(printColors, []bool{false, false, false, false}, 0)
-
-		var builder strings.Builder
-		cellText := make([][]string, 0, len(clusterSummary)+1)
-		cellText = append(cellText, []string{
-			"Pool",
-			"Drives Usage",
-			"Erasure stripe size",
-			"Erasure sets",
-		})
-
+		rows := [][]string{{"Pool", "Drives Usage", "Erasure stripe size", "Erasure sets"}}
 		var printSummary bool
-		// Keep the pool order while printing the output
-		for poolIdx := 0; poolIdx < len(clusterSummary); poolIdx++ {
+		for _, poolIdx := range slices.Sorted(maps.Keys(clusterSummary)) {
 			summary := clusterSummary[poolIdx]
-			if summary == nil {
-				break
+			capacity, drives, sets := "N/A", "N/A", "N/A"
+			if !summary.invalidCapacity && summary.drivesTotalUsableSpace > 0 {
+				capacity = formatDrivesUsage(summary.drivesUsedSpace, summary.drivesTotalUsableSpace)
 			}
-			totalSize := summary.drivesTotalUsableSpace
-			usedCurrent := summary.drivesTotalUsableSpace - summary.drivesTotalFreeSpace
-			var capacity string
-			if totalSize > 0 {
-				capacity = fmt.Sprintf("%.1f%% (total: %s)", 100*float64(usedCurrent)/float64(totalSize), humanize.IBytes(totalSize))
-			}
-
 			if summary.drivesPerSet > 0 {
+				drives = strconv.Itoa(summary.drivesPerSet)
 				printSummary = true
 			}
-
-			cellText = append(cellText, []string{
-				humanize.Ordinal(poolIdx + 1),
-				capacity,
-				strconv.Itoa(summary.drivesPerSet),
-				strconv.Itoa(summary.setsCount),
-			})
+			if summary.setsCount > 0 {
+				sets = strconv.Itoa(summary.setsCount)
+				printSummary = true
+			}
+			rows = append(rows, []string{humanize.Ordinal(poolIdx + 1), capacity, drives, sets})
 		}
 
 		if printSummary {
-			e := tbl.PopulateTable(&builder, cellText)
+			var builder strings.Builder
+			e := newPoolTable(len(rows)).PopulateTable(&builder, rows)
 			fatalIf(probe.NewError(e), "unable to populate the table")
 
 			msg += builder.String() + "\n"
