@@ -45,6 +45,22 @@ import (
 	checkv1 "gopkg.in/check.v1"
 )
 
+func TestMirrorEmptyPath(t *testing.T) {
+	// Without cgo, the macOS memory probe uses vm_stat. It is optional
+	// for scheduling, including in a minimal job environment.
+	src, dst := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "item"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := runCLI(t, "", []string{"PATH="}, "mirror", src, dst)
+	if r.exitCode != 0 {
+		t.Fatalf("exit=%d stdout=%s stderr=%s", r.exitCode, r.stdout, r.stderr)
+	}
+	if data, err := os.ReadFile(filepath.Join(dst, "item")); err != nil || string(data) != "payload" {
+		t.Fatalf("copied %q, err=%v", data, err)
+	}
+}
+
 func TestMirrorDefersWorkersAndStatusUntilExecution(t *testing.T) {
 	job := newMirrorJob("source", "target", mirrorOptions{maxWorkers: 1, isSummary: true})
 	defer job.parallel.stopAndWait()

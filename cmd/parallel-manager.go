@@ -248,30 +248,22 @@ func cgroupLimit(limitFile string) (limit uint64) {
 	return limit
 }
 
-func availableMemory() (available uint64) {
-	available = 4 << 30 // Default to 4 GiB when we can't find the limits.
-
+func availableMemory() uint64 {
 	if runtime.GOOS == "linux" {
-		available = cgroupLimit(cgroupLimitFile)
-
-		// No limit set, It's the highest positive signed 64-bit
-		// integer (2^63-1), rounded down to multiples of 4096 (2^12),
-		// the most common page size on x86 systems - for cgroup_limits.
-		if available != 9223372036854771712 {
-			// This means cgroup memory limit is configured.
-			return
-		} // no-limit set proceed to set the limits based on virtual memory.
-
-	} // for all other platforms limits are based on virtual memory.
-
-	memStats, _ := mem.VirtualMemory()
-	if memStats.Available > 0 {
-		available = memStats.Available
+		// Ignore the cgroup no-limit sentinel (MaxInt64 rounded down
+		// to the page size) when falling back to host memory.
+		if limit := cgroupLimit(cgroupLimitFile); limit != 9223372036854771712 {
+			return limit
+		}
 	}
 
-	// Always use 50% of available memory.
-	available = available / 2
-	return
+	// Probing host memory can fail, e.g. when vm_stat is missing from
+	// PATH on macOS. Use half of the default 4 GiB in that case.
+	available := uint64(4 << 30)
+	if stats, err := mem.VirtualMemory(); err == nil && stats != nil && stats.Available > 0 {
+		available = stats.Available
+	}
+	return available / 2
 }
 
 // newParallelManager prepares a task queue. startWorkers is called once when the job begins.
