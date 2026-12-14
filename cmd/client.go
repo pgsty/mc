@@ -127,6 +127,7 @@ type ListOptions struct {
 // CopyOptions holds options for copying operation
 type CopyOptions struct {
 	mirrorReplay     *mirrorWrite
+	ifNotExists      bool
 	mirrorLocal      *mirrorPublication
 	versionID        string
 	size             int64

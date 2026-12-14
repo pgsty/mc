@@ -94,7 +94,7 @@ EXAMPLES:
      {{.Prompt}} {{.HelpName}} --enc-c "mysilo/mybucket/object=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDA" path-to/object mysilo/mybucket/object
 
   5. Put an object to Silo/MinIO storage using sse-kms encryption
-     {{.Prompt}} {{.HelpName}} --enc-kms path-to/object mysilo/mybucket/object
+     {{.Prompt}} {{.HelpName}} --enc-kms "mysilo/mybucket=key-name" path-to/object mysilo/mybucket/object
 
   6. Put an object to Silo/MinIO storage and assign REDUCED_REDUNDANCY storage-class to the uploaded object.
       {{.Prompt}} {{.HelpName}} --storage-class REDUCED_REDUNDANCY myobject.txt mysilo/mybucket

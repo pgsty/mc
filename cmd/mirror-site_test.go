@@ -23,11 +23,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/minio/mc/pkg/probe"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/notification"
 )
 
 func TestMirrorSitePreflight(t *testing.T) {
@@ -252,5 +255,47 @@ func TestMirrorBucketRecreated(t *testing.T) {
 	j.bucketReady("archive", rule)
 	if j.bucketState("/archive/key").md5 || !j.bucketState("/other/key").blocked {
 		t.Fatal("overrode explicit checksum or unblocked the wrong bucket")
+	}
+}
+
+func TestMirrorLiveDefaultRetention(t *testing.T) {
+	// Both sites were locked without a default during the bucket pass.
+	// The source gained a rule before the first live object arrived.
+	old := loadMcConfig
+	loadMcConfig = func() (*configV10, *probe.Error) { return &configV10{}, nil }
+	t.Cleanup(func() { loadMcConfig = old })
+	t.Setenv("MC_REGION", "us-east-1")
+
+	var unexpected atomic.Int32
+	endpoint := func(alias, rule string) *ClientContent {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || strings.TrimSuffix(r.URL.Path, "/") != "/archive" || !r.URL.Query().Has("object-lock") {
+				unexpected.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			fmt.Fprintf(w, "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>%s</ObjectLockConfiguration>", rule)
+		}))
+		t.Cleanup(server.Close)
+		t.Setenv("MC_HOST_"+alias, "http://access:secret@"+strings.TrimPrefix(server.URL, "http://"))
+		return &ClientContent{URL: *newClientURL(server.URL + "/archive/key")}
+	}
+	u := URLs{
+		SourceAlias: "fromsite", TargetAlias: "tosite",
+		SourceContent: endpoint("fromsite", "<Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>2</Days></DefaultRetention></Rule>"),
+		TargetContent: endpoint("tosite", ""),
+	}
+	parallel := newParallelManager(make(chan URLs, 1), 1)
+	status := NewQuietStatus(parallel)
+	defer status.(*QuietStatus).Stat()
+	job := &mirrorJob{
+		sourceURL: u.SourceAlias, targetURL: u.TargetAlias, status: status,
+		opts:         mirrorOptions{isWatch: true, isSummary: true, preserveBuckets: true},
+		bucketStates: make(map[string]mirrorBucketState),
+	}
+	job.bucketReady("archive", mirrorBucketLock{enabled: true})
+	out := job.doMirror(t.Context(), u, EventInfo{Type: notification.ObjectCreatedPut}, "/archive/key", nil)
+	if out.Error == nil || !strings.Contains(out.Error.ToGoError().Error(), "different default retention") || unexpected.Load() != 0 {
+		t.Fatalf("live copy after retention change: error=%v unexpected requests=%d", out.Error, unexpected.Load())
 	}
 }

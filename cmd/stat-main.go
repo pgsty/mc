@@ -53,7 +53,7 @@ var (
 		},
 		cli.BoolFlag{
 			Name:  "no-list",
-			Usage: "disable all LIST operations for stat",
+			Usage: "stat only the exact object, without listing prefix matches. --rewind still lists versions",
 		},
 	}
 )
@@ -96,8 +96,11 @@ EXAMPLES:
   6. Stat a specific object version.
      {{.Prompt}} {{.HelpName}} --version-id "CL3sWgdSN2pNntSf6UnZAuh2kcu8E8si" s3/personal-docs/2018-account_report.docx
 
-  7. Stat all objects versions recursively created before 1st January 2020.
+  7. Stat all object versions created before 1 January 2020.
      {{.Prompt}} {{.HelpName}} --versions --rewind 2020.01.01T00:00 s3/personal-docs/
+
+  8. Stat one object at a point in time without matching other keys sharing its prefix.
+     {{.Prompt}} {{.HelpName}} --no-list --rewind 2020.01.01T00:00 s3/personal-docs/report.pdf
 `,
 }
 

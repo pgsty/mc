@@ -98,8 +98,9 @@ func (s *mirrorSite) remove(ctx context.Context, bucket string, live bool) *prob
 // setup closed even when --skip-errors lets the watch continue. A default
 // retention rule needs a checksum only on its own bucket.
 type mirrorBucketState struct {
-	blocked bool
-	md5     bool
+	lockedBucket string
+	blocked      bool
+	md5          bool
 }
 
 var errMirrorBucketLock = errors.New("cannot mirror objects before bucket lock configuration is verified")
@@ -163,9 +164,32 @@ func (lock mirrorBucketLock) ensure(ctx context.Context, dst Client, existing bo
 // Replace (never merge) the state of an earlier incarnation of this name.
 func (mj *mirrorJob) bucketReady(bucket string, actual mirrorBucketLock) {
 	delete(mj.bucketStates, bucket)
-	if actual.mode != "" && !mj.opts.checksum.IsSet() {
-		mj.bucketStates[bucket] = mirrorBucketState{md5: true}
+	if actual.enabled {
+		mj.bucketStates[bucket] = mirrorBucketState{
+			lockedBucket: bucket,
+			md5:          actual.mode != "" && !mj.opts.checksum.IsSet(),
+		}
 	}
+}
+
+// Default retention can change without another bucket creation event.
+// Check both sites on each live copy into a locked bucket. An object
+// notification must never change an existing destination rule.
+func (mj *mirrorJob) liveBucketMD5(ctx context.Context, bucket string) (bool, *probe.Error) {
+	src, err := newClient(path.Join(mj.sourceURL, bucket))
+	if err != nil {
+		return false, err
+	}
+	lock, err := readMirrorBucketLock(ctx, src)
+	if err != nil {
+		return false, err
+	}
+	dst, err := newClient(path.Join(mj.targetURL, bucket))
+	if err != nil {
+		return false, err
+	}
+	actual, err := lock.ensure(ctx, dst, true)
+	return actual.mode != "" && !mj.opts.checksum.IsSet(), err
 }
 
 // An echoed creation is a barrier too, but never authorizes a mutation.

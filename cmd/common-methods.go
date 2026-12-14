@@ -411,11 +411,15 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 	// A known collision can go straight to GET without a preliminary HEAD.
 	multipart := canCopy && sourceURL.Type == objectStorage &&
 		useMultipartCopy(length, uploadOpts.urls.DisableMultipart)
+	// Only a destination HEAD can advertise conditional CopyObject.
+	// Read it before any subsequent source HEAD changes the probe result.
+	// Older SILO versions honor the condition on PUT and completion only.
+	requirePUT := uploadOpts.ifNotExists && sourceURL.Type == objectStorage && !supportsConditionalCopy(ctx)
 	// A pre-origin client always reflects Copy notifications. A user
 	// copying an existing replica still needs forwarding. Use the legacy
 	// PUT convention on this ambiguous path so an old peer also stops.
 	needsStream := func(src *ClientContent) bool {
-		return replay != nil && src.mirrorOrigin() != "" ||
+		return requirePUT || replay != nil && src.mirrorOrigin() != "" ||
 			needsMetadataStream(copySourceHeaders(src)) || needsMetadataStream(target.UserMetadata)
 	}
 	if canCopy && !multipart && needsStream(source) {
@@ -465,6 +469,7 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		sourcePath := mirrorKey(sourceURL, sourceURL.Path)
 		opts := CopyOptions{
 			mirrorReplay:     replay,
+			ifNotExists:      uploadOpts.ifNotExists,
 			mirrorLocal:      uploadOpts.mirrorLocal,
 			srcSSE:           srcSSE,
 			tgtSSE:           tgtSSE,

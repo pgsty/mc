@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"os"
@@ -47,6 +48,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/pgsty/silo-pkg/v3/console"
+	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/wildcard"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -199,14 +201,16 @@ NOTES:
   creation and deletion. Prefix-only grants do not cover these operations.
   For whole-site --preserve, allow reading bucket lock settings. Existing target
   buckets must support the source lock and match any source default retention.
+  Live copies into locked buckets recheck the rules on both sites. If they
+  differ, reconcile the rules and rerun the mirror to copy skipped objects.
   Older servers may miss user copies or add versions, especially in mixed deployments.
   Retrying a local download reclaims abandoned, marked staging files in visited directories and copies the object again.
   A .mcli-replace-<UUID> directory that is empty or contains only an empty restore-target marker is left in place.
   Older clients left unmarked UUID-named files. Confirm their origin before removing them manually.
   With --remove, object copies and removals wait for both object listings to finish.
   A target-only object is kept if the source S3 key still exists or cannot be checked.
-  Without --overwrite, mirror protects new uploads with a conditional PUT. Server-side
-  copies and previews check the exact destination key with HEAD.
+  Without --overwrite, mirror sends a creation condition on uploads and server-side
+  copies. Copies and previews also check the exact destination key with HEAD.
   A filename conflict with an excluded local backup is reported as an error.
   A local lost+found directory that cannot be read is skipped. This also protects a destination
   lost+found and skips source objects that would be copied into it.
@@ -742,6 +746,9 @@ func (mj *mirrorJob) doMirrorWatch(ctx context.Context, tgtSSE encrypt.ServerSid
 		return mj.mirrorLockEvent(ctx, sURLs, event)
 	}
 	if !mj.opts.isOverwrite && !mj.opts.activeActive {
+		if sURLs.TargetContent.URL.Type == objectStorage && sURLs.SourceAlias == sURLs.TargetAlias {
+			ctx = probeCopyCondition(ctx)
+		}
 		if err := mj.checkCreateTarget(ctx, sURLs, tgtSSE, true); err != nil {
 			return sURLs.WithError(err)
 		}
@@ -787,10 +794,10 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 	}
 	length := sURLs.SourceContent.Size
 	createOnly := targetURL.Type == objectStorage && (!mj.opts.isOverwrite && !mj.opts.activeActive || sURLs.MirrorCreateOnly)
-	// Streamed transfers can enforce absence on PUT. A same-alias COPY
-	// can reach an older server that ignores destination conditions, and
-	// a preview has no PUT. Watch events already checked the target above.
+	// Keep the exact check for older servers that ignore COPY conditions
+	// and for previews that never issue a write. Watch already checked it.
 	if createOnly && event.Type == "" && (sourceAlias == targetAlias || mj.opts.isFake) {
+		ctx = probeCopyCondition(ctx)
 		sse := getSSE(targetAlias+targetURL.Path, mj.opts.encKeyDB[targetAlias])
 		if err := mj.checkCreateTarget(ctx, sURLs, sse, false); err != nil {
 			return sURLs.WithError(err)
@@ -855,6 +862,13 @@ func (mj *mirrorJob) doMirror(ctx context.Context, sURLs URLs, event EventInfo, 
 
 	var replay *mirrorWrite
 	transfer := func() URLs {
+		if state.lockedBucket != "" && event.Type != "" {
+			md5, err := mj.liveBucketMD5(ctx, state.lockedBucket)
+			if err != nil {
+				return sURLs.WithError(err)
+			}
+			sURLs.MD5 = mj.opts.md5 || md5
+		}
 		// A retry must not acknowledge the source of a failed attempt.
 		if mj.opts.activeActive && sourceURL.Type == objectStorage && targetURL.Type == objectStorage {
 			replay = &mirrorWrite{}
@@ -985,7 +999,7 @@ func (mj *mirrorJob) monitorMirrorStatus(cancel context.CancelFunc) (errDuringMi
 				errDuringMirror = true
 				// Keep processing permission failures, including unreadable local
 				// files, without restarting an entire watch scan on every failure.
-				if !mj.opts.skipErrors && !permissionDenied && sURLs.ErrorCond != differInLocalName {
+				if errors.Is(cause, errMirrorStreamEnded) || (!mj.opts.skipErrors && !permissionDenied && sURLs.ErrorCond != differInLocalName) {
 					cancel()
 					cancelInProgress = true
 				}
@@ -1537,7 +1551,19 @@ func (mj *mirrorJob) watchMirror(ctx context.Context) {
 	}
 }
 
+// Restarting a stream also interrupts events from healthy peers. A new
+// inventory can reconcile missing deletes and changed values only for
+// a one-way mirror explicitly allowed to remove and overwrite objects.
+func (mj *mirrorJob) rescanOnPeerLoss() bool {
+	return mj.opts.isWatch && mj.opts.isRemove && mj.opts.isOverwrite &&
+		!mj.opts.activeActive && !mj.opts.isFake &&
+		mj.sourceRoot.Type == objectStorage && mj.targetRoot.Type == objectStorage
+}
+
 func (mj *mirrorJob) watchURL(ctx context.Context, sourceClient Client) *probe.Error {
+	if mj.rescanOnPeerLoss() {
+		ctx = context.WithValue(ctx, mirrorRescanKey{}, true)
+	}
 	return mj.watcher.Join(ctx, sourceClient, true)
 }
 
@@ -2026,7 +2052,25 @@ func checkMissingBucketDir(root, bucket string) error {
 	return err
 }
 
-func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, encKeyDB map[string][]prefixSSEPair) bool {
+// Retry a transient failure to re-subscribe after a running mirror lost
+// its stream. Keep the first preflight and permanent failures fatal.
+func retryMirrorListen(restarting bool, err error) bool {
+	if !restarting || err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		switch resp.StatusCode {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || xnet.IsNetworkOrHostDown(err, false)
+}
+
+func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, encKeyDB map[string][]prefixSSEPair, restarting bool) bool {
 	// Parse metadata.
 	userMetadata := make(map[string]string)
 	if cli.String("attr") != "" {
@@ -2160,8 +2204,8 @@ func runMirror(ctx context.Context, srcURL, dstURL string, cli *cli.Context, enc
 			if ctx.Err() != nil {
 				return false
 			}
-			if mj.opts.activeActive {
-				errorIf(err, "Failed to start monitoring.. retrying")
+			if mj.opts.activeActive || (mj.sourceRoot.Type == objectStorage && retryMirrorListen(restarting, err.ToGoError())) {
+				errorIf(err, "Failed to start monitoring, retrying")
 				return true
 			}
 			fatalIf(err, "Failed to start monitoring.")
@@ -2303,13 +2347,15 @@ func mainMirror(cliCtx *cli.Context) (result error) {
 	}
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	restarting := false
 	for {
 		select {
 		case <-ctx.Done():
 			return exitStatus(globalErrorExitStatus)
 		default:
-			errorDetected := runMirror(ctx, srcURL, tgtURL, cliCtx, encKeyDB)
+			errorDetected := runMirror(ctx, srcURL, tgtURL, cliCtx, encKeyDB, restarting)
 			if cliCtx.Bool("watch") || cliCtx.Bool("multi-master") || cliCtx.Bool("active-active") {
+				restarting = true
 				mirrorRestarts.Inc()
 				select {
 				case <-ctx.Done():

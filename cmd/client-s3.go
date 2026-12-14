@@ -263,7 +263,7 @@ func newFactory() func(config *Config) (Client, *probe.Error) {
 				Secure:          settings.key.secure,
 				Region:          settings.key.region,
 				BucketLookup:    settings.key.lookup,
-				Transport:       listenTransport{transport},
+				Transport:       listenTransport{copyUploadTransport{transport}},
 				TrailingHeaders: settings.key.trailingHeaders,
 			}
 
@@ -372,17 +372,20 @@ func (c *S3Client) AddNotificationConfig(ctx context.Context, arn string, events
 	return nil
 }
 
-// RemoveNotificationConfig - Remove bucket notification
-func (c *S3Client) RemoveNotificationConfig(ctx context.Context, arn, event, prefix, suffix string) *probe.Error {
+func (c *S3Client) removeAllBucketNotifications(ctx context.Context) *probe.Error {
 	bucket, _ := c.url2BucketAndObject()
-	// Remove all notification configs if arn is empty
-	if arn == "" {
-		if err := c.api.RemoveAllBucketNotification(ctx, bucket); err != nil {
-			return probe.NewError(err)
-		}
-		return nil
+	if err := c.api.RemoveAllBucketNotification(ctx, bucket); err != nil {
+		return probe.NewError(err)
 	}
+	return nil
+}
 
+// RemoveNotificationConfig removes notifications for the specified ARN.
+func (c *S3Client) RemoveNotificationConfig(ctx context.Context, arn, event, prefix, suffix string) *probe.Error {
+	if arn == "" {
+		return errInvalidArgument()
+	}
+	bucket, _ := c.url2BucketAndObject()
 	mb, e := c.api.GetBucketNotification(ctx, bucket)
 	if e != nil {
 		return probe.NewError(e)
@@ -856,7 +859,30 @@ func (c *S3Client) notificationToEventsInfo(ninfo notification.Info) []EventInfo
 // The SDK filters empty notification heartbeats before returning records.
 // Observe success on the actual event stream, never a region lookup or a
 // different request using the same cached client.
-type listenReadyKey struct{}
+type (
+	listenReadyKey  struct{}
+	mirrorRescanKey struct{}
+)
+
+const (
+	mirrorRescanHeader = "X-Silo-Mirror-Rescan"
+	mirrorRescanPeer   = "peer-v1"
+)
+
+var errMirrorStreamEnded = errors.New("source notification stream ended, resubscribing and rescanning")
+
+// The SDK silently reconnects on a clean EOF. An opted-in SILO server
+// ends this stream when a peer subscription is lost. The new subscription
+// must be followed by another inventory to catch writes during the gap.
+type mirrorListenBody struct{ io.ReadCloser }
+
+func (b mirrorListenBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		return n, errMirrorStreamEnded
+	}
+	return n, err
+}
 
 type listenTransport struct{ http.RoundTripper }
 
@@ -875,10 +901,17 @@ func (tr listenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// their first response with a notification or the next regular ping.
 	req = req.Clone(req.Context())
 	req.Header.Set("X-Silo-Mirror-Listen", "ready-v1")
+	rescan, _ := req.Context().Value(mirrorRescanKey{}).(bool)
+	if rescan {
+		req.Header.Set(mirrorRescanHeader, mirrorRescanPeer)
+	}
 	resp, err := tr.RoundTripper.RoundTrip(req)
 	if err == nil && resp.StatusCode == http.StatusOK {
 		media, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
 		if strings.EqualFold(strings.TrimSpace(media), "text/event-stream") {
+			if rescan && resp.Header.Get(mirrorRescanHeader) == mirrorRescanPeer {
+				resp.Body = mirrorListenBody{resp.Body}
+			}
 			notify()
 		}
 	}
@@ -1072,12 +1105,15 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 
 	tokens := splitStr(source, string(c.targetURL.Separator), 3)
 
-	// Source object
 	srcOpts := minio.CopySrcOptions{
-		Bucket:     tokens[1],
-		Object:     tokens[2],
-		Encryption: opts.srcSSE,
-		VersionID:  opts.versionID,
+		Bucket:    tokens[1],
+		Object:    tokens[2],
+		VersionID: opts.versionID,
+	}
+	// Only SSE-C needs source headers. The SDK would otherwise marshal
+	// SSE-S3 or KMS as destination headers, even on UploadPartCopy.
+	if opts.srcSSE != nil && opts.srcSSE.Type() == encrypt.SSEC {
+		srcOpts.Encryption = opts.srcSSE
 	}
 
 	destOpts := minio.CopyDestOptions{
@@ -1121,12 +1157,16 @@ func (c *S3Client) Copy(ctx context.Context, source string, opts CopyOptions, pr
 	if e != nil {
 		return probe.NewError(e)
 	}
-	if useMultipartCopy(opts.size, opts.disableMultipart) {
+	multipart := useMultipartCopy(opts.size, opts.disableMultipart)
+	if opts.ifNotExists {
+		destOpts.Encryption = publishHeaders{sse: opts.tgtSSE, singleCopy: !multipart}
+	}
+	if multipart {
 		// ComposeObject's internal HEAD omits tag values and strips user
 		// header prefixes. Always use the complete set supplied by the caller.
 		destOpts.ReplaceMetadata = true
 		destOpts.ReplaceTags = true
-		_, e = api.ComposeObject(ctx, destOpts, srcOpts)
+		e = composeObject(ctx, api, destOpts, srcOpts)
 	} else {
 		_, e = api.CopyObject(ctx, destOpts, srcOpts)
 	}
@@ -1276,8 +1316,7 @@ func (c *S3Client) Put(ctx context.Context, reader io.Reader, size int64, progre
 	}
 
 	if putOpts.ifNotExists {
-		// Only supported in newer MinIO releases.
-		opts.SetMatchETagExcept("*")
+		opts.ServerSideEncryption = publishHeaders{sse: putOpts.sse}
 	}
 
 	api, e := c.writeAPI(ctx, bucket, putOpts.mirrorReplay)
