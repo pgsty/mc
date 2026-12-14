@@ -169,7 +169,7 @@ func (qs *QuietStatus) completedStat() accountStat {
 	if qs.attempted {
 		qs.Set(qs.copiedBytes)
 	}
-	return qs.accounter.Stat()
+	return qs.Stat()
 }
 
 // Finish reports the size of the successful transfers.
