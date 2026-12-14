@@ -20,11 +20,14 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/minio/minio-go/v7/pkg/notification"
@@ -229,5 +232,158 @@ func TestMirrorDryRunRespectsOverwrite(t *testing.T) {
 		if actions != 1 || skipped != 2 {
 			t.Fatalf("expected one copy and two overwrite diagnostics: %s", r.stdout)
 		}
+	}
+}
+
+func TestMirrorSiteRemovalReports(t *testing.T) {
+	// Both modes must inventory the same versions. The delete response
+	// reverses them and identifies the marker only by its key and ID.
+	for _, tc := range []struct {
+		name                                                  string
+		dry, text, summary, empty, rejectObject, rejectBucket bool
+	}{
+		{name: "preview", dry: true},
+		{name: "removed"},
+		{name: "preview text", dry: true, text: true},
+		{name: "removed text", text: true},
+		{name: "preview empty", dry: true, empty: true},
+		{name: "removed empty", empty: true},
+		{name: "preview summary", dry: true, summary: true},
+		{name: "removed summary", summary: true},
+		{name: "object failure", rejectObject: true},
+		{name: "bucket failure", rejectBucket: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lists, batches, buckets atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/":
+					io.WriteString(w, "<ListAllMyBucketsResult><Buckets>")
+					if buckets.Load() == 0 || tc.rejectBucket {
+						io.WriteString(w, "<Bucket><Name>archive</Name></Bucket>")
+					}
+					io.WriteString(w, "</Buckets></ListAllMyBucketsResult>")
+				case r.Method == http.MethodGet && r.URL.Path == "/archive/" && r.URL.Query().Has("versions"):
+					lists.Add(1)
+					io.WriteString(w, "<ListVersionsResult>")
+					if !tc.empty {
+						io.WriteString(w, `<DeleteMarker><Key>dir//old</Key><VersionId>v2</VersionId><IsLatest>true</IsLatest></DeleteMarker>
+							<Version><Key>dir//old</Key><VersionId>v1</VersionId><Size>4</Size></Version>
+							<Version><Key>folder/</Key><VersionId>null</VersionId><IsLatest>true</IsLatest></Version>`)
+					}
+					io.WriteString(w, "</ListVersionsResult>")
+				case r.Method == http.MethodPost && r.URL.Path == "/archive/" && r.URL.Query().Has("delete"):
+					batches.Add(1)
+					var request struct {
+						Keys []string `xml:"Object>Key"`
+						IDs  []string `xml:"Object>VersionId"`
+					}
+					if err := xml.NewDecoder(r.Body).Decode(&request); err != nil ||
+						!slices.Equal(request.Keys, []string{"dir//old", "dir//old", "folder/"}) ||
+						!slices.Equal(request.IDs, []string{"v2", "v1", "null"}) {
+						t.Errorf("unexpected removal: %+v, %v", request, err)
+					}
+					io.WriteString(w, `<DeleteResult><Deleted><Key>folder/</Key><VersionId>null</VersionId></Deleted>`)
+					if tc.rejectObject {
+						io.WriteString(w, `<Error><Key>dir//old</Key><VersionId>v1</VersionId><Code>AccessDenied</Code><Message>protected</Message></Error>`)
+					} else {
+						io.WriteString(w, `<Deleted><Key>dir//old</Key><VersionId>v1</VersionId></Deleted>`)
+					}
+					io.WriteString(w, `<Deleted><Key>dir//old</Key><VersionId>v2</VersionId></Deleted></DeleteResult>`)
+				case r.Method == http.MethodDelete && r.URL.Path == "/archive/":
+					buckets.Add(1)
+					if tc.rejectBucket {
+						w.WriteHeader(http.StatusForbidden)
+						io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>protected</Message></Error>")
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					// Re-listing current keys after planning the entire bucket
+					// would report folder/ twice.
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			args := []string{"--no-color"}
+			if !tc.text {
+				args = append(args, "--json")
+			}
+			args = append(args, "mirror", "--remove")
+			if tc.dry {
+				args = append(args, "--dry-run")
+			}
+			if tc.summary {
+				args = append(args, "--summary")
+			}
+			r := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(args, t.TempDir(), "b4/")...)
+			failed := tc.rejectBucket || tc.rejectObject
+			var wantBatches, wantBuckets int32
+			if !tc.dry && !tc.empty {
+				wantBatches = 1
+			}
+			if !tc.dry && !tc.rejectObject {
+				wantBuckets = 1
+			}
+			if (r.exitCode == 0) == failed || lists.Load() != 1 || batches.Load() != wantBatches || buckets.Load() != wantBuckets {
+				t.Fatalf("exit=%d lists=%d batches=%d buckets=%d stdout=%s stderr=%s", r.exitCode, lists.Load(), batches.Load(), buckets.Load(), r.stdout, r.stderr)
+			}
+			if tc.text {
+				verb := "Removed "
+				if tc.dry {
+					verb = "DRYRUN: Removing "
+				}
+				for _, target := range []string{"delete marker `b4/archive/dir//old` (versionId=v2)", "`b4/archive/dir//old` (versionId=v1)", "`b4/archive/folder/` (versionId=null)", "bucket `b4/archive`"} {
+					if bytes.Count(r.stdout, []byte(verb+target)) != 1 {
+						t.Errorf("missing or repeated %q: %s", verb+target, r.stdout)
+					}
+				}
+				return
+			}
+			lines := bytes.Split(bytes.TrimSpace(r.stdout), []byte("\n"))
+			if !failed {
+				var stat accountStat
+				if json.Unmarshal(lines[len(lines)-1], &stat) != nil || stat.Status != "success" || stat.DryRun != tc.dry || stat.Transferred != 0 || stat.Total != 0 {
+					t.Fatalf("unexpected summary: %s", r.stdout)
+				}
+				lines = lines[:len(lines)-1]
+			} else if !bytes.Contains(lines[len(lines)-1], []byte(`"status":"error"`)) {
+				t.Fatalf("missing removal error: %s", r.stdout)
+			} else {
+				lines = lines[:len(lines)-1]
+			}
+			want := map[string]string{}
+			if !tc.summary {
+				if !failed {
+					want[""] = "b4/archive"
+				}
+				if !tc.empty {
+					want["v2"], want["null"] = "b4/archive/dir//old", "b4/archive/folder/"
+					if !tc.rejectObject {
+						want["v1"] = "b4/archive/dir//old"
+					}
+				}
+			}
+			for i, line := range lines {
+				var msg mirrorMessage
+				if json.Unmarshal(line, &msg) != nil || msg.Status != "success" || msg.DryRun != tc.dry ||
+					(msg.Action == "remove") != tc.dry || msg.TotalCount != int64(i+1) || msg.Target == "" ||
+					msg.Target != want[msg.VersionID] || msg.IsDeleteMarker != (msg.VersionID == "v2") {
+					t.Fatalf("unexpected action: %s", r.stdout)
+				}
+				if msg.VersionID == "" {
+					if msg.EventType != notification.BucketRemovedAll || i != len(lines)-1 {
+						t.Fatalf("expected bucket removal last: %s", r.stdout)
+					}
+				} else if msg.EventType != notification.ObjectRemovedDelete {
+					t.Fatalf("unexpected event: %s", line)
+				}
+				delete(want, msg.VersionID)
+			}
+			if len(want) != 0 {
+				t.Errorf("missing removals %v: %s", want, r.stdout)
+			}
+		})
 	}
 }

@@ -1430,6 +1430,9 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 		folder      bool
 		shared      bool
 		denyListing bool
+		unsupported bool
+		noVersionID bool
+		markerOnly  bool
 		denyConfig  bool
 		wantRemove  bool
 	}{
@@ -1443,6 +1446,9 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 		{name: "unknown status", configXML: "<Status>Unknown</Status>"},
 		{name: "unreadable config", denyConfig: true},
 		{name: "listing error", denyListing: true},
+		{name: "version listing unsupported", unsupported: true},
+		{name: "missing version ID", noVersionID: true},
+		{name: "excluded marker after versions", markerOnly: true, configXML: "<Status>Enabled</Status>", wantRemove: true},
 		{name: "ordinary removal without versioning permission", shared: true, denyConfig: true, wantRemove: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1458,6 +1464,15 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 					_, _ = io.WriteString(w, "<ListAllMyBucketsResult><Buckets><Bucket><Name>backup</Name></Bucket></Buckets></ListAllMyBucketsResult>")
 				case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
 					versionLists.Add(1)
+					if tc.unsupported {
+						w.WriteHeader(http.StatusNotImplemented)
+						io.WriteString(w, "<Error><Code>NotImplemented</Code></Error>")
+						return
+					}
+					if tc.noVersionID {
+						io.WriteString(w, "<ListVersionsResult><Version><Key>missing-id</Key></Version></ListVersionsResult>")
+						return
+					}
 					if tc.denyListing && r.URL.Query().Get("key-marker") == "" {
 						_, _ = io.WriteString(w, "<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>mid</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker><Version><Key>early</Key><VersionId>v1</VersionId></Version></ListVersionsResult>")
 						return
@@ -1516,7 +1531,12 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, "--json", "mirror", "--remove", "--exclude", "*/keep.txt", "--exclude", "*.bak", source, "b4")
+			args := []string{"--json", "mirror", "--remove"}
+			if tc.markerOnly {
+				args = append(args, "--exclude", "backup/keep.txt")
+			} else {
+				args = append(args, "--exclude", "*/keep.txt", "--exclude", "*.bak")
+			}
 			wantLists := int32(1)
 			switch {
 			case tc.denyListing:
@@ -1524,8 +1544,22 @@ func TestMirrorOrphanBucketVersionListing(t *testing.T) {
 			case tc.shared:
 				wantLists = 0 // only orphan buckets need a version inventory
 			}
-			if (result.exitCode == 0) != tc.wantRemove || versionLists.Load() != wantLists || removed.Load() != tc.wantRemove {
-				t.Fatalf("version listing: exit=%d requests=%d removed=%t stdout=%s", result.exitCode, versionLists.Load(), removed.Load(), result.stdout)
+			for _, dry := range []bool{true, false} {
+				versionLists.Store(0)
+				flags := slices.Clone(args)
+				if dry {
+					flags = append(flags, "--dry-run")
+				}
+				result := runCLI(t, server.URL, []string{"MC_REGION=us-east-1"}, append(flags, source, "b4")...)
+				if (result.exitCode == 0) != tc.wantRemove || versionLists.Load() != wantLists || removed.Load() != (!dry && tc.wantRemove) {
+					t.Fatalf("dry=%t exit=%d requests=%d removed=%t stdout=%s", dry, result.exitCode, versionLists.Load(), removed.Load(), result.stdout)
+				}
+				if dry && bytes.Contains(result.stdout, []byte(`"action":"remove"`)) != tc.wantRemove {
+					t.Fatalf("unexpected preview: %s", result.stdout)
+				}
+				if bytes.Contains(result.stdout, []byte(`"versionId"`)) || bytes.Contains(result.stdout, []byte(`"s3:BucketRemoved:`)) {
+					t.Fatalf("reported a purge in a protected bucket: %s", result.stdout)
+				}
 			}
 		})
 	}
@@ -2726,6 +2760,8 @@ func TestMirrorBucketRemovalProof(t *testing.T) {
 		{"denied", http.StatusForbidden, http.StatusForbidden, false},
 		{"preview present", http.StatusOK, http.StatusOK, true},
 		{"preview denied", http.StatusForbidden, http.StatusForbidden, true},
+		{"preview recreated", http.StatusNotFound, http.StatusOK, true},
+		{"preview lost access", http.StatusNotFound, http.StatusForbidden, true},
 		{"recreated", http.StatusNotFound, http.StatusOK, false},
 		{"lost access", http.StatusNotFound, http.StatusForbidden, false},
 		{"gone", http.StatusNotFound, http.StatusNotFound, false},

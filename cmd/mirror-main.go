@@ -331,22 +331,25 @@ type mirrorJob struct {
 	watchTails             sync.Map // destination object path -> completion of the last queued task
 	watchNames             *mirrorNames
 	retainedBuckets        map[string]Client // populated before object workers start
+	previewedBuckets       set.StringSet     // purges already reported by the initial bucket pass
 
 	opts mirrorOptions
 }
 
 // mirrorMessage container for file mirror messages
 type mirrorMessage struct {
-	Status     string                 `json:"status"`
-	DryRun     bool                   `json:"dryRun,omitempty"`
-	Action     string                 `json:"action,omitempty"`
-	Source     string                 `json:"source"`
-	Target     string                 `json:"target"`
-	Size       int64                  `json:"size"`
-	TotalCount int64                  `json:"totalCount"`
-	TotalSize  int64                  `json:"totalSize"`
-	EventTime  string                 `json:"eventTime"`
-	EventType  notification.EventType `json:"eventType"`
+	Status         string                 `json:"status"`
+	DryRun         bool                   `json:"dryRun,omitempty"`
+	Action         string                 `json:"action,omitempty"`
+	Source         string                 `json:"source"`
+	Target         string                 `json:"target"`
+	VersionID      string                 `json:"versionId,omitempty"`
+	IsDeleteMarker bool                   `json:"isDeleteMarker,omitempty"`
+	Size           int64                  `json:"size"`
+	TotalCount     int64                  `json:"totalCount"`
+	TotalSize      int64                  `json:"totalSize"`
+	EventTime      string                 `json:"eventTime"`
+	EventType      notification.EventType `json:"eventType"`
 }
 
 // String colorized mirror message
@@ -361,15 +364,27 @@ func (m mirrorMessage) String() string {
 		}
 		return msg + "Updating " + m.Action + " on " + console.Colorize("Mirror", fmt.Sprintf("`%s`", m.Target))
 	}
-	if m.DryRun {
-		if m.Action == "remove" {
-			return msg + "DRYRUN: Removing " + console.Colorize("Removed", fmt.Sprintf("`%s`", m.Target))
+	if m.Action == "remove" || m.EventType == notification.ObjectRemovedDelete || m.EventType == notification.BucketRemovedAll {
+		if m.DryRun {
+			msg += "DRYRUN: Removing "
+		} else {
+			msg += "Removed "
 		}
+		if m.EventType == notification.BucketRemovedAll {
+			msg += "bucket "
+		} else if m.IsDeleteMarker {
+			msg += "delete marker "
+		}
+		msg += console.Colorize("Removed", fmt.Sprintf("`%s`", m.Target))
+		if m.VersionID != "" {
+			msg += fmt.Sprintf(" (versionId=%s)", m.VersionID)
+		}
+		return msg
+	}
+	if m.DryRun {
 		msg += "DRYRUN: Copying "
 	}
 	switch m.EventType {
-	case notification.ObjectRemovedDelete:
-		return msg + "Removed " + console.Colorize("Removed", fmt.Sprintf("`%s`", m.Target))
 	case notification.ObjectRemovedDeleteMarkerCreated:
 		return msg + "Removed (Delete Marker)" + console.Colorize("Removed", fmt.Sprintf("`%s`", m.Target))
 	case notification.ILMDelMarkerExpirationDelete:
@@ -429,14 +444,29 @@ func (mj *mirrorJob) checkMissingSourceBucket(ctx context.Context, bucket string
 	return nil
 }
 
+// Bucket reconciliation runs before the progress counter and workers start.
+// Count removals as operations, never as transferred bytes.
+func (mj *mirrorJob) reportBucketRemoval(msg mirrorMessage) {
+	mj.TotalObjects++
+	if mj.opts.isSummary {
+		return
+	}
+	msg.TotalCount = mj.TotalObjects
+	if mj.opts.isFake {
+		msg.DryRun, msg.Action = true, "remove"
+	}
+	printMsg(msg)
+}
+
 // An excluded version (including a delete marker) keeps its bucket. Leave
 // its current keys to the object pass. A late listing error cannot authorize
 // a partial purge.
 func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *probe.Error {
-	if err := mj.checkMissingSourceBucket(ctx, bucket); err != nil || mj.opts.isFake {
+	if err := mj.checkMissingSourceBucket(ctx, bucket); err != nil {
 		return err
 	}
-	client, err := newClient(path.Join(mj.targetURL, bucket))
+	target := path.Join(mj.targetURL, bucket)
+	client, err := newClient(target)
 	if err != nil {
 		return err
 	}
@@ -444,7 +474,10 @@ func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *pro
 	defer cancel()
 	var versions mirrorQueue
 	defer versions.close()
-	opts := ListOptions{Recursive: true, WithOlderVersions: true, WithDeleteMarkers: true, ShowDir: DirLast}
+	// A purge needs explicit version IDs. Never fall back to a listing
+	// of current keys when the server cannot return the history.
+	opts := objectListOptions(true, true, time.Time{})
+	opts.WithDeleteMarkers = true
 	for content := range client.List(ctx, opts) {
 		if content.Err != nil {
 			return content.Err
@@ -453,7 +486,7 @@ func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *pro
 			mj.retainedBuckets[bucket] = client
 			return nil
 		}
-		item := &ClientContent{URL: content.URL, VersionID: content.VersionID}
+		item := &ClientContent{URL: content.URL, VersionID: content.VersionID, IsDeleteMarker: content.IsDeleteMarker}
 		if err := versions.add(URLs{TargetContent: item}); err != nil {
 			return probe.NewError(err)
 		}
@@ -465,6 +498,26 @@ func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *pro
 	// after planning, before handing the first version to the remover.
 	if err := mj.checkMissingSourceBucket(ctx, bucket); err != nil {
 		return err
+	}
+	bucketMsg := mirrorMessage{Target: target, EventType: notification.BucketRemovedAll}
+	if mj.opts.isFake {
+		if err := versions.replay(ctx, func(u URLs) {
+			item := u.TargetContent
+			mj.reportBucketRemoval(mirrorMessage{
+				Target:         strings.TrimSuffix(mj.targetURL, "/") + item.URL.Path,
+				EventType:      notification.ObjectRemovedDelete,
+				VersionID:      item.VersionID,
+				IsDeleteMarker: item.IsDeleteMarker,
+			})
+		}); err != nil {
+			return probe.NewError(err)
+		}
+		mj.reportBucketRemoval(bucketMsg)
+		if mj.previewedBuckets == nil {
+			mj.previewedBuckets = set.NewStringSet()
+		}
+		mj.previewedBuckets.Add(bucket)
+		return nil
 	}
 	items := make(chan *ClientContent)
 	replayed := make(chan error, 1)
@@ -479,10 +532,20 @@ func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *pro
 	}()
 	var removeErr *probe.Error
 	for result := range client.Remove(ctx, false, false, false, false, items) {
-		if result.Err != nil && removeErr == nil {
-			removeErr = result.Err
-			cancel()
+		if result.Err != nil {
+			if removeErr == nil {
+				removeErr = result.Err
+				cancel()
+			}
+			continue
 		}
+		receipt := rmResultMessage(mj.targetURL, result)
+		mj.reportBucketRemoval(mirrorMessage{
+			Target:         receipt.Key,
+			EventType:      notification.ObjectRemovedDelete,
+			VersionID:      receipt.VersionID,
+			IsDeleteMarker: receipt.RemovedDeleteMarker,
+		})
 	}
 	replayErr := <-replayed
 	if removeErr != nil {
@@ -492,9 +555,14 @@ func (mj *mirrorJob) removeMirrorBucket(ctx context.Context, bucket string) *pro
 		return probe.NewError(replayErr)
 	}
 	if mj.site != nil {
-		return mj.site.remove(ctx, bucket, false)
+		err = mj.site.remove(ctx, bucket, false)
+	} else {
+		err = client.RemoveBucket(ctx, false)
 	}
-	return client.RemoveBucket(ctx, false)
+	if err == nil {
+		mj.reportBucketRemoval(bucketMsg)
+	}
+	return err
 }
 
 func (mj *mirrorJob) doDeleteBucket(ctx context.Context, sURLs URLs, event EventInfo, bucket string) URLs {
@@ -626,6 +694,9 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 		}
 	}
 	if mj.opts.isFake {
+		if err := mj.checkRetainedRemoval(ctx, &target.URL); err != nil {
+			return sURLs.WithError(err)
+		}
 		msg.Target = mirrorKey(target.URL, targetWithAlias)
 		mj.preview("remove", msg)
 		return sURLs.WithError(nil)
@@ -652,7 +723,7 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 			return sURLs.WithError(nil)
 		}
 		removed, err := removeMirrorLocal(mj.opts.localRoot, parent, target)
-		if removed {
+		if removed && !mj.opts.isSummary {
 			mj.status.PrintMsg(msg)
 		}
 		return sURLs.WithError(probe.NewError(err))
@@ -687,7 +758,7 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 			return sURLs.WithError(errInvalidArgument())
 		}
 		removed, err := dst.removeMirrorReplay(ctx, config.AppName)
-		if removed {
+		if removed && !mj.opts.isSummary {
 			mj.status.PrintMsg(msg)
 		}
 		return sURLs.WithError(probe.NewError(err))
@@ -701,7 +772,9 @@ func (mj *mirrorJob) doRemove(ctx context.Context, sURLs URLs, event EventInfo, 
 		if result.Err != nil {
 			return sURLs.WithError(result.Err)
 		}
-		mj.status.PrintMsg(msg)
+		if !mj.opts.isSummary {
+			mj.status.PrintMsg(msg)
+		}
 	}
 
 	return sURLs.WithError(nil)
@@ -1722,6 +1795,11 @@ func (mj *mirrorJob) startMirror(ctx context.Context) bool {
 	if len(mj.failedSetup) > 0 {
 		opts.failedBuckets = opts.failedBuckets.Union(mj.failedSetup)
 	}
+	// The preview left these buckets intact. Skip their current keys in
+	// this inventory only, without marking the job failed or filtering watches.
+	if len(mj.previewedBuckets) > 0 {
+		opts.failedBuckets = opts.failedBuckets.Union(mj.previewedBuckets)
+	}
 
 	if mj.sourceRoot.Type == fileSystem || mj.targetRoot.Type == fileSystem {
 		opts.scan = &mirrorScan{}
@@ -1968,6 +2046,7 @@ func (mj *mirrorJob) initStatus() {
 	} else {
 		mj.status = NewProgressStatus(mj.parallel)
 	}
+	mj.status.SetCounts(mj.TotalObjects)
 }
 
 // copyBucketPolicies - copy policies from source to dest
