@@ -89,7 +89,7 @@ test: verifiers build
 
 test-race: verifiers build
 	@echo "Running unit tests under -race"
-	@GO111MODULE=on go test -race -v --timeout 20m ./... 1>/dev/null
+	@GO111MODULE=on go test -race --timeout 20m ./...
 
 # Verify mc binary
 verify:

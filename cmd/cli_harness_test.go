@@ -74,6 +74,11 @@ func cliEnv(configDir, endpoint string, extra ...string) []string {
 		}
 		env = append(env, entry)
 	}
+	// Each CLI invocation starts a new process. Skip the race detector's
+	// one-second exit delay in helpers only, unless the caller configured it.
+	if _, ok := os.LookupEnv("GORACE"); !ok {
+		env = append(env, "GORACE=atexit_sleep_ms=0")
+	}
 	env = append(env,
 		cliHelperEnv+"=1",
 		"MC_CONFIG_DIR="+configDir,
