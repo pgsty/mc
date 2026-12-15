@@ -43,12 +43,20 @@ archives:
     format_overrides:
       - goos: windows
         formats: ["zip"]
+    # SILO pins the Linux archive hashes. Keep checkout times, build times
+    # and the build user's IDs out of the archives.
+    builds_info: { owner: root, group: root, mode: 0755, mtime: "{{ .CommitDate }}" }
     files:
-      - LICENSE
-      - NOTICE
-      - CREDITS
-      - README.md
-      - README_ZH.md
+      - src: LICENSE
+        info: &docinfo { owner: root, group: root, mode: 0644, mtime: "{{ .CommitDate }}" }
+      - src: NOTICE
+        info: *docinfo
+      - src: CREDITS
+        info: *docinfo
+      - src: README.md
+        info: *docinfo
+      - src: README_ZH.md
+        info: *docinfo
 
 checksum:
   name_template: "mcli_{{ .Env.PKG_VERSION }}_checksums.txt"

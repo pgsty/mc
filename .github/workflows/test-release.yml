@@ -105,6 +105,22 @@ jobs:
             test "$(wc -l < "mcli_${PKG_VERSION}_checksums.txt")" -eq 6
           )
 
+      - name: Check reproducible Linux archive metadata
+        run: |
+          python3 - <<'PYTHON'
+          import os, subprocess, tarfile
+
+          timestamp = int(subprocess.check_output(["git", "show", "-s", "--format=%ct", "HEAD"]))
+          for arch in ("amd64", "arm64"):
+              path = f"dist/mcli_{os.environ['PKG_VERSION']}_linux_{arch}.tar.gz"
+              with tarfile.open(path) as archive:
+                  for member in archive:
+                      mode = 0o755 if member.name == "mcli" else 0o644
+                      metadata = (member.uid, member.gid, member.uname, member.gname, member.mode, member.mtime)
+                      if metadata != (0, 0, "root", "root", mode, timestamp):
+                          raise SystemExit(f"{path}: unexpected metadata for {member.name}: {metadata}")
+          PYTHON
+
       - name: Install package validation tools
         run: |
           set -euo pipefail
