@@ -1,5 +1,43 @@
 # Changelog
 
+## RELEASE.2026-12-15T07-00-00Z — 2026-12-15
+
+The package version is `20261215070000.0.0`. Check [GitHub Releases](https://github.com/pgsty/mc/releases)
+for published builds.
+
+### Before upgrading
+
+- Review whole-site `mirror --remove` with `--dry-run`. The preview now lists
+  every version and delete marker it would purge from a destination-only
+  bucket, followed by the bucket itself. Excluded versions keep their bucket.
+  Use a fresh inventory after upgrading both SILO endpoints and mcli.
+- Reciprocal live mirrors use the source identity to avoid replaying their
+  own changes. Grant `s3:ReplicateObject` and `s3:ReplicateDelete` on the
+  destination keys, including all keys for whole-bucket operations.
+- Removing all event notifications for a bucket requires an explicit
+  unfiltered `--force`. Review scripts that previously omitted this option.
+
+### Transfers and listings
+
+- Start watch subscriptions before the initial mirror inventory. One-way
+  S3-to-S3 `mirror --watch --overwrite --remove` resumes with a fresh scan
+  after a negotiated peer interruption. Check other modes separately after
+  an interruption. Keep existing objects when a listing is inconsistent.
+- Reject overlapping removal roots and colliding copy or move destinations.
+  Keep nonempty directories out of local removal previews. Recheck the source
+  before deleting it on a move and report the bytes actually copied.
+- Preserve literal keys, version-specific metadata, tags and explicit
+  checksums across copy paths. Use conditional writes for create-only copies
+  and keep destination retention rules separate from source settings.
+- Resolve historical versions consistently for `stat`, `du`, `find`, tagging,
+  retention and legal holds. Report partial walk, restore, undo and diff
+  failures. Keep lifecycle size bounds when editing tags or prefixes.
+- Report active pools without a decommission error, handle incomplete pool
+  responses and keep decommission discovery read-only.
+- Use Go 1.27.5 and silo-pkg v3.17.4. Update x/crypto, x/net, x/sys, x/term,
+  x/text, x/mod and x/tools. Normalize archive ownership and timestamps so
+  SILO can pin the resulting Linux archives.
+
 ## RELEASE.2026-12-07T07-00-00Z — 2026-12-07
 
 Package version: `20261207070000.0.0`. Publication status and artifacts are
