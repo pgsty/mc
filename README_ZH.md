@@ -33,9 +33,11 @@
 
 ## 最新版本
 
-**[mcli 20261207070000](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-07T07-00-00Z)** · 软件包版本：`20261207070000.0.0`。
+**[mcli 20261216000000](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-16T00-00-00Z)** · 软件包版本：`20261216000000.0.0`。
 
-修复内容与脚本兼容性变化见[更新日志](CHANGELOG.md)与[发布说明](https://silo.pgsty.com/zh/release/mcli-20261207/)。
+修复内容与脚本兼容性变化见[更新日志](CHANGELOG.md)与[发布说明](https://silo.pgsty.com/zh/release/mc/20261216/)。
+
+切换任一站点前，暂停两端的 `mcli mirror` 任务。升级后按[核对清单](https://silo.pgsty.com/zh/release/mc/20261216/#upgrade)重新盘点源端与目标端，再恢复同步。
 
 ## 概述
 
@@ -141,8 +143,8 @@ mcli ls local/demo
 容器保留用户熟悉的 `mc` 入口：
 
 ```bash
-docker run --rm pgsty/mc:latest --version
-docker run --rm pgsty/mc:latest alias ls
+docker run --rm pgsty/mc:RELEASE.2026-12-16T00-00-00Z --version
+docker run --rm pgsty/mc:RELEASE.2026-12-16T00-00-00Z alias ls
 ```
 
 > [!WARNING]

@@ -33,9 +33,11 @@
 
 ## Latest release
 
-**[mcli 20261207070000](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-07T07-00-00Z)** · Package version: `20261207070000.0.0`.
+**[mcli 20261216000000](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-16T00-00-00Z)** · Package version: `20261216000000.0.0`.
 
-See the [changelog](CHANGELOG.md) and [release notes](https://silo.pgsty.com/release/mcli-20261207/) for fixes and script compatibility changes.
+See the [changelog](CHANGELOG.md) and [release notes](https://silo.pgsty.com/release/mc/20261216/) for fixes and script compatibility changes.
+
+Pause `mcli mirror` jobs at both ends before switching either site. Follow the [upgrade checklist](https://silo.pgsty.com/release/mc/20261216/#upgrade) to rebuild both inventories before resuming synchronization.
 
 ## Overview
 
@@ -151,8 +153,8 @@ mcli ls local/demo
 The container retains the familiar `mc` entrypoint:
 
 ```bash
-docker run --rm pgsty/mc:latest --version
-docker run --rm pgsty/mc:latest alias ls
+docker run --rm pgsty/mc:RELEASE.2026-12-16T00-00-00Z --version
+docker run --rm pgsty/mc:RELEASE.2026-12-16T00-00-00Z alias ls
 ```
 
 > [!WARNING]
