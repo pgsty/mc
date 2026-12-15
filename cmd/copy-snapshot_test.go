@@ -292,13 +292,18 @@ func TestMoveSourceGuard(t *testing.T) {
 	}
 }
 
-func TestMoveLocalSourceReplacedDuringUpload(t *testing.T) {
+func TestMoveLocalSourceChangedDuringUpload(t *testing.T) {
 	dir := t.TempDir()
 	src, next := filepath.Join(dir, "original"), filepath.Join(dir, "next")
 	if err := os.WriteFile(src, []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(next, []byte("new"), 0o600); err != nil {
+	want := "new"
+	if runtime.GOOS == "windows" {
+		// Windows disallows replacing the open source. A concurrent writer
+		// can still change it, even on filesystems with coarse timestamps.
+		want = "new content"
+	} else if err := os.WriteFile(next, []byte(want), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -308,7 +313,13 @@ func TestMoveLocalSourceReplacedDuringUpload(t *testing.T) {
 		case r.Method == "HEAD" && r.URL.Path == "/target/":
 		case r.Method == "PUT" && r.URL.Path == "/target/original":
 			io.Copy(io.Discard, r.Body)
-			if err := os.Rename(next, src); err != nil {
+			var err error
+			if runtime.GOOS == "windows" {
+				err = os.WriteFile(src, []byte(want), 0o600)
+			} else {
+				err = os.Rename(next, src)
+			}
+			if err != nil {
 				t.Error(err)
 			}
 		default:
@@ -318,7 +329,7 @@ func TestMoveLocalSourceReplacedDuringUpload(t *testing.T) {
 	}))
 	defer srv.Close()
 	r := runCLI(t, srv.URL, []string{"MC_REGION=us-east-1"}, "--json", "mv", src, "b4/target/")
-	if data, err := os.ReadFile(src); r.exitCode != 1 || err != nil || string(data) != "new" || bytes.Contains(r.stdout, []byte(`"status":"success"`)) {
+	if data, err := os.ReadFile(src); r.exitCode != 1 || err != nil || string(data) != want || bytes.Contains(r.stdout, []byte(`"status":"success"`)) {
 		t.Fatalf("exit=%d source=%q err=%v stdout=%s stderr=%s", r.exitCode, data, err, r.stdout, r.stderr)
 	}
 }
