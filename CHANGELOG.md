@@ -1,8 +1,8 @@
 # Changelog
 
-## RELEASE.2026-12-15T07-00-00Z — 2026-12-15
+## RELEASE.2026-12-16T00-00-00Z — 2026-12-16
 
-The package version is `20261215070000.0.0`. Check [GitHub Releases](https://github.com/pgsty/mc/releases)
+The package version is `20261216000000.0.0`. Check [GitHub Releases](https://github.com/pgsty/mc/releases)
 for published builds.
 
 ### Before upgrading
@@ -34,7 +34,7 @@ for published builds.
   failures. Keep lifecycle size bounds when editing tags or prefixes.
 - Report active pools without a decommission error, handle incomplete pool
   responses and keep decommission discovery read-only.
-- Use Go 1.27.5 and silo-pkg v3.17.4. Update x/crypto, x/net, x/sys, x/term,
+- Use Go 1.27.5 and silo-pkg v3.17.5. Update x/crypto to v0.62.0, x/net, x/sys, x/term,
   x/text, x/mod and x/tools. Normalize archive ownership and timestamps so
   SILO can pin the resulting Linux archives.
 - Allow the source-built scratch image to start without a runtime-provided
