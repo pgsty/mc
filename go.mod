@@ -25,7 +25,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/inconshreveable/mousetrap v1.1.0
 	github.com/jedib0t/go-pretty/v6 v6.9.3
-	github.com/klauspost/compress v1.20.6-0.20261126150947-fd36c55f3dcc
+	github.com/klauspost/compress v1.21.0
 	github.com/mattn/go-ieproxy v0.0.12
 	github.com/mattn/go-isatty v0.0.24
 	github.com/minio/cli v1.24.2
