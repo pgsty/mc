@@ -37,6 +37,8 @@ for published builds.
 - Use Go 1.27.5 and silo-pkg v3.17.4. Update x/crypto, x/net, x/sys, x/term,
   x/text, x/mod and x/tools. Normalize archive ownership and timestamps so
   SILO can pin the resulting Linux archives.
+- Allow the source-built scratch image to start without a runtime-provided
+  home directory, including when run as a numeric user.
 - Update klauspost/compress to v1.21.0. Refresh the Go and UBI 9 image
   digests and build packages with GoReleaser v2.20.6 and nFPM v2.49.2.
 

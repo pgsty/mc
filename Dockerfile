@@ -7,7 +7,9 @@ ENV CGO_ENABLED 0
 
 WORKDIR /src
 
-RUN apk add -U --no-cache ca-certificates && mkdir -p /scratch-root/tmp && chmod 1777 /scratch-root/tmp
+RUN apk add -U --no-cache ca-certificates && \
+    mkdir -p /scratch-root/tmp /scratch-root/.mc && \
+    chmod 1777 /scratch-root/tmp /scratch-root/.mc
 
 COPY go.mod go.sum ./
 RUN go mod download
@@ -21,6 +23,10 @@ RUN go build -trimpath -tags kqueue \
     -o /go/bin/mc .
 
 FROM scratch
+
+# Scratch has no passwd database or getent. Keep the default /.mc writable
+# for numeric users even when the runtime leaves HOME unset.
+ENV HOME=/
 
 COPY --from=build /scratch-root/ /
 
