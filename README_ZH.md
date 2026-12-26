@@ -33,11 +33,11 @@
 
 ## 最新版本
 
-**[mcli 20261216000000](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-16T00-00-00Z)** · 软件包版本：`20261216000000.0.0`。
+**[mcli 20261226](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-26T00-00-00Z)** 的软件包版本为 `20261226000000.0.0`。独立客户端复制对象时会同时保留同名 HTTP 头和用户元数据。跨别名复制请使用 `mcli cp -a`，并[单独核对对象标签](https://silo.pgsty.com/zh/release/mc/20261226/#metadata)。标准 SILO Server 镜像和 Helm 7.3.6 仍使用 mcli 20261216。
 
-修复内容与脚本兼容性变化见[更新日志](CHANGELOG.md)与[发布说明](https://silo.pgsty.com/zh/release/mc/20261216/)。
+[更新日志](CHANGELOG.md) · [发布说明](https://silo.pgsty.com/zh/release/mc/20261226/)
 
-切换任一站点前，暂停两端的 `mcli mirror` 任务。升级后按[核对清单](https://silo.pgsty.com/zh/release/mc/20261216/#upgrade)重新盘点源端与目标端，再恢复同步。
+切换任一站点前，暂停两端的 `mcli mirror` 任务。升级后按[核对清单](https://silo.pgsty.com/zh/release/mc/20261226/#upgrade)重新盘点源端与目标端，再恢复同步。
 
 ## 概述
 
@@ -143,8 +143,8 @@ mcli ls local/demo
 容器保留用户熟悉的 `mc` 入口：
 
 ```bash
-docker run --rm pgsty/mc:RELEASE.2026-12-16T00-00-00Z --version
-docker run --rm pgsty/mc:RELEASE.2026-12-16T00-00-00Z alias ls
+docker run --rm pgsty/mc:RELEASE.2026-12-26T00-00-00Z --version
+docker run --rm pgsty/mc:RELEASE.2026-12-26T00-00-00Z alias ls
 ```
 
 > [!WARNING]

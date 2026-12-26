@@ -33,11 +33,11 @@
 
 ## Latest release
 
-**[mcli 20261216000000](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-16T00-00-00Z)** · Package version: `20261216000000.0.0`.
+**[mcli 20261226](https://github.com/pgsty/mc/releases/tag/RELEASE.2026-12-26T00-00-00Z)** ships as `20261226000000.0.0`. This standalone client preserves HTTP headers and user metadata with matching names during copies. For copies across aliases, use `mcli cp -a` and verify [object tags separately](https://silo.pgsty.com/release/mc/20261226/#metadata). The standard SILO Server image and Helm 7.3.6 still use mcli 20261216.
 
-See the [changelog](CHANGELOG.md) and [release notes](https://silo.pgsty.com/release/mc/20261216/) for fixes and script compatibility changes.
+[Changelog](CHANGELOG.md) · [Release notes](https://silo.pgsty.com/release/mc/20261226/)
 
-Pause `mcli mirror` jobs at both ends before switching either site. Follow the [upgrade checklist](https://silo.pgsty.com/release/mc/20261216/#upgrade) to rebuild both inventories before resuming synchronization.
+Pause `mcli mirror` jobs at both ends before switching either site. Follow the [upgrade checklist](https://silo.pgsty.com/release/mc/20261226/#upgrade) to rebuild both inventories before resuming synchronization.
 
 ## Overview
 
@@ -153,8 +153,8 @@ mcli ls local/demo
 The container retains the familiar `mc` entrypoint:
 
 ```bash
-docker run --rm pgsty/mc:RELEASE.2026-12-16T00-00-00Z --version
-docker run --rm pgsty/mc:RELEASE.2026-12-16T00-00-00Z alias ls
+docker run --rm pgsty/mc:RELEASE.2026-12-26T00-00-00Z --version
+docker run --rm pgsty/mc:RELEASE.2026-12-26T00-00-00Z alias ls
 ```
 
 > [!WARNING]
