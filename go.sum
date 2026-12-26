@@ -238,8 +238,8 @@ github.com/vbauerster/cupwriter v0.0.6 h1:0q4xXSdVhrFlpczqW/TJslKhLMyf1CnIC239W1
 github.com/vbauerster/cupwriter v0.0.6/go.mod h1:HIwiGShg38/39J1f4V6SB3YNlM+fPxhU4hV5IyC+l1c=
 github.com/vbauerster/mpb/v8 v8.17.1 h1:yvWMKTT6fGmvElFd6m75lGOyILZPDoZK/nnuR/NgnQg=
 github.com/vbauerster/mpb/v8 v8.17.1/go.mod h1:MuzOz7HK+6kg6uMbAxETDl7CKqu/JVc71F63AETds0Q=
-github.com/xo/terminfo v1.3.1 h1:4ZwPCuu4PEFw0PkNp3Hv/x3gqvgLCzYhurszsj101cM=
-github.com/xo/terminfo v1.3.1/go.mod h1:lGzkSo8Fe7IRh/w+Gqz7n5mDog4FVXCj3gy/DYTBqio=
+github.com/xo/terminfo v1.3.2 h1:DgUh0gM335rFN69FVaWQEMZmtFRcFIg3YwSJaR0wa6c=
+github.com/xo/terminfo v1.3.2/go.mod h1:lGzkSo8Fe7IRh/w+Gqz7n5mDog4FVXCj3gy/DYTBqio=
 github.com/yusufpapurcu/wmi v1.2.4 h1:zFUKzehAFReQwLys1b/iSMl+JQGSCSjtVqQn9bBrPo0=
 github.com/yusufpapurcu/wmi v1.2.4/go.mod h1:SBZ9tNy3G9/m5Oi98Zks0QjeHVDvuK0qfxQmPyzfmi0=
 github.com/zeebo/xxh3 v1.2.1 h1:67W18w/+gLuaatnXntsbCnNXSPlVvsZ3IA1psG2Yea8=
