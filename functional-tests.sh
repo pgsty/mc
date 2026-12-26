@@ -965,8 +965,9 @@ function test_admin_users() {
 
 	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd admin user add "$SERVER_ALIAS" "$username" "$password"
 
+	# Read each complete list. Under pipefail, grep -q can give jq SIGPIPE after a match.
 	# check that user appears in the user list
-	"${MC_CMD[@]}" --json admin user list "${SERVER_ALIAS}" | jq -r '.accessKey' | grep --quiet "^${username}$"
+	"${MC_CMD[@]}" --json admin user list "${SERVER_ALIAS}" | jq -es --arg user "$username" 'any(.[]; .accessKey == $user)' >/dev/null
 	rv=$?
 	assert_success "$start_time" "${FUNCNAME[0]}" show_on_failure ${rv} "user ${username} did NOT appear in the list of users returned by server"
 
@@ -982,7 +983,7 @@ function test_admin_users() {
 	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd alias set $test_alias "${scheme}://${SERVER_ENDPOINT}" ${username} ${password}
 
 	# check that alias appears in the alias list
-	"${MC_CMD[@]}" --json alias list | jq -r '.alias' | grep --quiet "^${test_alias}$"
+	"${MC_CMD[@]}" --json alias list | jq -es --arg alias "$test_alias" 'any(.[]; .alias == $alias)' >/dev/null
 	rv=$?
 	assert_success "$start_time" "${FUNCNAME[0]}" show_on_failure ${rv} "alias ${test_alias} did NOT appear in the list of aliases returned by server"
 
@@ -993,7 +994,7 @@ function test_admin_users() {
 	assert_success "$start_time" "${FUNCNAME[0]}" mc_cmd admin policy attach "$SERVER_ALIAS" readwrite --user="${username}"
 
 	# Validate that the correct policy has been added to the user
-	"${MC_CMD[@]}" --json admin user list "${SERVER_ALIAS}" | jq -r '.policyName' | grep --quiet "^readwrite$"
+	"${MC_CMD[@]}" --json admin user list "${SERVER_ALIAS}" | jq -es 'any(.[]; .policyName == "readwrite")' >/dev/null
 	rv=$?
 	assert_success "$start_time" "${FUNCNAME[0]}" show_on_failure ${rv} "user ${username} did NOT have the readwrite policy attached"
 

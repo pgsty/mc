@@ -291,8 +291,8 @@ func isCopyHeader(key string) bool {
 	return h.Get(key) != ""
 }
 
-// CopyObject strips the first X-Amz-Meta- and interprets names such as
-// Content-Type as HTTP headers. PUT and multipart initiation keep them distinct.
+// Keep streaming header-like user metadata on single-part copies. Older SDKs
+// stripped X-Amz-Meta- and confused names such as Content-Type with HTTP headers.
 func needsMetadataStream(values map[string]string) bool {
 	for k := range values {
 		if bare, ok := strings.CutPrefix(http.CanonicalHeaderKey(k), copyMetaPrefix); ok && isCopyHeader(bare) {
@@ -430,8 +430,8 @@ func uploadSourceToTargetURL(ctx context.Context, uploadOpts uploadSourceToTarge
 		(uploadOpts.preserve || sourceAlias == targetAlias && !uploadOpts.isZip) && !tagsSet && !tagsAttr
 	knownCount := source.Metadata["X-Amz-Tagging-Count"]
 
-	// Only single-part CopyObject strips X-Amz-Meta- from user headers.
-	// A known collision can go straight to GET without a preliminary HEAD.
+	// The metadata fallback applies only to single-part copies. A known
+	// collision can go straight to GET without a preliminary HEAD.
 	multipart := canCopy && useMultipartCopy(length, uploadOpts.urls.DisableMultipart)
 	// Only a destination HEAD can advertise conditional CopyObject.
 	// Read it before any subsequent source HEAD changes the probe result.

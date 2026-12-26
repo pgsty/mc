@@ -1,5 +1,14 @@
 # Changelog
 
+## RELEASE.2026-12-26T00-00-00Z — 2026-12-26
+
+The package version is `20261226000000.0.0`.
+
+- Update the upstream S3 SDK to `a625da073cc5` to preserve standard object
+  headers and user metadata that share a name.
+- Select silo-pkg v3.17.6 and refresh Go dependencies. Test the client
+  against SILO 20261216. The executable remains `mcli`.
+
 ## RELEASE.2026-12-16T00-00-00Z — 2026-12-16
 
 The package version is `20261216000000.0.0`. Check [GitHub Releases](https://github.com/pgsty/mc/releases)
